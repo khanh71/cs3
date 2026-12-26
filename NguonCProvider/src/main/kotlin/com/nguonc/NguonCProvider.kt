@@ -19,7 +19,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Direct Cloudstream Provider for Nguồn C (https://phim.nguonc.com).
@@ -39,6 +38,10 @@ class NguonCProvider(
     internal val api: NguonCApi = NguonCApi(),
     internal val resolver: NguonCResolver = NguonCResolver(),
 ) : MainAPI() {
+
+    init {
+        LocalHlsProxy.bindApi(api)
+    }
 
     override var mainUrl: String = NguonCApi.DEFAULT_SITE_URL
     override var name: String = "Nguồn C"
@@ -72,7 +75,9 @@ class NguonCProvider(
     ): HomePageResponse {
         val safePage = page.coerceAtLeast(1)
         val response = api.getFilmsByEndpointPath(request.data, safePage)
-        val mapped = mapItems(response?.items.orEmpty(), fromSearch = false, catalogPath = request.data)
+        val mapped = response?.items.orEmpty()
+            .distinctBy { it.slug }
+            .mapNotNull { toSearchResponse(it, fromSearch = false, catalogPath = request.data) }
 
         val hasNext = NguonCParser.hasNextPage(
             paginate = response?.paginate,
@@ -90,35 +95,23 @@ class NguonCProvider(
         )
     }
 
-    /** Maps items concurrently, enriching each with real per-server detail (cached, 5s cap) for dub/sub badges. */
-    private suspend fun mapItems(
-        items: List<NguonCFilmItem>,
-        fromSearch: Boolean,
-        catalogPath: String?,
-    ): List<SearchResponse> = coroutineScope {
-        items.distinctBy { it.slug }.map { item ->
-            async {
-                val detail = item.slug?.let { s ->
-                    runCatching { withTimeoutOrNull(5_000L) { api.getFilmDetail(s)?.movie } }.getOrNull()
-                }
-                this@NguonCProvider.toSearchResponse(item, fromSearch, catalogPath, detail)
-            }
-        }.awaitAll().filterNotNull()
-    }
-
     override suspend fun quickSearch(query: String): List<SearchResponse> {
         return search(query)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         val response = api.searchFilms(query, page = 1) ?: return emptyList()
-        return mapItems(response.items.orEmpty(), fromSearch = true, catalogPath = null)
+        return response.items.orEmpty()
+            .distinctBy { it.slug }
+            .mapNotNull { toSearchResponse(it, fromSearch = true) }
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
         val safePage = page.coerceAtLeast(1)
         val response = api.searchFilms(query, page = safePage)
-        val mapped = mapItems(response?.items.orEmpty(), fromSearch = true, catalogPath = null)
+        val mapped = response?.items.orEmpty()
+            .distinctBy { it.slug }
+            .mapNotNull { toSearchResponse(it, fromSearch = true) }
 
         val hasNext = NguonCParser.hasNextPage(
             paginate = response?.paginate,
@@ -130,7 +123,9 @@ class NguonCProvider(
 
     override suspend fun load(url: String): LoadResponse? {
         val detail = api.getFilmDetail(url)?.movie ?: return null
-        return toLoadResponse(detail)
+        val isSeries = NguonCParser.detectIsSeries(detail)
+        val externalMeta = api.fetchExternalMeta(detail, isSeries)
+        return toLoadResponse(detail, externalMeta)
     }
 
     override suspend fun loadLinks(

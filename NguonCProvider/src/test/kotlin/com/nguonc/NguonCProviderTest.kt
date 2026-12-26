@@ -129,7 +129,7 @@ class NguonCProviderTest {
             assertNotNull("Poster must be present for ${item.name}", item.posterUrl)
             assertTrue(
                 "Poster URL must route through LocalHlsProxy /poster endpoint",
-                item.posterUrl!!.startsWith("https://"),
+                item.posterUrl!!.startsWith("http://127.0.0.1:") && item.posterUrl!!.contains("/poster?"),
             )
             // Only CAM releases may show a quality badge
             if (item.quality != null) {
@@ -189,22 +189,28 @@ class NguonCProviderTest {
         assertTrue("Movie must emit at least 1 playable link", movieLinks.isNotEmpty())
         verifyActualHlsPlaybackAndMpegTsSync(movieLinks.first())
 
-        // 2. TvSeriesLoadResponse with multiple servers (Vietsub + Thuyết minh)
+        // 2. TvSeriesLoadResponse with multiple separated selectable servers (Thuyết Minh + Vietsub)
         val multiServerMovie = provider.load("https://phim.nguonc.com/phim/san-nha-co-em")
         assertNotNull(multiServerMovie)
         assertTrue(multiServerMovie is TvSeriesLoadResponse)
         val series = multiServerMovie as TvSeriesLoadResponse
         assertTrue("Series must have episodes", series.episodes.isNotEmpty())
         assertEquals(ShowStatus.Ongoing, series.showStatus)
-
-        val ep1Links = Collections.synchronizedList(mutableListOf<ExtractorLink>())
-        val ep1Resolved = provider.loadLinks(series.episodes.first().data, false, {}, { ep1Links.add(it) })
-        assertTrue("Multi-server series episode 1 must resolve", ep1Resolved)
+        val seasons = series.seasonNames.orEmpty()
         assertTrue(
-            "Episode 1 should resolve multiple servers (got ${ep1Links.map { it.name }})",
-            ep1Links.size >= 2
+            "Multi-server series must expose each server as a separate selectable SeasonData tab (got $seasons)",
+            seasons.size >= 2,
         )
-        for (link in ep1Links) {
+        assertEquals(listOf("Thuyết Minh", "Vietsub"), seasons.take(2).map { it.name })
+
+        for (seasonData in seasons.take(2)) {
+            val firstEpInServer = series.episodes.firstOrNull { it.season == seasonData.season }
+            assertNotNull("Server '${seasonData.name}' must have its own episodes", firstEpInServer)
+            val serverLinks = Collections.synchronizedList(mutableListOf<ExtractorLink>())
+            val resolved = provider.loadLinks(firstEpInServer!!.data, false, {}, { serverLinks.add(it) })
+            assertTrue("Server '${seasonData.name}' episode 1 must resolve", resolved)
+            assertEquals("Each unmerged server tab must emit its single dedicated server stream", 1, serverLinks.size)
+            val link = serverLinks.first()
             assertFalse("Must NEVER emit embed.php as stream link", link.url.contains("embed.php"))
             assertEquals(ExtractorLinkType.M3U8, link.type)
             verifyActualHlsPlaybackAndMpegTsSync(link)
@@ -453,10 +459,11 @@ class NguonCProviderTest {
         assertEquals(SearchQuality.HdCam, NguonCParser.parseSearchQuality("HDTC", null))
         assertEquals(SearchQuality.CamRip, NguonCParser.parseSearchQuality("CAMRIP", null))
 
-        // 2. Series: actual episode count per server + strict order Lồng tiếng -> Thuyết minh -> Phụ đề
+        // 2. Series: multiple sources of same server type (e.g. Lồng Tiếng FPTPlay + VieON) collapse into 1 badge
+        // showing the max episode number across those sources, keeping all 3 canonical labels (Lồng tiếng -> Thuyết minh -> Phụ đề)
         val seriesDetail = NguonCMovieDetail(
-            name = "Phim Bộ Đa Server",
-            slug = "phim-bo-da-server",
+            name = "Phim Bộ Đa Nguồn",
+            slug = "phim-bo-da-nguon",
             totalEpisodes = 30,
             currentEpisode = "Tập 25",
             episodes = listOf(
@@ -479,20 +486,26 @@ class NguonCProviderTest {
                     }
                 ),
                 NguonCEpisodeServer(
-                    serverName = "Lồng Tiếng #1",
+                    serverName = "Lồng Tiếng (FPTPlay)",
                     items = (1..12).map {
-                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed4.streamc.xyz/embed.php?hash=lt$it")
+                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed4.streamc.xyz/embed.php?hash=ltf$it")
+                    }
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Lồng Tiếng (VieON)",
+                    items = (1..16).map {
+                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed5.streamc.xyz/embed.php?hash=ltv$it")
                     }
                 ),
             ),
         )
         val seriesBadges = NguonCParser.computePosterBadgesFromDetail(seriesDetail, "films/danh-sach/phim-bo")
         assertEquals(
-            listOf("Lồng tiếng 12", "Thuyết minh 18", "Phụ đề 25"),
+            listOf("Lồng tiếng 16", "Thuyết minh 18", "Phụ đề 25"),
             seriesBadges.map { it.displayText },
         )
 
-        // 3. Movie (Phim lẻ): show available servers without episode counts, ordered Lồng tiếng -> Thuyết minh -> Phụ đề
+        // 3. Movie (Phim lẻ): show all 3 available server types without episode counts, ordered Lồng tiếng -> Thuyết minh -> Phụ đề
         val movieDetail = NguonCMovieDetail(
             name = "Phim Lẻ Đa Server",
             slug = "phim-le-da-server",
@@ -508,8 +521,12 @@ class NguonCProviderTest {
                     items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed2.streamc.xyz/embed.php?hash=m2"))
                 ),
                 NguonCEpisodeServer(
-                    serverName = "Lồng Tiếng #1",
+                    serverName = "Lồng Tiếng (FPTPlay)",
                     items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed3.streamc.xyz/embed.php?hash=m3"))
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Lồng Tiếng (VieON)",
+                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed4.streamc.xyz/embed.php?hash=m4"))
                 ),
             ),
         )
@@ -519,24 +536,100 @@ class NguonCProviderTest {
             movieBadges.map { it.displayText },
         )
 
-        // 4. Cloudstream default dub/sub badges: max episode number per server, max 2 badges
-        val gapDetail = NguonCMovieDetail(
-            name = "Gap", slug = "gap", totalEpisodes = 30, currentEpisode = "Tập 28",
+        // 4. Trailer badge when film has no playable sources (empty servers or trailer-only items)
+        val emptyUpcomingDetail = NguonCMovieDetail(
+            name = "Phim Sắp Chiếu",
+            slug = "phim-sap-chieu",
+            totalEpisodes = 16,
+            currentEpisode = "Trailer",
+            episodes = emptyList(),
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromDetail(emptyUpcomingDetail, "films/danh-sach/phim-bo").map { it.displayText },
+        )
+
+        val trailerOnlyDetail = NguonCMovieDetail(
+            name = "Phim Chỉ Có Trailer",
+            slug = "phim-chi-co-trailer",
+            totalEpisodes = 1,
+            currentEpisode = "Trailer",
             episodes = listOf(
-                NguonCEpisodeServer("Vietsub #1", listOf(
-                    NguonCEpisodeItem(name = "1", slug = "tap-1", embed = "https://e1.streamc.xyz/embed.php?hash=a"),
-                    NguonCEpisodeItem(name = "28", slug = "tap-28", embed = "https://e1.streamc.xyz/embed.php?hash=b"),
-                    NguonCEpisodeItem(name = "SP 3", slug = "sp-3", embed = "https://e1.streamc.xyz/embed.php?hash=c"),
-                )),
+                NguonCEpisodeServer(
+                    serverName = "Vietsub #1",
+                    items = listOf(
+                        NguonCEpisodeItem(name = "Trailer", slug = "tap-trailer", embed = "https://embed1.streamc.xyz/embed.php?hash=tr1")
+                    ),
+                )
             ),
         )
-        assertEquals(28, NguonCParser.computePosterBadgesFromDetail(gapDetail, "films/danh-sach/phim-bo")[0].episodeCount)
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromDetail(trailerOnlyDetail, "films/danh-sach/phim-le").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Trailer", isSeries = true).map { it.displayText },
+        )
 
+        // 5. Top-right safe viewport math (prevents centerCrop clipping on standard 336x504 2:3 posters)
+        val safeBox = LocalHlsProxy.computeTopRightSafeViewport(336, 504)
+        assertTrue("Left/Right centerCrop inset must be > 8px on 336x504 poster (got ${safeBox.left})", safeBox.left > 8f)
+        assertEquals(336f - safeBox.left, safeBox.right, 0.01f)
+        assertEquals(0f, safeBox.top, 0.01f)
+        assertEquals(504f, safeBox.bottom, 0.01f)
+
+        // 6. Gap + SP episode max calculation
+        val gapDetail = NguonCMovieDetail(
+            name = "Gap",
+            slug = "gap",
+            totalEpisodes = 30,
+            currentEpisode = "Tập 28",
+            episodes = listOf(
+                NguonCEpisodeServer(
+                    "Vietsub #1",
+                    listOf(
+                        NguonCEpisodeItem(name = "1", slug = "tap-1", embed = "https://e1.streamc.xyz/embed.php?hash=a"),
+                        NguonCEpisodeItem(name = "28", slug = "tap-28", embed = "https://e1.streamc.xyz/embed.php?hash=b"),
+                        NguonCEpisodeItem(name = "SP 3", slug = "sp-3", embed = "https://e1.streamc.xyz/embed.php?hash=c"),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(
+            listOf("Phụ đề 28"),
+            NguonCParser.computePosterBadgesFromDetail(gapDetail, "films/danh-sach/phim-bo").map { it.displayText },
+        )
+
+        // 7. Live end-to-end /poster proxy check
         val liveProvider = createLiveProvider()
-        val live = liveProvider.getMainPage(1, MainPageRequest("Phim Hàn Quốc", "films/quoc-gia/han-quoc", false))
-        val animeItems = live.items.first().list.filterIsInstance<com.lagradost.cloudstream3.AnimeSearchResponse>()
-        assertTrue("Items must use Cloudstream default dub/sub badges", animeItems.isNotEmpty())
-        assertTrue(animeItems.all { it.posterUrl?.startsWith("https://") != false })
+        val liveDetail = liveProvider.api.getFilmDetail("cau-lac-bo-bao-thu")?.movie
+        assertNotNull("cau-lac-bo-bao-thu must exist on live API", liveDetail)
+        val rawThumb = NguonCParser.resolveVerticalPoster(
+            liveDetail!!.thumbUrl,
+            liveDetail.thumbUrlWebp,
+            liveDetail.posterUrl,
+            liveDetail.posterUrlWebp,
+        )
+        assertNotNull(rawThumb)
+        val proxyPosterUrl = LocalHlsProxy.buildPosterUrl(
+            slug = "cau-lac-bo-bao-thu",
+            rawPosterUrl = rawThumb!!,
+            fallbackLanguage = liveDetail.language,
+            fallbackCurrentEpisode = liveDetail.currentEpisode,
+            isSeriesHint = true,
+            catalogPath = "films/danh-sach/phim-bo",
+        )
+        okHttpClient.newCall(Request.Builder().url(proxyPosterUrl).get().build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val bodyBytes = resp.body.bytes()
+            assertTrue("Proxied poster must contain valid image bytes", bodyBytes.size > 1024)
+            val rawBadgeHdr = resp.header("X-NguonC-Badges").orEmpty()
+            val decodedBadges = rawBadgeHdr.split('|')
+                .filter { it.isNotBlank() }
+                .map { java.net.URLDecoder.decode(it, "UTF-8") }
+            assertEquals(listOf("Thuyết minh 17", "Phụ đề 12"), decodedBadges)
+        }
     }
     @Test
     fun `test rapid HLS seeking Broken pipe resistance Range 206 and uncaught exception safety`() = runBlocking {
@@ -711,5 +804,278 @@ class NguonCProviderTest {
             runCatching { upstreamServer.close() }
             upstreamThread.join(500)
         }
+    }
+
+    @Test
+    fun `test detail page title deduplication pure plot movie vs series type and genre-only tags`() = runBlocking {
+        val provider = createLiveProvider()
+
+        // 1. Title formatting: "Tên phim - Tên gốc", deduplicated when identical
+        assertEquals(
+            "Nghỉ Hè Sợ Nghỉ Hưu - Zero Meets Hero",
+            NguonCParser.formatDetailTitle("Nghỉ Hè Sợ Nghỉ Hưu", "Zero Meets Hero"),
+        )
+        assertEquals(
+            "Interstellar",
+            NguonCParser.formatDetailTitle("Interstellar", "Interstellar"),
+        )
+        assertEquals(
+            "Interstellar",
+            NguonCParser.formatDetailTitle("  Interstellar ", "interstellar"),
+        )
+        assertEquals(
+            "Phim Việt",
+            NguonCParser.formatDetailTitle("Phim Việt", "   "),
+        )
+        assertEquals(
+            "Only Original",
+            NguonCParser.formatDetailTitle(null, "Only Original"),
+        )
+
+        // 2. Live verification on https://phim.nguonc.com/api/film/nghi-he-so-nghi-huu
+        // (NguonC API returns Định dạng = Phim lẻ, total_episodes = 1, current_episode = FULL, but tmdb.type = "tv")
+        val liveLoad = provider.load("https://phim.nguonc.com/api/film/nghi-he-so-nghi-huu")
+        assertNotNull("nghi-he-so-nghi-huu must load from live API", liveLoad)
+        assertTrue(
+            "nghi-he-so-nghi-huu must be MovieLoadResponse (Phim lẻ), got ${liveLoad!!::class.simpleName}",
+            liveLoad is MovieLoadResponse,
+        )
+        val nghiHeMovie = liveLoad as MovieLoadResponse
+        assertEquals(TvType.Movie, nghiHeMovie.type)
+        assertEquals("Nghỉ Hè Sợ Nghỉ Hưu - Zero Meets Hero", nghiHeMovie.name)
+        assertEquals(118, nghiHeMovie.duration)
+        assertEquals(listOf("Tâm Lý", "Tình Cảm"), nghiHeMovie.tags)
+        assertNotNull(nghiHeMovie.plot)
+        assertTrue(nghiHeMovie.plot!!.startsWith("Trí Bình, một chàng trai Gen Z"))
+        assertFalse("Plot must not contain Tên gốc metadata", nghiHeMovie.plot!!.contains("Tên gốc:"))
+        assertFalse("Plot must not contain Trạng thái metadata", nghiHeMovie.plot!!.contains("Trạng thái:"))
+        assertFalse("Plot must not contain Thời lượng metadata", nghiHeMovie.plot!!.contains("Thời lượng:"))
+        assertFalse("Plot must not contain Quốc gia metadata", nghiHeMovie.plot!!.contains("Quốc gia:"))
+        assertFalse("Plot must not contain Đạo diễn metadata", nghiHeMovie.plot!!.contains("Đạo diễn:"))
+
+        val searchHits = provider.search("Nghỉ Hè Sợ Nghỉ Hưu")
+        val matchingSearchHit = searchHits.firstOrNull { it.url.endsWith("/nghi-he-so-nghi-huu") }
+        assertNotNull(matchingSearchHit)
+        assertEquals(TvType.Movie, matchingSearchHit!!.type)
+
+        // 3. Synthetic unit verification for identical title, HTML plot, and strict genre-only tags
+        val sameTitleMovieJson = """
+            {
+              "status": "success",
+              "movie": {
+                "name": "Avatar",
+                "original_name": "avatar",
+                "slug": "avatar",
+                "year": 2009,
+                "description": "<p>Một cựu lính thủy đánh bộ đến hành tinh Pandora.</p>",
+                "total_episodes": 1,
+                "current_episode": "FULL",
+                "time": "162 phút",
+                "quality": "FHD",
+                "language": "Vietsub + Thuyết Minh",
+                "director": "James Cameron",
+                "casts": "Sam Worthington, Zoe Saldana",
+                "tmdb": { "id": 19995, "type": "tv" },
+                "category": {
+                  "1": { "group": { "name": "Định dạng" }, "list": [{ "name": "Phim lẻ" }] },
+                  "2": {
+                    "group": { "name": "Thể loại" },
+                    "list": [
+                      { "name": "Hành Động" },
+                      { "name": "Viễn Tưởng" },
+                      { "name": "FHD" },
+                      { "name": "Vietsub" },
+                      { "name": "Phim lẻ" }
+                    ]
+                  },
+                  "3": { "group": { "name": "Quốc gia" }, "list": [{ "name": "Âu Mỹ" }] }
+                },
+                "episodes": [
+                  {
+                    "server_name": "Vietsub #1",
+                    "items": [{ "name": "FULL", "slug": "full", "embed": "https://embed1.streamc.xyz/embed.php?hash=av1" }]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val parsedSameTitle = NguonCParser.parseDetailResponse(sameTitleMovieJson)!!.movie!!
+        val sameTitleLoad = with(NguonCParser) { provider.toLoadResponse(parsedSameTitle) }
+        assertTrue(sameTitleLoad is MovieLoadResponse)
+        assertEquals("Avatar", sameTitleLoad!!.name)
+        assertEquals("Một cựu lính thủy đánh bộ đến hành tinh Pandora.", sameTitleLoad.plot)
+        assertEquals(listOf("Hành Động", "Viễn Tưởng"), sameTitleLoad.tags)
+    }
+
+    @Test
+    fun `test TMDB cast avatars roles score selectable server seasons and unified episode names`() = runBlocking {
+        val provider = createLiveProvider()
+
+        // 1. Server display name normalization: strip #1/#2/noise, preserve platform suffixes (FPTPlay, VieON, TV360, Netflix)
+        assertEquals("Vietsub", NguonCParser.normalizeServerDisplayName("Vietsub #1"))
+        assertEquals("Vietsub", NguonCParser.normalizeServerDisplayName("Vietsub #2"))
+        assertEquals("Thuyết Minh", NguonCParser.normalizeServerDisplayName("Thuyết minh #1"))
+        assertEquals("Lồng Tiếng", NguonCParser.normalizeServerDisplayName("Lồng Tiếng #1"))
+        assertEquals("Lồng Tiếng (FPTPlay)", NguonCParser.normalizeServerDisplayName("Lồng Tiếng (FPTPlay)"))
+        assertEquals("Lồng Tiếng (VieON)", NguonCParser.normalizeServerDisplayName("Lồng Tiếng (VieON)"))
+        assertEquals("Lồng Tiếng (FPTPlay)", NguonCParser.normalizeServerDisplayName("Lồng tiếng #1 (FPTPlay)"))
+        assertEquals("Lồng Tiếng (VieON)", NguonCParser.normalizeServerDisplayName("Lồng Tiếng (VieON) #2"))
+        assertEquals("Thuyết Minh (TV360)", NguonCParser.normalizeServerDisplayName("Thuyết minh (TV360) #1"))
+        assertEquals("Lồng Tiếng - FPTPlay", NguonCParser.normalizeServerDisplayName("Lồng tiếng - FPTPlay #1"))
+        assertEquals("Vietsub", NguonCParser.normalizeServerDisplayName("SV1 - Vietsub 01"))
+
+        // 2. Unified episode normalization across messy server formats -> single standard
+        val epVariantsForOne = listOf(
+            "1" to "tap-1",
+            "01" to "tap-01",
+            "001" to "tap-001",
+            "Tập 1" to "tap-1",
+            "Tập 01" to "tap-01",
+            "Tap 01" to "tap-1",
+            "EP 01" to "ep-1",
+            "Episode 01" to "episode-1",
+            "1 End" to "tap-1-end",
+            "Tập 01 (Cuối)" to "tap-1-cuoi",
+        )
+        for ((rawName, rawSlug) in epVariantsForOne) {
+            val spec = NguonCParser.normalizeEpisodeSpec(rawName, rawSlug)
+            assertEquals("Failed episodeNumber for '$rawName'", 1, spec.episodeNumber)
+            assertNull("Standard numbered episode '$rawName' must have null cloudstreamName to render native 'Tập 1'", spec.cloudstreamName)
+            assertEquals("Tập 1", spec.canonicalLabel)
+        }
+        assertEquals("Full", NguonCParser.normalizeEpisodeSpec("FULL", "full").cloudstreamName)
+        assertEquals("Full", NguonCParser.normalizeEpisodeSpec("Tập Full", "tap-full").cloudstreamName)
+        assertEquals("OVA 1", NguonCParser.normalizeEpisodeSpec("OVA 01", "tap-ova-1").cloudstreamName)
+        assertEquals("Đặc biệt 2", NguonCParser.normalizeEpisodeSpec("SP 02", "sp-2").cloudstreamName)
+        assertEquals("Tập 1.5", NguonCParser.normalizeEpisodeSpec("01.5", "tap-1-5").cloudstreamName)
+
+        // 3. Unmerged servers as selectable seasons (including duplicate Vietsub #1 & Vietsub #2 + FPTPlay & VieON)
+        val unmergedDetail = NguonCMovieDetail(
+            name = "Phim Đa Máy Chủ",
+            slug = "phim-da-may-chu",
+            totalEpisodes = 12,
+            currentEpisode = "Tập 2",
+            episodes = listOf(
+                NguonCEpisodeServer(
+                    serverName = "Vietsub #1",
+                    items = listOf(
+                        NguonCEpisodeItem(name = "01", slug = "tap-01", embed = "https://embed1.streamc.xyz/embed.php?hash=v11"),
+                        NguonCEpisodeItem(name = "02", slug = "tap-02", embed = "https://embed1.streamc.xyz/embed.php?hash=v12"),
+                    ),
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Vietsub #2",
+                    items = listOf(
+                        NguonCEpisodeItem(name = "Tập 1", slug = "tap-1", embed = "https://embed2.streamc.xyz/embed.php?hash=v21"),
+                    ),
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Thuyết minh #1",
+                    items = listOf(
+                        NguonCEpisodeItem(name = "1", slug = "tap-1", embed = "https://embed3.streamc.xyz/embed.php?hash=tm1"),
+                        NguonCEpisodeItem(name = "2 End", slug = "tap-2", embed = "https://embed3.streamc.xyz/embed.php?hash=tm2"),
+                    ),
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Lồng Tiếng (FPTPlay)",
+                    items = listOf(
+                        NguonCEpisodeItem(name = "Tap 01", slug = "tap-1", embed = "https://embed4.streamc.xyz/embed.php?hash=fpt1"),
+                    ),
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Lồng Tiếng (VieON)",
+                    items = listOf(
+                        NguonCEpisodeItem(name = "Episode 1", slug = "tap-1", embed = "https://embed5.streamc.xyz/embed.php?hash=vie1"),
+                    ),
+                ),
+            ),
+        )
+        val unmergedLoad = with(NguonCParser) { provider.toLoadResponse(unmergedDetail) } as TvSeriesLoadResponse
+        assertEquals(
+            listOf(
+                1 to "Lồng Tiếng (FPTPlay)",
+                2 to "Lồng Tiếng (VieON)",
+                3 to "Thuyết Minh",
+                4 to "Vietsub",
+                5 to "Vietsub",
+            ),
+            unmergedLoad.seasonNames!!.map { it.season to it.name },
+        )
+        assertEquals(7, unmergedLoad.episodes.size)
+        assertTrue("All standard episodes across all 5 servers must use unified null name + integer episode", unmergedLoad.episodes.all { it.name == null && it.episode in 1..2 })
+
+        // 4. Multi-server Phim lẻ keeps TvType.Movie ("Loại nội dung: Phim lẻ") while exposing selectable server tabs
+        val multiServerSingleMovie = NguonCMovieDetail(
+            name = "Phim Lẻ Nhiều Máy Chủ",
+            originalName = "Multi Server Movie",
+            slug = "phim-le-nhieu-may-chu",
+            totalEpisodes = 1,
+            currentEpisode = "FULL",
+            episodes = listOf(
+                NguonCEpisodeServer(
+                    serverName = "Vietsub #1",
+                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed1.streamc.xyz/embed.php?hash=ms1")),
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Lồng Tiếng (FPTPlay)",
+                    items = listOf(NguonCEpisodeItem(name = "Tập Full", slug = "tap-full", embed = "https://embed2.streamc.xyz/embed.php?hash=ms2")),
+                ),
+            ),
+        )
+        val multiMovieResp = with(NguonCParser) { provider.toLoadResponse(multiServerSingleMovie) }
+        assertTrue(multiMovieResp is TvSeriesLoadResponse)
+        assertEquals("Multi-server movie must still report TvType.Movie (Phim lẻ)", TvType.Movie, multiMovieResp!!.type)
+        assertEquals(
+            listOf("Lồng Tiếng (FPTPlay)", "Vietsub"),
+            (multiMovieResp as TvSeriesLoadResponse).seasonNames!!.map { it.name },
+        )
+
+        // 5. Live TMDB Cast (Vietnamese name + Role + Circular Avatar URL) & Movie Rating verification
+        // 5a. Tân Liêu Trai: Trương Miểu Di (Xi Yue) & Thường Hoa Sâm (Xia Feixue) + score > 0
+        val tanLieuTrai = provider.load("https://phim.nguonc.com/phim/tan-lieu-trai") as TvSeriesLoadResponse
+        assertNotNull("tan-lieu-trai must have rating score from TMDB", tanLieuTrai.score)
+        assertTrue("tan-lieu-trai score must be > 0", tanLieuTrai.score!!.toDouble(10) > 0.0)
+        val tltActors = tanLieuTrai.actors.orEmpty()
+        assertTrue("tan-lieu-trai must have actors", tltActors.size >= 2)
+        assertTrue(
+            "First actor must have non-blank image so Cloudstream enables circular ActorAdaptor UI",
+            !tltActors.first().actor.image.isNullOrBlank(),
+        )
+        val truongMieuDi = tltActors.firstOrNull { it.actor.name == "Trương Miểu Di" }
+        assertNotNull("Expected localized Vietnamese actor 'Trương Miểu Di' (got ${tltActors.map { it.actor.name }})", truongMieuDi)
+        assertEquals("Xi Yue", truongMieuDi!!.roleString)
+        assertTrue(truongMieuDi.actor.image!!.startsWith("https://image.tmdb.org/t/p/"))
+        val thuongHoaSam = tltActors.firstOrNull { it.actor.name == "Thường Hoa Sâm" }
+        assertNotNull("Expected localized Vietnamese actor 'Thường Hoa Sâm'", thuongHoaSam)
+        assertEquals("Xia Feixue", thuongHoaSam!!.roleString)
+        assertTrue(thuongHoaSam.actor.image!!.startsWith("https://image.tmdb.org/t/p/"))
+
+        // 5b. Sân Nhà Có Em: Korean Hangul auto-upgraded to Romanized Latin names + character roles + avatars
+        val sanNha = provider.load("https://phim.nguonc.com/phim/san-nha-co-em") as TvSeriesLoadResponse
+        val sanNhaActors = sanNha.actors.orEmpty()
+        assertTrue(sanNhaActors.isNotEmpty())
+        val hanHyoJoo = sanNhaActors.firstOrNull { it.actor.name.equals("Han Hyo-joo", ignoreCase = true) }
+        assertNotNull("Korean Hangul actor name must upgrade to Romanized 'Han Hyo-joo' (got ${sanNhaActors.map { it.actor.name }})", hanHyoJoo)
+        assertEquals("Seo Hee-seung", hanHyoJoo!!.roleString)
+        assertTrue(hanHyoJoo.actor.image!!.startsWith("https://image.tmdb.org/t/p/"))
+
+        // 5c. Nghỉ Hè Sợ Nghỉ Hưu (mis-tagged tmdb.type="tv" resolved as TMDB movie 1635423): Vietnamese cast + roles + avatars
+        val nghiHe = provider.load("https://phim.nguonc.com/api/film/nghi-he-so-nghi-huu") as MovieLoadResponse
+        val nghiHeActors = nghiHe.actors.orEmpty()
+        assertTrue(nghiHeActors.size >= 3)
+        assertTrue(!nghiHeActors.first().actor.image.isNullOrBlank())
+        val huynhLap = nghiHeActors.firstOrNull { it.actor.name == "Huỳnh Lập" }
+        assertNotNull("nghi-he-so-nghi-huu must include Huỳnh Lập from TMDB movie/1635423", huynhLap)
+        assertEquals("Hoàng Quân", huynhLap!!.roleString)
+
+        // 5d. Conan Người Hùng Barbarian: TMDB Movie rating + cast (Jason Momoa -> Conan)
+        val conan = provider.load("https://phim.nguonc.com/phim/conan-nguoi-hung-barbarian") as MovieLoadResponse
+        assertNotNull("Conan must have rating score", conan.score)
+        assertTrue("Conan score out of 10 must be > 4.0", conan.score!!.toDouble(10) > 4.0)
+        val jason = conan.actors.orEmpty().firstOrNull { it.actor.name.equals("Jason Momoa", ignoreCase = true) }
+        assertNotNull(jason)
+        assertEquals("Conan", jason!!.roleString)
+        assertTrue(jason.actor.image!!.startsWith("https://image.tmdb.org/t/p/"))
     }
 }

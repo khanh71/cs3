@@ -176,3 +176,87 @@ data class StreamCLegacyObf(
     @JsonProperty("sUb") val sub: String? = null,
     @JsonProperty("hD") val hd: String? = null,
 )
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbMediaResponse(
+    @JsonProperty("id") val id: Int? = null,
+    @JsonProperty("title") val title: String? = null,
+    @JsonProperty("original_title") val originalTitle: String? = null,
+    @JsonProperty("name") val name: String? = null,
+    @JsonProperty("original_name") val originalName: String? = null,
+    @JsonProperty("release_date") val releaseDate: String? = null,
+    @JsonProperty("first_air_date") val firstAirDate: String? = null,
+    @JsonProperty("imdb_id") val imdbId: String? = null,
+    @JsonProperty("vote_average") val voteAverage: Double? = null,
+    @JsonProperty("vote_count") val voteCount: Int? = null,
+    @JsonProperty("credits") val credits: TmdbCreditsResponse? = null,
+    @JsonProperty("aggregate_credits") val aggregateCredits: TmdbAggregateCreditsResponse? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbCreditsResponse(
+    @JsonProperty("cast") val cast: List<TmdbCastPerson>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbCastPerson(
+    @JsonProperty("id") val id: Int? = null,
+    @JsonProperty("name") val name: String? = null,
+    @JsonProperty("original_name") val originalName: String? = null,
+    @JsonProperty("profile_path") val profilePath: String? = null,
+    @JsonProperty("character") val character: String? = null,
+    @JsonProperty("order") val order: Int? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbAggregateCreditsResponse(
+    @JsonProperty("cast") val cast: List<TmdbAggregateCastPerson>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbAggregateCastPerson(
+    @JsonProperty("id") val id: Int? = null,
+    @JsonProperty("name") val name: String? = null,
+    @JsonProperty("original_name") val originalName: String? = null,
+    @JsonProperty("profile_path") val profilePath: String? = null,
+    @JsonProperty("order") val order: Int? = null,
+    @JsonProperty("roles") val roles: List<TmdbAggregateRole>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbAggregateRole(
+    @JsonProperty("character") val character: String? = null,
+    @JsonProperty("episode_count") val episodeCount: Int? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbFindResponse(
+    @JsonProperty("movie_results") val movieResults: List<TmdbSearchItem>? = null,
+    @JsonProperty("tv_results") val tvResults: List<TmdbSearchItem>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbSearchResponse(
+    @JsonProperty("results") val results: List<TmdbSearchItem>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbSearchItem(
+    @JsonProperty("id") val id: Int? = null,
+    @JsonProperty("title") val title: String? = null,
+    @JsonProperty("original_title") val originalTitle: String? = null,
+    @JsonProperty("name") val name: String? = null,
+    @JsonProperty("original_name") val originalName: String? = null,
+    @JsonProperty("release_date") val releaseDate: String? = null,
+    @JsonProperty("first_air_date") val firstAirDate: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class CinemetaResponse(
+    @JsonProperty("meta") val meta: CinemetaMeta? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class CinemetaMeta(
+    @JsonProperty("imdbRating") val imdbRating: String? = null,
+)

@@ -61,8 +61,11 @@ object LocalHlsProxy {
     private const val MAX_STORED_PLAYLISTS = 64
     private const val STREAM_BUFFER_BYTES = 32 * 1024
     private const val POSTER_CACHE_TTL_MS = 5 * 60 * 1000L
-    private const val MAX_CACHED_POSTERS = 48
+    private const val MAX_CACHED_POSTERS = 64
     private const val POSTER_DETAIL_TIMEOUT_MS = 6_000L
+    // Cloudstream vertical poster CardView display aspect ratio (~110dp x 174dp = 0.632)
+    private const val CLOUDSTREAM_CARD_ASPECT = 0.632f
+    private const val POSTER_RENDER_VERSION = "v4"
     private val PREFERRED_PORTS = intArrayOf(43829, 43830, 43831, 43832)
 
     private data class CachedPoster(
@@ -248,7 +251,8 @@ object LocalHlsProxy {
 
         val sb = StringBuilder(256)
             .append("http://127.0.0.1:").append(localPort).append("/poster")
-            .append("?s=").append(URLEncoder.encode(slug, "UTF-8"))
+            .append("?v=").append(POSTER_RENDER_VERSION)
+            .append("&s=").append(URLEncoder.encode(slug, "UTF-8"))
             .append("&u=").append(URLEncoder.encode(rawPosterUrl, "UTF-8"))
             .append("&m=").append(if (isSeriesHint) "0" else "1")
         if (!fallbackLanguage.isNullOrBlank()) {
@@ -888,6 +892,45 @@ object LocalHlsProxy {
         return null
     }
 
+    internal data class SafeViewport(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float,
+    ) {
+        val width: Float get() = right - left
+        val height: Float get() = bottom - top
+    }
+
+    internal fun computeTopRightSafeViewport(
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        targetCardAspect: Float = CLOUDSTREAM_CARD_ASPECT,
+    ): SafeViewport {
+        val w = bitmapWidth.toFloat().coerceAtLeast(1f)
+        val h = bitmapHeight.toFloat().coerceAtLeast(1f)
+        val imgAspect = w / h
+
+        // Compensate for ImageView centerCrop so badges never get clipped at left/right/top/bottom
+        val cropX = if (imgAspect > targetCardAspect) {
+            ((w - h * targetCardAspect) * 0.5f).coerceAtLeast(0f)
+        } else {
+            0f
+        }
+        val cropY = if (imgAspect < targetCardAspect) {
+            ((h - w / targetCardAspect) * 0.5f).coerceAtLeast(0f)
+        } else {
+            0f
+        }
+
+        return SafeViewport(
+            left = cropX,
+            top = cropY,
+            right = w - cropX,
+            bottom = h - cropY,
+        )
+    }
+
     private fun renderBadgesOntoPoster(
         sourceBytes: ByteArray,
         badges: List<NguonCParser.PosterBadge>,
@@ -912,26 +955,36 @@ object LocalHlsProxy {
             }
 
             val canvas = Canvas(mutable)
-            val scale = (width / 336f).coerceIn(0.6f, 3.0f)
+            val safeBox = computeTopRightSafeViewport(width, height)
+            val visibleWidth = safeBox.width.coerceAtLeast(64f)
+            val visibleHeight = safeBox.height.coerceAtLeast(96f)
 
-            val startX = 10f * scale
-            var currentY = 10f * scale
-            val gapY = 5.5f * scale
-            val padX = 10f * scale
-            val pillHeight = 28f * scale
-            val cornerRadius = 8f * scale
-            val maxPillWidth = width * 0.72f
-            val baseTextSize = 17.5f * scale
+            // Scale relative to visible card width (~318px on standard 336x504 Nguồn C posters)
+            val scale = (visibleWidth / 318f).coerceIn(0.55f, 3.5f)
+
+            // Inset from the visible top-right corner so CardView's rounded corner radius (~19px on 318px width)
+            // never clips or touches the top-right corner of the first badge pill.
+            val marginRight = 10f * scale
+            val marginTop = 10f * scale
+            val rightAnchorX = safeBox.right - marginRight
+            var currentY = safeBox.top + marginTop
+
+            val gapY = 5f * scale
+            val padX = 10.5f * scale
+            val pillHeight = 25f * scale
+            val cornerRadius = pillHeight * 0.5f // Clean rounded capsule matching Cloudstream's native top-right aesthetic
+            val maxPillWidth = (visibleWidth - marginRight * 2f) * 0.84f
+            val baseTextSize = 13.8f * scale
 
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = 0xFFFFFFFF.toInt()
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                isFakeBoldText = true
+                isFakeBoldText = false
                 textSize = baseTextSize
             }
             val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
-                color = 0x48000000
+                color = 0x52000000
             }
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
@@ -939,7 +992,7 @@ object LocalHlsProxy {
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
                 strokeWidth = 1f * scale
-                color = 0x55FFFFFF
+                color = 0x45FFFFFF
             }
 
             for (badge in badges) {
@@ -948,21 +1001,27 @@ object LocalHlsProxy {
 
                 textPaint.textSize = baseTextSize
                 var textWidth = textPaint.measureText(label)
-                val maxTextWidth = (maxPillWidth - padX * 2f).coerceAtLeast(30f * scale)
+                val maxTextWidth = (maxPillWidth - padX * 2f).coerceAtLeast(28f * scale)
                 if (textWidth > maxTextWidth && textWidth > 0f) {
-                    textPaint.textSize = (baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(11f * scale)
+                    textPaint.textSize = (baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(10.5f * scale)
                     textWidth = textPaint.measureText(label)
                 }
 
                 val pillWidth = (textWidth + padX * 2f).coerceAtMost(maxPillWidth)
-                val rect = RectF(startX, currentY, startX + pillWidth, currentY + pillHeight)
-                val shadowRect = RectF(rect.left, rect.top + 1.5f * scale, rect.right, rect.bottom + 1.5f * scale)
+                val leftX = (rightAnchorX - pillWidth).coerceAtLeast(safeBox.left + marginRight)
+                val topY = currentY
+                val bottomY = currentY + pillHeight
+                val centerY = (topY + bottomY) * 0.5f
+                val centerX = (leftX + rightAnchorX) * 0.5f
+                val rect = RectF(leftX, topY, rightAnchorX, bottomY)
+                val shadowRect = RectF(leftX, topY + 1.5f * scale, rightAnchorX, bottomY + 1.5f * scale)
 
                 bgPaint.color = when (badge.kind) {
-                    NguonCParser.AudioServerKind.LONG_TIENG -> 0xEBD97706.toInt()
-                    NguonCParser.AudioServerKind.THUYET_MINH -> 0xEB2563EB.toInt()
-                    NguonCParser.AudioServerKind.PHU_DE -> 0xEB18181B.toInt()
-                    NguonCParser.AudioServerKind.OTHER -> 0xEB0F766E.toInt()
+                    NguonCParser.AudioServerKind.LONG_TIENG -> 0xEEB45309.toInt()  // Warm Amber
+                    NguonCParser.AudioServerKind.THUYET_MINH -> 0xEE1D4ED8.toInt() // Royal Blue
+                    NguonCParser.AudioServerKind.PHU_DE -> 0xEE18181B.toInt()      // Sleek Dark Zinc
+                    NguonCParser.AudioServerKind.TRAILER -> 0xEEBE123C.toInt()     // Crimson Rose
+                    NguonCParser.AudioServerKind.OTHER -> 0xEE18181B.toInt()
                 }
 
                 canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
@@ -970,11 +1029,12 @@ object LocalHlsProxy {
                 canvas.drawRoundRect(rect, cornerRadius, cornerRadius, borderPaint)
 
                 val fm = textPaint.fontMetrics
-                val baseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
-                canvas.drawText(label, rect.left + padX, baseline, textPaint)
+                val baseline = centerY - (fm.ascent + fm.descent) * 0.5f
+                val textX = centerX - textWidth * 0.5f
+                canvas.drawText(label, textX, baseline, textPaint)
 
                 currentY += pillHeight + gapY
-                if (currentY + pillHeight > height * 0.85f) break
+                if (currentY + pillHeight > safeBox.top + visibleHeight * 0.82f) break
             }
 
             val out = ByteArrayOutputStream(sourceBytes.size.coerceAtLeast(24 * 1024))
