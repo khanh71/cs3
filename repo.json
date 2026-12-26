@@ -1,0 +1,8 @@
+{
+    "name": "Nguồn C Cloudstream Repository",
+    "description": "Kho tiện ích mở rộng Nguồn C (phim.nguonc.com) cho Cloudstream",
+    "manifestVersion": 1,
+    "pluginLists": [
+        "https://raw.githubusercontent.com/khanh71/cs3/builds/plugins.json"
+    ]
+}
