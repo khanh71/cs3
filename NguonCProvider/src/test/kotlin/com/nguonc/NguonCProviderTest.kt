@@ -55,7 +55,7 @@ class NguonCProviderTest {
                 val reqBuilder = Request.Builder().url(url).get()
                 headers.forEach { (k, v) -> reqBuilder.header(k, v) }
                 okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    NguonCApi.HttpResult(resp.code, resp.body?.string().orEmpty())
+                    NguonCApi.HttpResult(resp.code, resp.body.string())
                 }
             }
         )
@@ -69,7 +69,7 @@ class NguonCProviderTest {
                     val reqBuilder = Request.Builder().url(url).get()
                     headers.forEach { (k, v) -> reqBuilder.header(k, v) }
                     return okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        NguonCResolver.TransportResponse(resp.code, resp.body?.string().orEmpty())
+                        NguonCResolver.TransportResponse(resp.code, resp.body.string())
                     }
                 }
 
@@ -84,7 +84,7 @@ class NguonCProviderTest {
                         .post(jsonBody.toRequestBody(jsonMediaType))
                     headers.forEach { (k, v) -> reqBuilder.header(k, v) }
                     return okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        NguonCResolver.TransportResponse(resp.code, resp.body?.string().orEmpty())
+                        NguonCResolver.TransportResponse(resp.code, resp.body.string())
                     }
                 }
             }
@@ -214,7 +214,7 @@ class NguonCProviderTest {
 
         val m3u8 = okHttpClient.newCall(plReqBuilder.build()).execute().use { plResp ->
             assertEquals("Playlist HTTP status must be 200 for ${link.name} (protocol=${plResp.protocol})", 200, plResp.code)
-            plResp.body?.string().orEmpty()
+            plResp.body.string()
         }
 
         assertTrue("Playlist must start with #EXTM3U", m3u8.trimStart().startsWith("#EXTM3U"))
@@ -239,7 +239,7 @@ class NguonCProviderTest {
 
         okHttpClient.newCall(segReqBuilder.build()).execute().use { segResp ->
             assertEquals("Media segment HTTP status must be 200", 200, segResp.code)
-            val bytes = segResp.body?.bytes() ?: ByteArray(0)
+            val bytes = segResp.body.bytes()
             assertTrue("Segment must contain valid video payload (> 1KB)", bytes.size > 1024)
             assertEquals("Segment byte 0 must be MPEG-TS sync byte 0x47", 0x47.toByte(), bytes[0])
             assertEquals("Segment byte 188 must be MPEG-TS sync byte 0x47", 0x47.toByte(), bytes[188])
@@ -365,10 +365,26 @@ class NguonCProviderTest {
         val b64 = java.util.Base64.getEncoder().encodeToString(ciphertext)
         val sealedEnvelope = """{"format":"aesgcm-v1","iv":"$ivHex","data":"$b64"}"""
 
+        val mockM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-PLAYLIST-TYPE:VOD
+            #EXTINF:5.000,
+            chunks/seg_000.png
+            #EXTINF:5.000,
+            chunks/seg_001.png
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
         val resolver = NguonCResolver(
             customHttpTransport = object : NguonCResolver.HttpTransport {
                 override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long) =
-                    NguonCResolver.TransportResponse(404, "")
+                    if (url == "https://embed99.streamc.xyz/token_playlist_hls") {
+                        NguonCResolver.TransportResponse(200, mockM3u8)
+                    } else {
+                        NguonCResolver.TransportResponse(404, "")
+                    }
 
                 override suspend fun postJson(url: String, jsonBody: String, headers: Map<String, String>, timeoutSec: Long) =
                     if (url == apiUrl) {
@@ -397,8 +413,189 @@ class NguonCProviderTest {
 
         assertTrue("Healthy server must succeed even when sibling server fails", ok)
         assertEquals("Only playable stream must be emitted (never broken embed)", 1, links.size)
-        assertEquals("https://embed99.streamc.xyz/token_playlist_hls", links[0].url)
+        assertTrue("Playlist must be routed through LocalHlsProxy", links[0].url.startsWith("http://127.0.0.1:"))
+        val proxiedM3u8 = okHttpClient.newCall(Request.Builder().url(links[0].url).get().build()).execute().use {
+            assertEquals(200, it.code)
+            it.body.string()
+        }
+        assertTrue("Proxied playlist must rewrite .png segments to .ts", proxiedM3u8.contains(".ts"))
+        assertFalse("Proxied playlist must not expose .png segments", proxiedM3u8.contains(".png"))
         assertEquals(1, subs.size)
         assertEquals("https://embed99.streamc.xyz/subs/vi.vtt", subs[0].url)
+    }
+
+    @Test
+    fun `test rapid HLS seeking Broken pipe resistance Range 206 and uncaught exception safety`() = runBlocking {
+        // Build a synthetic 1.5 MB valid MPEG-TS segment (8,192 x 188-byte packets starting with 0x47)
+        val packetCount = 8192
+        val tsPayload = ByteArray(packetCount * 188) { idx ->
+            if (idx % 188 == 0) 0x47.toByte() else (idx and 0xFF).toByte()
+        }
+
+        // Start a local mock StreamC CDN serving .png MPEG-TS segments with Range support
+        val upstreamServer = java.net.ServerSocket(0, 64, java.net.InetAddress.getByName("127.0.0.1"))
+        val upstreamPort = upstreamServer.localPort
+        val upstreamThread = Thread({
+            while (!upstreamServer.isClosed) {
+                val sock = try {
+                    upstreamServer.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                Thread({
+                    try {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader(StandardCharsets.US_ASCII)
+                            val reqLine = reader.readLine() ?: return@use
+                            var rangeHeader: String? = null
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                                if (h.startsWith("Range:", ignoreCase = true)) {
+                                    rangeHeader = h.substringAfter(':').trim()
+                                }
+                            }
+                            val out = s.getOutputStream()
+                            if (reqLine.contains("/variant.m3u8")) {
+                                val body = """
+                                    #EXTM3U
+                                    #EXT-X-VERSION:3
+                                    #EXT-X-TARGETDURATION:4
+                                    #EXT-X-PLAYLIST-TYPE:VOD
+                                    ${(0 until 30).joinToString("\n") { "#EXTINF:4.0,\nhttp://127.0.0.1:$upstreamPort/seg_$it.png" }}
+                                    #EXT-X-ENDLIST
+                                """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+                                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                                out.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+                                out.write(body)
+                                out.flush()
+                            } else if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                                val spec = rangeHeader.removePrefix("bytes=")
+                                val start = spec.substringBefore('-').toIntOrNull() ?: 0
+                                val end = spec.substringAfter('-', "").toIntOrNull()?.coerceAtMost(tsPayload.lastIndex) ?: tsPayload.lastIndex
+                                val sliceLen = (end - start + 1).coerceAtLeast(0)
+                                val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                                    "Content-Type: image/png\r\n" +
+                                    "Accept-Ranges: bytes\r\n" +
+                                    "Content-Range: bytes $start-$end/${tsPayload.size}\r\n" +
+                                    "Content-Length: $sliceLen\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                out.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+                                out.write(tsPayload, start, sliceLen)
+                                out.flush()
+                            } else {
+                                val hdr = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: image/png\r\n" +
+                                    "Content-Length: ${tsPayload.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                out.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+                                // Stream in chunks with tiny pauses so mid-stream client aborts hit active socket writes
+                                var off = 0
+                                while (off < tsPayload.size) {
+                                    val len = minOf(16 * 1024, tsPayload.size - off)
+                                    out.write(tsPayload, off, len)
+                                    out.flush()
+                                    off += len
+                                    Thread.sleep(2)
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }, "mock-streamc-cdn").apply { isDaemon = true; start() }
+            }
+        }, "mock-streamc-accept").apply { isDaemon = true; start() }
+
+        val uncaughtErrors = Collections.synchronizedList(mutableListOf<Throwable>())
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            if (t.name.startsWith("nguonc-hls")) {
+                uncaughtErrors.add(e)
+            }
+            previousHandler?.uncaughtException(t, e)
+        }
+
+        try {
+            val masterM3u8 = """
+                #EXTM3U
+                #EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080
+                http://127.0.0.1:$upstreamPort/variant.m3u8
+            """.trimIndent()
+
+            val masterProxyUrl = LocalHlsProxy.registerPlaylist(
+                rawM3u8 = masterM3u8,
+                basePlaylistUrl = "http://127.0.0.1:$upstreamPort/master.m3u8",
+                referer = "http://127.0.0.1:$upstreamPort/",
+                userAgent = NguonCApi.USER_AGENT,
+            )
+
+            // 1. Fetch master playlist -> follow rewritten variant sub-playlist
+            val rewrittenMaster = okHttpClient.newCall(Request.Builder().url(masterProxyUrl).get().build()).execute().use {
+                assertEquals(200, it.code)
+                it.body.string()
+            }
+            val subPlaylistUrl = rewrittenMaster.lineSequence().first { it.startsWith("http://127.0.0.1:") }
+            val rewrittenMedia = okHttpClient.newCall(Request.Builder().url(subPlaylistUrl).get().build()).execute().use {
+                assertEquals(200, it.code)
+                it.body.string()
+            }
+            val segmentUrls = rewrittenMedia.lineSequence().filter { it.startsWith("http://127.0.0.1:") }.toList()
+            assertEquals(30, segmentUrls.size)
+
+            // 2. Simulate 24 rapid seeks: open raw TCP sockets to segments, read 4 KB, and abruptly close/RST mid-stream!
+            val proxyUri = URI.create(segmentUrls.first())
+            (0 until 24).map { idx ->
+                async(kotlinx.coroutines.Dispatchers.IO) {
+                    val segUri = URI.create(segmentUrls[idx % segmentUrls.size])
+                    java.net.Socket("127.0.0.1", proxyUri.port).use { rawSock ->
+                        if (idx % 2 == 0) {
+                            // Force TCP RST on close -> triggers Broken pipe / Connection reset on proxy writer
+                            rawSock.setSoLinger(true, 0)
+                        }
+                        val req = "GET ${segUri.rawPath} HTTP/1.1\r\nHost: 127.0.0.1:${proxyUri.port}\r\n\r\n"
+                        rawSock.getOutputStream().write(req.toByteArray(StandardCharsets.US_ASCII))
+                        rawSock.getOutputStream().flush()
+                        val smallBuf = ByteArray(4096)
+                        rawSock.getInputStream().read(smallBuf)
+                    }
+                }
+            }.awaitAll()
+
+            // Give proxy worker threads time to hit Broken pipe on their next write
+            delay(250)
+            assertTrue(
+                "Zero uncaught exceptions may escape nguonc-hls-proxy threads (got $uncaughtErrors)",
+                uncaughtErrors.isEmpty(),
+            )
+
+            // 3. Verify HTTP Range (206 Partial Content) seek request immediately after rapid aborts
+            val rangeReq = Request.Builder()
+                .url(segmentUrls[25])
+                .header("Range", "bytes=1880-3759")
+                .get()
+                .build()
+            okHttpClient.newCall(rangeReq).execute().use { resp ->
+                assertEquals(206, resp.code)
+                assertEquals("video/mp2t", resp.header("Content-Type"))
+                assertEquals("bytes 1880-3759/${tsPayload.size}", resp.header("Content-Range"))
+                val slice = resp.body.bytes()
+                assertEquals(1880, slice.size)
+                assertEquals("Range-aligned MPEG-TS sync byte must be 0x47", 0x47.toByte(), slice[0])
+                assertEquals("Next packet MPEG-TS sync byte must be 0x47", 0x47.toByte(), slice[188])
+            }
+
+            // 4. Verify full segment playback after seeking still succeeds with 200 OK & video/mp2t
+            okHttpClient.newCall(Request.Builder().url(segmentUrls.last()).get().build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("video/mp2t", resp.header("Content-Type"))
+                val full = resp.body.bytes()
+                assertEquals(tsPayload.size, full.size)
+                assertEquals(0x47.toByte(), full[0])
+            }
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+            runCatching { upstreamServer.close() }
+            upstreamThread.join(500)
+        }
     }
 }

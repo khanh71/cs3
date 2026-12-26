@@ -1,11 +1,16 @@
 package com.nguonc
 
 import com.lagradost.cloudstream3.app
+import okhttp3.Call
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -15,27 +20,97 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Lightweight loopback HTTP proxy for ExoPlayer / Media3 compatibility.
+ * Lightweight loopback HTTP proxy for ExoPlayer / Media3 compatibility and resilient HLS seeking.
  *
- * StreamC serves MPEG-TS segments with `.png` extensions and `Content-Type: image/png`.
- * Newer Media3/ExoPlayer versions reject `image/png` with
- * `ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED (3003)`.
+ * Why this exists:
+ * - StreamC serves MPEG-TS segments with `.png` extensions and `Content-Type: image/png`.
+ * - Media3 / ExoPlayer rejects `image/png` HLS segments with
+ *   `ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED (3003)`.
+ * - Rewrites `.m3u8` playlists so segments are served as clean `.ts` paths with
+ *   `Content-Type: video/mp2t` over `127.0.0.1`.
  *
- * This proxy rewrites `.m3u8` playlists so segments are served as `.ts` with
- * `Content-Type: video/mp2t` over `127.0.0.1`.
+ * Seeking & crash-safety guarantees:
+ * - During HLS seeking ("tua phim"), ExoPlayer abruptly closes in-flight segment sockets, causing
+ *   `SocketException: Broken pipe` / `Connection reset` on proxy worker threads.
+ * - Cloudstream's global `UncaughtExceptionHandler` forces Safe Mode ("Chế độ an toàn được bật") if
+ *   ANY background thread throws an uncaught exception.
+ * - All accept/worker threads install a silent `UncaughtExceptionHandler`, catch all `Throwable`s,
+ *   and immediately `Call.cancel()` upstream HTTP streams when the local player aborts a socket.
+ * - Supports HTTP `Range` / `206 Partial Content`, `HEAD`, master/variant `.m3u8` playlists,
+ *   `#EXT-X-KEY` / `#EXT-X-MAP` assets, dedicated high-concurrency OkHttp dispatcher, and 6h sliding TTL.
  */
 object LocalHlsProxy {
 
-    private data class StoredPlaylist(
+    private const val PLAYLIST_TTL_MS = 6 * 60 * 60 * 1000L
+    private const val MAX_STORED_PLAYLISTS = 64
+    private const val STREAM_BUFFER_BYTES = 32 * 1024
+
+    private val silentUncaughtHandler = Thread.UncaughtExceptionHandler { _, _ ->
+        // Never allow client socket aborts or background I/O exceptions to hit Cloudstream's
+        // global UncaughtExceptionHandler (which triggers Safe Mode).
+    }
+
+    private class StoredPlaylist(
         val content: String,
-        val createdAtMs: Long = System.currentTimeMillis(),
+        val segments: List<String>,
+        val referer: String,
+        val origin: String,
+        val userAgent: String,
+        val videoHash: String,
+        @Volatile var lastAccessedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        fun touch() {
+            lastAccessedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    private data class HttpRequestHead(
+        val method: String,
+        val rawTarget: String,
+        val headers: Map<String, String>,
     )
 
     private val playlists = ConcurrentHashMap<String, StoredPlaylist>()
+    private val threadCounter = AtomicInteger(1)
+
     private val executor = Executors.newCachedThreadPool { r ->
-        Thread(r, "nguonc-hls-proxy").apply { isDaemon = true }
+        Thread(
+            {
+                try {
+                    r.run()
+                } catch (_: Throwable) {
+                }
+            },
+            "nguonc-hls-proxy-${threadCounter.getAndIncrement()}",
+        ).apply {
+            isDaemon = true
+            uncaughtExceptionHandler = silentUncaughtHandler
+        }
+    }
+
+    /**
+     * Dedicated high-concurrency client for segment streaming so rapid seeking (aborted calls)
+     * never stalls behind OkHttp's default `maxRequestsPerHost = 5` limit on `app.baseClient`.
+     */
+    private val proxyClient: OkHttpClient by lazy {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 24
+        }
+        val builder = runCatching { app.baseClient.newBuilder() }
+            .getOrElse { OkHttpClient.Builder() }
+        builder
+            .dispatcher(dispatcher)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
     }
 
     @Volatile
@@ -45,23 +120,55 @@ object LocalHlsProxy {
     private var port: Int = -1
 
     private fun ensureStarted(): Int {
-        if (port > 0 && serverSocket?.isClosed == false) return port
+        val active = serverSocket
+        if (port > 0 && active != null && !active.isClosed && active.isBound) return port
         synchronized(this) {
-            if (port > 0 && serverSocket?.isClosed == false) return port
-            val ss = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+            val current = serverSocket
+            if (port > 0 && current != null && !current.isClosed && current.isBound) return port
+
+            val ss = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
             serverSocket = ss
             port = ss.localPort
-            Thread({
-                while (!ss.isClosed) {
+
+            Thread(
+                {
                     try {
-                        val client = ss.accept()
-                        executor.execute { handleClient(client) }
-                    } catch (_: Exception) {
-                        if (ss.isClosed) break
+                        while (!ss.isClosed) {
+                            val client = try {
+                                ss.accept()
+                            } catch (_: Throwable) {
+                                if (ss.isClosed) break
+                                continue
+                            }
+                            try {
+                                executor.execute {
+                                    try {
+                                        handleClient(client)
+                                    } catch (_: Throwable) {
+                                        // Expected when ExoPlayer aborts in-flight segments during seek
+                                    } finally {
+                                        runCatching { client.close() }
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                                runCatching { client.close() }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        synchronized(LocalHlsProxy) {
+                            if (serverSocket === ss) {
+                                runCatching { ss.close() }
+                                serverSocket = null
+                                port = -1
+                            }
+                        }
                     }
-                }
-            }, "nguonc-hls-accept").apply {
+                },
+                "nguonc-hls-accept",
+            ).apply {
                 isDaemon = true
+                uncaughtExceptionHandler = silentUncaughtHandler
                 start()
             }
             return port
@@ -73,145 +180,503 @@ object LocalHlsProxy {
         basePlaylistUrl: String,
         referer: String,
         userAgent: String,
+        videoHash: String = "",
     ): String {
         val localPort = ensureStarted()
         cleanupExpired()
 
+        val id = java.util.UUID.randomUUID().toString().replace("-", "")
         val baseUri = runCatching { URI(basePlaylistUrl) }.getOrNull()
-        val encRef = URLEncoder.encode(referer, "UTF-8")
-        val encUa = URLEncoder.encode(userAgent, "UTF-8")
+        val effectiveUa = userAgent.ifBlank { NguonCApi.USER_AGENT }
+        val origin = NguonCResolver.extractOrigin(referer)
+            ?: NguonCResolver.extractOrigin(basePlaylistUrl)
+            ?: ""
+
+        val segments = ArrayList<String>(256)
+        var expectVariantStream = false
 
         val rewritten = rawM3u8.lineSequence().joinToString("\n") { line ->
             val trimmed = line.trim()
             when {
-                trimmed.isEmpty() || trimmed.startsWith("#") -> line
-                else -> {
-                    val absUrl = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
-                        trimmed
-                    } else {
-                        baseUri?.resolve(trimmed)?.toString() ?: trimmed
+                trimmed.isEmpty() -> line
+
+                trimmed.startsWith("#") -> {
+                    if (trimmed.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                        expectVariantStream = true
                     }
-                    val encUrl = URLEncoder.encode(absUrl, "UTF-8")
-                    "http://127.0.0.1:$localPort/seg.ts?u=$encUrl&r=$encRef&ua=$encUa"
+                    val isSubPlaylistTag = trimmed.startsWith("#EXT-X-MEDIA", ignoreCase = true) ||
+                        trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF", ignoreCase = true)
+
+                    if (trimmed.contains("URI=\"")) {
+                        URI_ATTR_REGEX.replace(line) { match ->
+                            val rawUri = match.groupValues[1]
+                            val absUri = resolveUrl(baseUri, rawUri)
+                            val encUrl = URLEncoder.encode(absUri, "UTF-8")
+                            val route = if (isSubPlaylistTag || isM3u8Path(absUri)) {
+                                "http://127.0.0.1:$localPort/sub.m3u8?id=$id&u=$encUrl"
+                            } else {
+                                "http://127.0.0.1:$localPort/asset?id=$id&u=$encUrl"
+                            }
+                            "URI=\"$route\""
+                        }
+                    } else {
+                        line
+                    }
+                }
+
+                else -> {
+                    val isVariant = expectVariantStream || isM3u8Path(trimmed)
+                    expectVariantStream = false
+                    val absUrl = resolveUrl(baseUri, trimmed)
+                    if (isVariant) {
+                        val encUrl = URLEncoder.encode(absUrl, "UTF-8")
+                        "http://127.0.0.1:$localPort/sub.m3u8?id=$id&u=$encUrl"
+                    } else {
+                        val segIdx = segments.size
+                        segments.add(absUrl)
+                        "http://127.0.0.1:$localPort/seg/$id/$segIdx.ts"
+                    }
                 }
             }
         }
 
-        val id = java.util.UUID.randomUUID().toString().replace("-", "")
-        playlists[id] = StoredPlaylist(rewritten)
+        playlists[id] = StoredPlaylist(
+            content = rewritten,
+            segments = segments,
+            referer = referer,
+            origin = origin,
+            userAgent = effectiveUa,
+            videoHash = videoHash,
+        )
         return "http://127.0.0.1:$localPort/pl.m3u8?id=$id"
     }
 
-    private fun cleanupExpired() {
-        val cutoff = System.currentTimeMillis() - 2 * 60 * 60 * 1000L
-        playlists.entries.removeIf { it.value.createdAtMs < cutoff }
+    private fun resolveUrl(baseUri: URI?, raw: String): String {
+        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            return raw
+        }
+        return runCatching { baseUri?.resolve(raw)?.toString() }.getOrNull() ?: raw
     }
 
-    private fun handleClient(socket: Socket) {
-        socket.use { sock ->
-            sock.soTimeout = 20_000
-            val input = BufferedInputStream(sock.getInputStream())
-            val output = BufferedOutputStream(sock.getOutputStream())
+    private fun isM3u8Path(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        return clean.endsWith(".m3u8")
+    }
 
-            val requestLine = readLine(input) ?: return
-            // Drain headers
-            while (true) {
-                val h = readLine(input) ?: break
-                if (h.isEmpty()) break
-            }
+    private fun cleanupExpired() {
+        val now = System.currentTimeMillis()
+        val cutoff = now - PLAYLIST_TTL_MS
+        playlists.entries.removeIf { it.value.lastAccessedAtMs < cutoff }
 
-            val parts = requestLine.split(' ')
-            if (parts.size < 2) return
-            val pathAndQuery = parts[1]
-            val path = pathAndQuery.substringBefore('?')
-            val query = pathAndQuery.substringAfter('?', "")
-            val params = parseQuery(query)
-
-            when (path) {
-                "/pl.m3u8" -> {
-                    val id = params["id"].orEmpty()
-                    val entry = playlists[id]
-                    if (entry == null) {
-                        writeError(output, 404, "Playlist not found")
-                        return
-                    }
-                    val bytes = entry.content.toByteArray(StandardCharsets.UTF_8)
-                    val header = "HTTP/1.1 200 OK\r\n" +
-                        "Content-Type: application/vnd.apple.mpegurl\r\n" +
-                        "Content-Length: ${bytes.size}\r\n" +
-                        "Connection: close\r\n\r\n"
-                    output.write(header.toByteArray(StandardCharsets.US_ASCII))
-                    output.write(bytes)
-                    output.flush()
-                }
-
-                "/seg.ts" -> {
-                    val targetUrl = params["u"].orEmpty()
-                    val referer = params["r"].orEmpty()
-                    val ua = params["ua"].orEmpty().ifBlank { NguonCApi.USER_AGENT }
-                    if (!targetUrl.startsWith("http")) {
-                        writeError(output, 400, "Invalid segment URL")
-                        return
-                    }
-
-                    val client: OkHttpClient = app.baseClient
-                    val reqBuilder = Request.Builder()
-                        .url(targetUrl)
-                        .header("User-Agent", ua)
-                        .get()
-                    if (referer.isNotBlank()) {
-                        reqBuilder.header("Referer", referer)
-                    }
-
-                    client.newCall(reqBuilder.build()).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            writeError(output, resp.code, "Upstream error")
-                            return
-                        }
-                        val body = resp.body ?: run {
-                            writeError(output, 502, "Empty body")
-                            return
-                        }
-                        val contentLen = body.contentLength()
-                        val headerBuilder = StringBuilder()
-                            .append("HTTP/1.1 200 OK\r\n")
-                            .append("Content-Type: video/mp2t\r\n")
-                        if (contentLen >= 0) {
-                            headerBuilder.append("Content-Length: ").append(contentLen).append("\r\n")
-                        }
-                        headerBuilder.append("Connection: close\r\n\r\n")
-                        output.write(headerBuilder.toString().toByteArray(StandardCharsets.US_ASCII))
-
-                        val buf = ByteArray(16 * 1024)
-                        val stream = body.byteStream()
-                        while (true) {
-                            val read = stream.read(buf)
-                            if (read <= 0) break
-                            output.write(buf, 0, read)
-                        }
-                        output.flush()
-                    }
-                }
-
-                else -> writeError(output, 404, "Not found")
-            }
+        // Keep memory strictly bounded if user browses dozens of episodes in one session
+        while (playlists.size > MAX_STORED_PLAYLISTS) {
+            val oldestKey = playlists.entries.minByOrNull { it.value.lastAccessedAtMs }?.key ?: break
+            playlists.remove(oldestKey)
         }
     }
 
-    private fun writeError(output: BufferedOutputStream, code: Int, msg: String) {
-        val bytes = msg.toByteArray(StandardCharsets.UTF_8)
-        val header = "HTTP/1.1 $code Error\r\n" +
-            "Content-Type: text/plain\r\n" +
-            "Content-Length: ${bytes.size}\r\n" +
+    private fun handleClient(socket: Socket) {
+        try {
+            socket.use { sock ->
+                runCatching { sock.tcpNoDelay = true }
+                sock.soTimeout = 20_000
+
+                val input = BufferedInputStream(sock.getInputStream(), 4096)
+                val output = sock.getOutputStream()
+
+                val reqHead = readRequestHead(input) ?: return
+                val headOnly = reqHead.method.equals("HEAD", ignoreCase = true)
+                val path = reqHead.rawTarget.substringBefore('?')
+                val query = reqHead.rawTarget.substringAfter('?', "")
+
+                when {
+                    path == "/pl.m3u8" -> handlePlaylistRequest(output, query, headOnly)
+                    path.startsWith("/seg/") -> handleIndexedSegmentRequest(output, path, reqHead.headers, headOnly)
+                    path == "/seg.ts" -> handleLegacyQuerySegmentRequest(output, query, reqHead.headers, headOnly)
+                    path == "/sub.m3u8" -> handleSubPlaylistRequest(output, query, headOnly)
+                    path == "/asset" -> handleAssetRequest(output, query, reqHead.headers, headOnly)
+                    else -> writeSimpleResponse(output, 404, "Not Found", "text/plain; charset=utf-8", "Not found".toByteArray(StandardCharsets.UTF_8), headOnly)
+                }
+            }
+        } catch (_: Throwable) {
+            // Silently ignore Broken pipe / Connection reset / SocketTimeout when ExoPlayer seeks or closes playback
+        }
+    }
+
+    private fun handlePlaylistRequest(
+        output: OutputStream,
+        query: String,
+        headOnly: Boolean,
+    ) {
+        val params = parseQuery(query)
+        val id = params["id"].orEmpty()
+        val entry = playlists[id]
+        if (entry == null) {
+            writeSimpleResponse(
+                output = output,
+                code = 404,
+                reason = "Not Found",
+                contentType = "text/plain; charset=utf-8",
+                body = "Playlist not found".toByteArray(StandardCharsets.UTF_8),
+                headOnly = headOnly,
+            )
+            return
+        }
+        entry.touch()
+        val bytes = entry.content.toByteArray(StandardCharsets.UTF_8)
+        writeSimpleResponse(
+            output = output,
+            code = 200,
+            reason = "OK",
+            contentType = "application/vnd.apple.mpegurl",
+            body = bytes,
+            headOnly = headOnly,
+        )
+    }
+
+    private fun handleIndexedSegmentRequest(
+        output: OutputStream,
+        path: String,
+        clientHeaders: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        // Format: /seg/{playlistId}/{segIndex}.ts
+        val rest = path.removePrefix("/seg/")
+        val slashIdx = rest.indexOf('/')
+        if (slashIdx <= 0) {
+            writeSimpleResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", "Malformed segment path".toByteArray(StandardCharsets.UTF_8), headOnly)
+            return
+        }
+        val id = rest.substring(0, slashIdx)
+        val idxStr = rest.substring(slashIdx + 1).removeSuffix(".ts")
+        val segIndex = idxStr.toIntOrNull()
+        val entry = playlists[id]
+        if (entry == null || segIndex == null || segIndex !in entry.segments.indices) {
+            writeSimpleResponse(output, 404, "Not Found", "text/plain; charset=utf-8", "Segment not found".toByteArray(StandardCharsets.UTF_8), headOnly)
+            return
+        }
+        entry.touch()
+        val targetUrl = entry.segments[segIndex]
+        streamUpstreamResource(
+            output = output,
+            targetUrl = targetUrl,
+            referer = entry.referer,
+            origin = entry.origin,
+            userAgent = entry.userAgent,
+            clientHeaders = clientHeaders,
+            forcedContentType = "video/mp2t",
+            headOnly = headOnly,
+        )
+    }
+
+    private fun handleLegacyQuerySegmentRequest(
+        output: OutputStream,
+        query: String,
+        clientHeaders: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        val params = parseQuery(query)
+        val targetUrl = params["u"].orEmpty()
+        val referer = params["r"].orEmpty()
+        val ua = params["ua"].orEmpty().ifBlank { NguonCApi.USER_AGENT }
+        val origin = NguonCResolver.extractOrigin(referer).orEmpty()
+
+        streamUpstreamResource(
+            output = output,
+            targetUrl = targetUrl,
+            referer = referer,
+            origin = origin,
+            userAgent = ua,
+            clientHeaders = clientHeaders,
+            forcedContentType = "video/mp2t",
+            headOnly = headOnly,
+        )
+    }
+
+    private fun handleAssetRequest(
+        output: OutputStream,
+        query: String,
+        clientHeaders: Map<String, String>,
+        headOnly: Boolean,
+    ) {
+        val params = parseQuery(query)
+        val id = params["id"].orEmpty()
+        val targetUrl = params["u"].orEmpty()
+        val parent = playlists[id]
+        parent?.touch()
+
+        val referer = parent?.referer.orEmpty()
+        val origin = parent?.origin.orEmpty()
+        val ua = parent?.userAgent ?: NguonCApi.USER_AGENT
+
+        streamUpstreamResource(
+            output = output,
+            targetUrl = targetUrl,
+            referer = referer,
+            origin = origin,
+            userAgent = ua,
+            clientHeaders = clientHeaders,
+            forcedContentType = null,
+            headOnly = headOnly,
+        )
+    }
+
+    private fun handleSubPlaylistRequest(
+        output: OutputStream,
+        query: String,
+        headOnly: Boolean,
+    ) {
+        val params = parseQuery(query)
+        val parentId = params["id"].orEmpty()
+        val targetUrl = params["u"].orEmpty()
+        if (!targetUrl.startsWith("http://", ignoreCase = true) && !targetUrl.startsWith("https://", ignoreCase = true)) {
+            writeSimpleResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", "Invalid sub-playlist URL".toByteArray(StandardCharsets.UTF_8), headOnly)
+            return
+        }
+
+        val parent = playlists[parentId]
+        parent?.touch()
+        val referer = parent?.referer.orEmpty()
+        val origin = parent?.origin ?: NguonCResolver.extractOrigin(targetUrl).orEmpty()
+        val ua = parent?.userAgent ?: NguonCApi.USER_AGENT
+        val videoHash = parent?.videoHash.orEmpty()
+
+        val reqBuilder = Request.Builder()
+            .url(targetUrl)
+            .header("User-Agent", ua)
+            .get()
+        if (referer.isNotBlank()) reqBuilder.header("Referer", referer)
+        if (origin.isNotBlank()) reqBuilder.header("Origin", origin)
+
+        proxyClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                writeSimpleResponse(output, resp.code, "Upstream Error", "text/plain; charset=utf-8", "Upstream playlist error".toByteArray(StandardCharsets.UTF_8), headOnly)
+                return
+            }
+            val rawText = (resp.body as ResponseBody?)?.string()?.trim().orEmpty()
+            val plainM3u8 = if (rawText.contains("#ENC-AESGCM") && videoHash.isNotBlank()) {
+                runCatching { NguonCResolver().decryptAesGcmPlaylist(rawText, videoHash) }.getOrNull().orEmpty()
+            } else {
+                rawText
+            }
+            if (!plainM3u8.startsWith("#EXTM3U")) {
+                writeSimpleResponse(output, 502, "Bad Gateway", "text/plain; charset=utf-8", "Invalid upstream M3U8".toByteArray(StandardCharsets.UTF_8), headOnly)
+                return
+            }
+
+            val childProxyUrl = registerPlaylist(
+                rawM3u8 = plainM3u8,
+                basePlaylistUrl = targetUrl,
+                referer = referer,
+                userAgent = ua,
+                videoHash = videoHash,
+            )
+            val childId = parseQuery(childProxyUrl.substringAfter('?', ""))["id"].orEmpty()
+            val childEntry = playlists[childId]
+            val bytes = (childEntry?.content ?: plainM3u8).toByteArray(StandardCharsets.UTF_8)
+            writeSimpleResponse(output, 200, "OK", "application/vnd.apple.mpegurl", bytes, headOnly)
+        }
+    }
+
+    private fun streamUpstreamResource(
+        output: OutputStream,
+        targetUrl: String,
+        referer: String,
+        origin: String,
+        userAgent: String,
+        clientHeaders: Map<String, String>,
+        forcedContentType: String?,
+        headOnly: Boolean,
+    ) {
+        if (!targetUrl.startsWith("http://", ignoreCase = true) && !targetUrl.startsWith("https://", ignoreCase = true)) {
+            writeSimpleResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", "Invalid segment URL".toByteArray(StandardCharsets.UTF_8), headOnly)
+            return
+        }
+
+        val rangeHeader = clientHeaders["range"]
+        val ifRangeHeader = clientHeaders["if-range"]
+
+        var activeCall: Call? = null
+        var activeResp: Response? = null
+
+        try {
+            // Up to 2 attempts BEFORE sending response headers so transient CDN resets on seek recover transparently
+            var attempt = 0
+            var lastError: IOException? = null
+            while (attempt < 2) {
+                attempt++
+                val reqBuilder = Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", userAgent)
+                    // Prevent transparent gzip decompression so Content-Length and Range byte offsets remain exact
+                    .header("Accept-Encoding", "identity")
+
+                if (referer.isNotBlank()) reqBuilder.header("Referer", referer)
+                if (origin.isNotBlank()) reqBuilder.header("Origin", origin)
+                if (!rangeHeader.isNullOrBlank()) reqBuilder.header("Range", rangeHeader)
+                if (!ifRangeHeader.isNullOrBlank()) reqBuilder.header("If-Range", ifRangeHeader)
+
+                if (headOnly) {
+                    reqBuilder.head()
+                } else {
+                    reqBuilder.get()
+                }
+
+                val call = proxyClient.newCall(reqBuilder.build())
+                activeCall = call
+                try {
+                    val resp = call.execute()
+                    if (resp.code in 502..504 && attempt < 2) {
+                        resp.close()
+                        Thread.sleep(150)
+                        continue
+                    }
+                    activeResp = resp
+                    break
+                } catch (ioe: IOException) {
+                    call.cancel()
+                    lastError = ioe
+                    if (attempt < 2) {
+                        Thread.sleep(150)
+                    }
+                }
+            }
+
+            val resp = activeResp
+            if (resp == null) {
+                writeSimpleResponse(
+                    output = output,
+                    code = 502,
+                    reason = "Bad Gateway",
+                    contentType = "text/plain; charset=utf-8",
+                    body = (lastError?.message ?: "Upstream unreachable").toByteArray(StandardCharsets.UTF_8),
+                    headOnly = headOnly,
+                )
+                return
+            }
+
+            if (!resp.isSuccessful && resp.code != 206) {
+                writeSimpleResponse(
+                    output = output,
+                    code = resp.code,
+                    reason = "Upstream Error",
+                    contentType = "text/plain; charset=utf-8",
+                    body = "Upstream HTTP ${resp.code}".toByteArray(StandardCharsets.UTF_8),
+                    headOnly = headOnly,
+                )
+                return
+            }
+
+            val body = resp.body as ResponseBody?
+            if (body == null && !headOnly) {
+                writeSimpleResponse(output, 502, "Bad Gateway", "text/plain; charset=utf-8", "Empty upstream body".toByteArray(StandardCharsets.UTF_8), headOnly = false)
+                return
+            }
+
+            val statusCode = resp.code
+            val statusReason = if (statusCode == 206) "Partial Content" else "OK"
+            val contentType = forcedContentType
+                ?: resp.header("Content-Type")?.takeIf { it.isNotBlank() }
+                ?: "application/octet-stream"
+            val contentLength = resp.header("Content-Length")?.toLongOrNull() ?: body?.contentLength() ?: -1L
+            val contentRange = resp.header("Content-Range")
+            val acceptRanges = resp.header("Accept-Ranges") ?: "bytes"
+
+            val headerBuilder = StringBuilder(256)
+                .append("HTTP/1.1 ").append(statusCode).append(' ').append(statusReason).append("\r\n")
+                .append("Content-Type: ").append(contentType).append("\r\n")
+                .append("Accept-Ranges: ").append(acceptRanges).append("\r\n")
+            if (!contentRange.isNullOrBlank()) {
+                headerBuilder.append("Content-Range: ").append(contentRange).append("\r\n")
+            }
+            if (contentLength >= 0L) {
+                headerBuilder.append("Content-Length: ").append(contentLength).append("\r\n")
+            }
+            headerBuilder.append("Connection: close\r\n\r\n")
+
+            output.write(headerBuilder.toString().toByteArray(StandardCharsets.US_ASCII))
+            if (headOnly || body == null) {
+                output.flush()
+                return
+            }
+
+            val buf = ByteArray(STREAM_BUFFER_BYTES)
+            val upstreamStream = body.byteStream()
+            var completed = false
+            try {
+                while (true) {
+                    val read = upstreamStream.read(buf)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    // Unbuffered direct socket write: detects ExoPlayer seek/socket close on the very next write
+                    output.write(buf, 0, read)
+                }
+                output.flush()
+                completed = true
+            } finally {
+                if (!completed) {
+                    // Client closed socket mid-segment (e.g. user seeked) -> abort upstream download immediately
+                    runCatching { activeCall?.cancel() }
+                }
+            }
+        } catch (_: IOException) {
+            runCatching { activeCall?.cancel() }
+        } finally {
+            runCatching { activeResp?.close() }
+        }
+    }
+
+    private fun writeSimpleResponse(
+        output: OutputStream,
+        code: Int,
+        reason: String,
+        contentType: String,
+        body: ByteArray,
+        headOnly: Boolean,
+    ) {
+        val header = "HTTP/1.1 $code $reason\r\n" +
+            "Content-Type: $contentType\r\n" +
+            "Content-Length: ${body.size}\r\n" +
             "Connection: close\r\n\r\n"
         output.write(header.toByteArray(StandardCharsets.US_ASCII))
-        output.write(bytes)
+        if (!headOnly && body.isNotEmpty()) {
+            output.write(body)
+        }
         output.flush()
     }
 
+    private fun readRequestHead(input: InputStream): HttpRequestHead? {
+        val requestLine = readLine(input) ?: return null
+        val firstSpace = requestLine.indexOf(' ')
+        if (firstSpace <= 0) return null
+        val secondSpace = requestLine.indexOf(' ', firstSpace + 1)
+        val method = requestLine.substring(0, firstSpace).trim()
+        val target = if (secondSpace > firstSpace) {
+            requestLine.substring(firstSpace + 1, secondSpace).trim()
+        } else {
+            requestLine.substring(firstSpace + 1).trim()
+        }
+        if (method.isEmpty() || target.isEmpty()) return null
+
+        val headers = HashMap<String, String>()
+        var headerCount = 0
+        while (headerCount < 64) {
+            val line = readLine(input) ?: break
+            if (line.isEmpty()) break
+            headerCount++
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                val name = line.substring(0, colon).trim().lowercase()
+                val value = line.substring(colon + 1).trim()
+                headers[name] = value
+            }
+        }
+        return HttpRequestHead(method = method, rawTarget = target, headers = headers)
+    }
+
     private fun readLine(input: InputStream): String? {
-        val sb = StringBuilder()
-        while (true) {
+        val sb = StringBuilder(128)
+        while (sb.length < 16_384) {
             val b = input.read()
             if (b == -1) return if (sb.isEmpty()) null else sb.toString()
             if (b == '\n'.code) break
@@ -226,11 +691,13 @@ object LocalHlsProxy {
         for (pair in query.split('&')) {
             val idx = pair.indexOf('=')
             if (idx > 0) {
-                val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-                val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                val k = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }.getOrDefault(pair.substring(0, idx))
+                val v = runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrDefault(pair.substring(idx + 1))
                 map[k] = v
             }
         }
         return map
     }
+
+    private val URI_ATTR_REGEX = Regex("""URI="([^"]+)"""")
 }

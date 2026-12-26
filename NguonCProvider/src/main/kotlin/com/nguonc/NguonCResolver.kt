@@ -424,6 +424,7 @@ class NguonCResolver(
                 basePlaylistUrl = playlistUrl,
                 referer = "$origin/",
                 userAgent = NguonCApi.USER_AGENT,
+                videoHash = videoHash,
             )
             return ResolvedStream(
                 url = proxiedUrl,
@@ -440,6 +441,7 @@ class NguonCResolver(
                 basePlaylistUrl = playlistUrl,
                 referer = "$origin/",
                 userAgent = NguonCApi.USER_AGENT,
+                videoHash = videoHash,
             )
             return ResolvedStream(
                 url = proxiedUrl,
