@@ -154,6 +154,22 @@ class NguonCApi(
         return NguonCParser.parseDetailResponse(body)
     }
 
+    fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
+        val slug = NguonCParser.extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
+        val encodedSlug = URLEncoder.encode(slug, "UTF-8")
+        val url = "$apiBaseUrl/film/$encodedSlug"
+        val now = System.currentTimeMillis()
+        val cachedBody = synchronized(cacheLock) {
+            val hit = metadataCache[url]
+            if (hit != null && now < hit.expiresAtMs) {
+                hit.body
+            } else {
+                null
+            }
+        } ?: return null
+        return NguonCParser.parseDetailResponse(cachedBody)
+    }
+
     fun clearCache() {
         synchronized(cacheLock) {
             metadataCache.clear()
@@ -275,7 +291,7 @@ class NguonCApi(
         private const val REQUEST_TIMEOUT_SECONDS = 15L
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 450L
-        private const val MAX_CACHE_ENTRIES = 120
+        private const val MAX_CACHE_ENTRIES = 300
         private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
         private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L

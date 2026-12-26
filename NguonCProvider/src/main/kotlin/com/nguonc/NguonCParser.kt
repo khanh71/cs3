@@ -16,15 +16,14 @@ import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.TvType
-import com.lagradost.cloudstream3.addDubStatus
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
-import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import org.jsoup.Jsoup
 import java.net.URI
+import java.text.Normalizer
 
 /**
  * Stateless, deterministic parser & mapper between Nguồn C JSON schemas and Cloudstream models.
@@ -45,6 +44,30 @@ object NguonCParser {
     private val PURE_NUMBER_REGEX = Regex("""^0*(\d+(?:\.\d+)?)$""")
     private val SPECIAL_TOKEN_REGEX = Regex("""\b(ova|oad|ona|special|sp|trailer|preview|recap|movie|đặc biệt)\b""", RegexOption.IGNORE_CASE)
     private val SLUG_NUMBER_REGEX = Regex("""^(?:tap|ep|episode)-0*(\d+(?:\.\d+)?)$""", RegexOption.IGNORE_CASE)
+    private val HDCAM_REGEX = Regex("""\b(?:hd\s*-?\s*cam|hdtc|hdts)\b""", RegexOption.IGNORE_CASE)
+    private val CAMRIP_REGEX = Regex("""\bcam\s*-?\s*rip\b""", RegexOption.IGNORE_CASE)
+    private val CAM_REGEX = Regex("""\bcam\b""", RegexOption.IGNORE_CASE)
+    private val DIACRITICS_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
+    private val DUB_TOKEN_REGEX = Regex("""\bdub(?:bed)?\b""", RegexOption.IGNORE_CASE)
+    private val SUB_TOKEN_REGEX = Regex("""\bsub(?:bed)?\b""", RegexOption.IGNORE_CASE)
+    private val MIRROR_SUFFIX_REGEX = Regex("""\s*(?:#\d+|-\s*\d+|\(\d+\))\s*$""")
+    private val PURE_TRAILER_REGEX = Regex("""^(?:tap-)?(?:trailer|preview|teaser)(?:[\s_-]*\d+)?$""", RegexOption.IGNORE_CASE)
+
+    enum class AudioServerKind(val priority: Int, val defaultLabel: String) {
+        LONG_TIENG(0, "Lồng tiếng"),
+        THUYET_MINH(1, "Thuyết minh"),
+        PHU_DE(2, "Phụ đề"),
+        OTHER(3, "Máy chủ"),
+    }
+
+    data class PosterBadge(
+        val kind: AudioServerKind,
+        val label: String,
+        val episodeCount: Int? = null,
+    ) {
+        val displayText: String
+            get() = if (episodeCount != null && episodeCount > 0) "$label $episodeCount" else label
+    }
 
     fun parseListResponse(json: String?): NguonCListResponse? {
         if (json.isNullOrBlank()) return null
@@ -145,20 +168,215 @@ object NguonCParser {
         return null
     }
 
+    /**
+     * Only return a SearchQuality when the film is a CAM / theater-rip release.
+     * Standard qualities (HD, FHD, 4K, WebDL, BluRay, SD) return null so no quality badge is shown on the poster.
+     */
     fun parseSearchQuality(quality: String?, currentEpisode: String? = null): SearchQuality? {
-        val combined = listOfNotNull(quality, currentEpisode).joinToString(" ").lowercase()
+        val combined = listOfNotNull(quality, currentEpisode).joinToString(" ").trim()
         if (combined.isBlank()) return null
         return when {
-            combined.contains("hdcam") || combined.contains("hdtc") || combined.contains("hdts") -> SearchQuality.HdCam
-            Regex("""\bcam\b|camrip""").containsMatchIn(combined) -> SearchQuality.Cam
-            combined.contains("4k") -> SearchQuality.FourK
-            combined.contains("uhd") -> SearchQuality.UHD
-            combined.contains("bluray") || combined.contains("blu-ray") -> SearchQuality.BlueRay
-            combined.contains("web-dl") || combined.contains("webdl") || combined.contains("webrip") -> SearchQuality.WebRip
-            combined.contains("fhd") || combined.contains("fullhd") || combined.contains("1080") || combined.contains("hd") || combined.contains("720") -> SearchQuality.HD
-            combined.contains("dvd") -> SearchQuality.DVD
-            combined.contains("sd") || combined.contains("480") -> SearchQuality.SD
+            HDCAM_REGEX.containsMatchIn(combined) -> SearchQuality.HdCam
+            CAMRIP_REGEX.containsMatchIn(combined) -> SearchQuality.CamRip
+            CAM_REGEX.containsMatchIn(combined) -> SearchQuality.Cam
             else -> null
+        }
+    }
+
+    fun foldVietnameseAscii(input: String?): String {
+        val raw = input?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
+        val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
+        return DIACRITICS_REGEX.replace(decomposed, "")
+            .replace('đ', 'd')
+            .replace('Đ', 'D')
+            .lowercase()
+    }
+
+    fun classifyServerKind(serverOrLangName: String?): AudioServerKind {
+        val folded = foldVietnameseAscii(serverOrLangName)
+        if (folded.isEmpty()) return AudioServerKind.OTHER
+        return when {
+            folded.contains("long tieng") || folded.contains("longtieng") || DUB_TOKEN_REGEX.containsMatchIn(folded) ->
+                AudioServerKind.LONG_TIENG
+            folded.contains("thuyet minh") || folded.contains("thuyetminh") || folded.contains("voiceover") ->
+                AudioServerKind.THUYET_MINH
+            folded.contains("vietsub") || folded.contains("viet sub") || folded.contains("phu de") ||
+                folded.contains("phude") || SUB_TOKEN_REGEX.containsMatchIn(folded) ->
+                AudioServerKind.PHU_DE
+            else -> AudioServerKind.OTHER
+        }
+    }
+
+    fun cleanCustomServerLabel(rawServerName: String?): String {
+        val cleaned = rawServerName?.trim().orEmpty().replace(MIRROR_SUFFIX_REGEX, "").trim()
+        return cleaned.ifBlank { AudioServerKind.OTHER.defaultLabel }
+    }
+
+    fun sortServerSourcesByPriority(sources: List<NguonCServerSource>): List<NguonCServerSource> {
+        if (sources.size <= 1) return sources
+        return sources.withIndex()
+            .sortedWith(
+                compareBy<IndexedValue<NguonCServerSource>> { classifyServerKind(it.value.serverName).priority }
+                    .thenBy { it.index }
+            )
+            .map { it.value }
+    }
+
+    private fun isPureTrailerItem(name: String?, slug: String?): Boolean {
+        val foldedName = foldVietnameseAscii(name)
+        val foldedSlug = foldVietnameseAscii(slug)
+        if (foldedName.isEmpty() && foldedSlug.isEmpty()) return false
+        val nameIsTrailer = foldedName.isEmpty() || PURE_TRAILER_REGEX.matches(foldedName)
+        val slugIsTrailer = foldedSlug.isEmpty() || PURE_TRAILER_REGEX.matches(foldedSlug)
+        return nameIsTrailer && slugIsTrailer
+    }
+
+    /**
+     * Computes poster server badges from real `/api/film/{slug}` detail data:
+     * - Ordered strictly by: Lồng tiếng -> Thuyết minh -> Phụ đề -> other servers.
+     * - For series (Phim bộ / TV Shows / Hoạt hình bộ): each server shows its actual playable episode count.
+     * - For movies (Phim lẻ): shows which servers exist without episode count.
+     */
+    fun computePosterBadgesFromDetail(
+        detail: NguonCMovieDetail,
+        catalogPath: String? = null,
+    ): List<PosterBadge> {
+        val categories = extractCategories(detail.category)
+        val formats = categories.entries
+            .firstOrNull { it.key.equals("Định dạng", ignoreCase = true) }
+            ?.value.orEmpty()
+        val totalEpisodes = parsePositiveInt(detail.totalEpisodes)
+        val mappedEpisodes = groupAndSortEpisodes(detail.episodes)
+
+        val formatSaysMovie = formats.any { it.contains("Phim lẻ", ignoreCase = true) } ||
+            catalogPath?.contains("phim-le", ignoreCase = true) == true
+        val formatSaysSeries = formats.any {
+            it.contains("Phim bộ", ignoreCase = true) || it.contains("TV", ignoreCase = true)
+        } || catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
+            catalogPath?.contains("tv-shows", ignoreCase = true) == true
+        val tmdbType = detail.tmdb?.type?.lowercase()
+
+        val isSeries = when {
+            mappedEpisodes.size > 1 -> true
+            formatSaysMovie && (totalEpisodes == null || totalEpisodes <= 1) -> false
+            formatSaysSeries -> true
+            tmdbType == "tv" -> true
+            (totalEpisodes ?: 0) > 1 -> true
+            !formatSaysMovie && detail.currentEpisode?.contains("Tập", ignoreCase = true) == true -> true
+            else -> false
+        }
+
+        val servers = detail.episodes.orEmpty()
+        if (servers.isEmpty()) return emptyList()
+
+        data class ServerBucket(
+            val kind: AudioServerKind,
+            val label: String,
+            val firstSeenIndex: Int,
+            val servers: MutableList<NguonCEpisodeServer> = mutableListOf(),
+        )
+
+        val buckets = LinkedHashMap<String, ServerBucket>()
+        for ((idx, server) in servers.withIndex()) {
+            val playableItems = server.items.orEmpty().filter { ep ->
+                val hasEmbed = ep.embed?.trim()?.startsWith("http", ignoreCase = true) == true
+                val hasM3u8 = ep.m3u8?.trim()?.startsWith("http", ignoreCase = true) == true
+                hasEmbed || hasM3u8
+            }
+            if (playableItems.isEmpty()) continue
+
+            val rawName = server.serverName?.trim()?.takeIf { it.isNotBlank() } ?: "Máy chủ #${idx + 1}"
+            val kind = classifyServerKind(rawName)
+            val label = if (kind == AudioServerKind.OTHER) cleanCustomServerLabel(rawName) else kind.defaultLabel
+            val bucketKey = if (kind == AudioServerKind.OTHER) "OTHER:${label.lowercase()}" else kind.name
+
+            val bucket = buckets.getOrPut(bucketKey) {
+                ServerBucket(kind = kind, label = label, firstSeenIndex = idx)
+            }
+            bucket.servers.add(server.copy(items = playableItems))
+        }
+
+        if (buckets.isEmpty()) return emptyList()
+
+        val badges = mutableListOf<Pair<Int, PosterBadge>>()
+        for (bucket in buckets.values) {
+            if (!isSeries) {
+                val nonTrailerHasPlayable = bucket.servers.any { sv ->
+                    sv.items.orEmpty().any { ep -> !isPureTrailerItem(ep.name, ep.slug) }
+                }
+                if (nonTrailerHasPlayable) {
+                    badges.add(
+                        bucket.firstSeenIndex to PosterBadge(
+                            kind = bucket.kind,
+                            label = bucket.label,
+                            episodeCount = null,
+                        )
+                    )
+                }
+            } else {
+                val filteredServers = bucket.servers.map { sv ->
+                    sv.copy(
+                        items = sv.items.orEmpty().filterNot { ep -> isPureTrailerItem(ep.name, ep.slug) }
+                    )
+                }
+                val actualCount = groupAndSortEpisodes(filteredServers).size
+                if (actualCount > 0) {
+                    badges.add(
+                        bucket.firstSeenIndex to PosterBadge(
+                            kind = bucket.kind,
+                            label = bucket.label,
+                            episodeCount = actualCount,
+                        )
+                    )
+                }
+            }
+        }
+
+        return badges
+            .sortedWith(
+                compareBy<Pair<Int, PosterBadge>> { it.second.kind.priority }
+                    .thenBy { it.first }
+            )
+            .map { it.second }
+    }
+
+    /**
+     * Fallback badge computation from list-level fields (`language`, `current_episode`) used only when
+     * `/api/film/{slug}` cannot be reached within timeout.
+     */
+    fun computePosterBadgesFromListItem(
+        language: String?,
+        currentEpisode: String?,
+        isSeries: Boolean,
+    ): List<PosterBadge> {
+        val foldedCur = foldVietnameseAscii(currentEpisode)
+        if (foldedCur.contains("trailer") || foldedCur.contains("sap chieu")) {
+            return emptyList()
+        }
+
+        val epCount = if (isSeries) extractCurrentEpisodeCount(currentEpisode) else null
+        val foldedLang = foldVietnameseAscii(language)
+
+        val detectedKinds = buildList {
+            if (foldedLang.contains("long tieng") || foldedLang.contains("longtieng") || DUB_TOKEN_REGEX.containsMatchIn(foldedLang)) {
+                add(AudioServerKind.LONG_TIENG)
+            }
+            if (foldedLang.contains("thuyet minh") || foldedLang.contains("thuyetminh")) {
+                add(AudioServerKind.THUYET_MINH)
+            }
+            if (foldedLang.contains("vietsub") || foldedLang.contains("viet sub") || foldedLang.contains("phu de") ||
+                foldedLang.contains("phude") || SUB_TOKEN_REGEX.containsMatchIn(foldedLang)
+            ) {
+                add(AudioServerKind.PHU_DE)
+            }
+        }.sortedBy { it.priority }
+
+        return detectedKinds.map { kind ->
+            PosterBadge(
+                kind = kind,
+                label = kind.defaultLabel,
+                episodeCount = epCount,
+            )
         }
     }
 
@@ -287,6 +505,7 @@ object NguonCParser {
     fun MainAPI.toSearchResponse(
         item: NguonCFilmItem,
         fromSearch: Boolean = false,
+        catalogPath: String? = null,
     ): SearchResponse? {
         val slug = item.slug?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val primaryName = item.name?.trim()?.takeIf { it.isNotBlank() }
@@ -309,10 +528,14 @@ object NguonCParser {
         val parsedYear = parseYear(item.year)
         val searchQuality = parseSearchQuality(item.quality, item.currentEpisode)
         val totalEps = parsePositiveInt(item.totalEpisodes)
-        val currentEpNum = extractCurrentEpisodeCount(item.currentEpisode)
 
         val tmdbType = item.tmdb?.type?.lowercase()
+        val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
+        val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
+            catalogPath?.contains("tv-shows", ignoreCase = true) == true
         val isSeries = when {
+            catalogIsMovie && (totalEps == null || totalEps <= 1) -> false
+            catalogIsSeries -> true
             tmdbType == "movie" && (totalEps == null || totalEps <= 1) -> false
             tmdbType == "tv" -> true
             (totalEps ?: 0) > 1 -> true
@@ -321,10 +544,16 @@ object NguonCParser {
             else -> false
         }
 
-        val langText = item.language.orEmpty()
-        val hasDub = langText.contains("Thuyết minh", ignoreCase = true) ||
-            langText.contains("Lồng tiếng", ignoreCase = true)
-        val hasSub = langText.contains("Vietsub", ignoreCase = true) || !hasDub
+        val badgedPosterUrl = verticalPoster?.let { rawUrl ->
+            LocalHlsProxy.buildPosterUrl(
+                slug = slug,
+                rawPosterUrl = rawUrl,
+                fallbackLanguage = item.language,
+                fallbackCurrentEpisode = item.currentEpisode,
+                isSeriesHint = isSeries,
+                catalogPath = catalogPath,
+            )
+        }
 
         return if (isSeries) {
             newAnimeSearchResponse(
@@ -333,16 +562,10 @@ object NguonCParser {
                 type = TvType.TvSeries,
                 fix = false,
             ) {
-                this.posterUrl = verticalPoster
+                this.posterUrl = badgedPosterUrl
                 this.year = parsedYear
                 this.otherName = origName
                 this.quality = searchQuality
-                addDubStatus(
-                    dubExist = hasDub,
-                    subExist = hasSub,
-                    dubEpisodes = currentEpNum.takeIf { hasDub },
-                    subEpisodes = currentEpNum.takeIf { hasSub },
-                )
             }
         } else {
             newMovieSearchResponse(
@@ -351,7 +574,7 @@ object NguonCParser {
                 type = TvType.Movie,
                 fix = false,
             ) {
-                this.posterUrl = verticalPoster
+                this.posterUrl = badgedPosterUrl
                 this.year = parsedYear
                 this.quality = searchQuality
             }
@@ -441,10 +664,18 @@ object NguonCParser {
             }
         }
 
-        return grouped.values.sortedWith(
-            compareBy<MappedEpisodeEntry> { it.sortWeight }
-                .thenBy { it.firstSeenIndex }
-        )
+        return grouped.values
+            .onEach { entry ->
+                if (entry.sources.size > 1) {
+                    val ordered = sortServerSourcesByPriority(entry.sources)
+                    entry.sources.clear()
+                    entry.sources.addAll(ordered)
+                }
+            }
+            .sortedWith(
+                compareBy<MappedEpisodeEntry> { it.sortWeight }
+                    .thenBy { it.firstSeenIndex }
+            )
     }
 
     private fun parseEpisodeNumericValue(rawName: String, rawSlug: String): Double? {
@@ -583,7 +814,7 @@ object NguonCParser {
         val tmdbId = detail.tmdb?.id?.takeIf { it > 0 }?.toString()
 
         if (!isSeries) {
-            val movieSources = mappedEpisodes.flatMap { it.sources }
+            val movieSources = sortServerSourcesByPriority(mappedEpisodes.flatMap { it.sources })
             val payloadJson = if (movieSources.isEmpty()) {
                 ""
             } else {

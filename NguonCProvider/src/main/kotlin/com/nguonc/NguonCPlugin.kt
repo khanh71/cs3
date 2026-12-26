@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class NguonCPlugin : Plugin() {
     override fun load(context: Context) {
+        LocalHlsProxy.start()
         registerMainAPI(NguonCProvider())
     }
 }

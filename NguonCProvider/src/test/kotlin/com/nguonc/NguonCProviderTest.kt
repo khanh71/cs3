@@ -2,6 +2,7 @@ package com.nguonc
 
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.MovieLoadResponse
+import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
@@ -96,9 +97,25 @@ class NguonCProviderTest {
     fun `test live homepage and all official filter categories with pagination`() = runBlocking {
         val provider = createLiveProvider()
 
-        val latestReq = MainPageRequest("Phim mới cập nhật", "films/phim-moi-cap-nhat", false)
-        val page1 = provider.getMainPage(1, latestReq)
-        val page2 = provider.getMainPage(2, latestReq)
+        val expectedCatalogs = listOf(
+            "films/danh-sach/phim-le" to "Phim lẻ",
+            "films/danh-sach/phim-bo" to "Phim bộ",
+            "films/danh-sach/tv-shows" to "TV Shows",
+            "films/danh-sach/hoat-hinh" to "Hoạt hình",
+            "films/quoc-gia/viet-nam" to "Phim Việt Nam",
+            "films/quoc-gia/trung-quoc" to "Phim Trung Quốc",
+            "films/quoc-gia/han-quoc" to "Phim Hàn Quốc",
+            "films/quoc-gia/my" to "Phim Âu Mỹ",
+        )
+        assertEquals(
+            "Homepage must expose exact 8 requested catalogs in order",
+            expectedCatalogs,
+            provider.mainPage.map { it.data to it.name },
+        )
+
+        val firstCatalogReq = MainPageRequest("Phim lẻ", "films/danh-sach/phim-le", false)
+        val page1 = provider.getMainPage(1, firstCatalogReq)
+        val page2 = provider.getMainPage(2, firstCatalogReq)
 
         assertTrue("Page 1 must return items", page1.items.first().list.isNotEmpty())
         assertTrue("Page 1 must indicate hasNext", page1.hasNext)
@@ -110,20 +127,20 @@ class NguonCProviderTest {
 
         page1.items.first().list.forEach { item ->
             assertNotNull("Poster must be present for ${item.name}", item.posterUrl)
-            assertTrue(item.posterUrl!!.startsWith("https://"))
+            assertTrue(
+                "Poster URL must route through LocalHlsProxy /poster endpoint",
+                item.posterUrl!!.startsWith("http://127.0.0.1:") && item.posterUrl!!.contains("/poster?"),
+            )
+            // Only CAM releases may show a quality badge
+            if (item.quality != null) {
+                assertTrue(
+                    "Non-CAM quality must never appear on poster (got ${item.quality})",
+                    item.quality in setOf(SearchQuality.Cam, SearchQuality.HdCam, SearchQuality.CamRip),
+                )
+            }
         }
 
-        val categoryPaths = listOf(
-            "films/danh-sach/phim-bo" to "Phim bộ",
-            "films/danh-sach/phim-le" to "Phim lẻ",
-            "films/the-loai/hoat-hinh" to "Hoạt hình",
-            "films/danh-sach/tv-shows" to "TV Shows",
-            "films/ngon-ngu/thuyet-minh" to "Phim Thuyết minh",
-            "films/quoc-gia/han-quoc" to "Phim Hàn Quốc",
-            "films/nam-phat-hanh/2025" to "Phim Năm 2025",
-        )
-
-        for ((path, title) in categoryPaths) {
+        for ((path, title) in expectedCatalogs) {
             val resp = provider.getMainPage(1, MainPageRequest(title, path, false))
             assertTrue("Category '$title' ($path) should not be empty", resp.items.first().list.isNotEmpty())
         }
@@ -271,9 +288,9 @@ class NguonCProviderTest {
         assertEquals(4, sorted.size)
         assertEquals(listOf(1, 2, 10, null), sorted.map { it.episodeNumber })
         assertEquals(2, sorted[0].sources.size)
-        assertEquals(listOf("Vietsub #1", "Thuyết minh #1"), sorted[0].sources.map { it.serverName })
-        assertEquals("tap-1", sorted[0].sources[0].episodeSlug)
-        assertEquals("tap-01", sorted[0].sources[1].episodeSlug)
+        assertEquals(listOf("Thuyết minh #1", "Vietsub #1"), sorted[0].sources.map { it.serverName })
+        assertEquals("tap-01", sorted[0].sources[0].episodeSlug)
+        assertEquals("tap-1", sorted[0].sources[1].episodeSlug)
         assertEquals("OVA Đặc Biệt", sorted[3].rawName)
 
         val emptyCategoryJson = """
@@ -422,6 +439,115 @@ class NguonCProviderTest {
         assertFalse("Proxied playlist must not expose .png segments", proxiedM3u8.contains(".png"))
         assertEquals(1, subs.size)
         assertEquals("https://embed99.streamc.xyz/subs/vi.vtt", subs[0].url)
+    }
+
+    @Test
+    fun `test poster badges CAM-only quality per-server episode counts movie servers and priority order`() = runBlocking {
+        // 1. Quality badge: hidden unless CAM
+        assertNull(NguonCParser.parseSearchQuality("HD", "FULL"))
+        assertNull(NguonCParser.parseSearchQuality("FHD", "Tập 12"))
+        assertNull(NguonCParser.parseSearchQuality("4K", "Hoàn tất (16/16)"))
+        assertNull(NguonCParser.parseSearchQuality("BluRay", null))
+        assertEquals(SearchQuality.Cam, NguonCParser.parseSearchQuality("CAM", "FULL"))
+        assertEquals(SearchQuality.HdCam, NguonCParser.parseSearchQuality("HDCAM", "FULL"))
+        assertEquals(SearchQuality.HdCam, NguonCParser.parseSearchQuality("HDTC", null))
+        assertEquals(SearchQuality.CamRip, NguonCParser.parseSearchQuality("CAMRIP", null))
+
+        // 2. Series: actual episode count per server + strict order Lồng tiếng -> Thuyết minh -> Phụ đề
+        val seriesDetail = NguonCMovieDetail(
+            name = "Phim Bộ Đa Server",
+            slug = "phim-bo-da-server",
+            totalEpisodes = 30,
+            currentEpisode = "Tập 25",
+            episodes = listOf(
+                NguonCEpisodeServer(
+                    serverName = "Vietsub #1",
+                    items = (1..25).map {
+                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed1.streamc.xyz/embed.php?hash=vs$it")
+                    } + NguonCEpisodeItem(name = "Trailer", slug = "trailer", embed = "https://embed1.streamc.xyz/embed.php?hash=tr")
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Vietsub #2",
+                    items = (1..20).map {
+                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed2.streamc.xyz/embed.php?hash=vsb$it")
+                    }
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Thuyết minh #1",
+                    items = (1..18).map {
+                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed3.streamc.xyz/embed.php?hash=tm$it")
+                    }
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Lồng Tiếng #1",
+                    items = (1..12).map {
+                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed4.streamc.xyz/embed.php?hash=lt$it")
+                    }
+                ),
+            ),
+        )
+        val seriesBadges = NguonCParser.computePosterBadgesFromDetail(seriesDetail, "films/danh-sach/phim-bo")
+        assertEquals(
+            listOf("Lồng tiếng 12", "Thuyết minh 18", "Phụ đề 25"),
+            seriesBadges.map { it.displayText },
+        )
+
+        // 3. Movie (Phim lẻ): show available servers without episode counts, ordered Lồng tiếng -> Thuyết minh -> Phụ đề
+        val movieDetail = NguonCMovieDetail(
+            name = "Phim Lẻ Đa Server",
+            slug = "phim-le-da-server",
+            totalEpisodes = 1,
+            currentEpisode = "FULL",
+            episodes = listOf(
+                NguonCEpisodeServer(
+                    serverName = "Vietsub #1",
+                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed1.streamc.xyz/embed.php?hash=m1"))
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Thuyết minh #1",
+                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed2.streamc.xyz/embed.php?hash=m2"))
+                ),
+                NguonCEpisodeServer(
+                    serverName = "Lồng Tiếng #1",
+                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed3.streamc.xyz/embed.php?hash=m3"))
+                ),
+            ),
+        )
+        val movieBadges = NguonCParser.computePosterBadgesFromDetail(movieDetail, "films/danh-sach/phim-le")
+        assertEquals(
+            listOf("Lồng tiếng", "Thuyết minh", "Phụ đề"),
+            movieBadges.map { it.displayText },
+        )
+
+        // 4. Live end-to-end /poster verification on real series with distinct server counts (cau-lac-bo-bao-thu: TM 17 vs VS 12)
+        val liveProvider = createLiveProvider()
+        val liveDetail = liveProvider.api.getFilmDetail("cau-lac-bo-bao-thu")?.movie
+        assertNotNull("cau-lac-bo-bao-thu must exist on live API", liveDetail)
+        val rawThumb = NguonCParser.resolveVerticalPoster(
+            liveDetail!!.thumbUrl,
+            liveDetail.thumbUrlWebp,
+            liveDetail.posterUrl,
+            liveDetail.posterUrlWebp,
+        )
+        assertNotNull(rawThumb)
+        val proxyPosterUrl = LocalHlsProxy.buildPosterUrl(
+            slug = "cau-lac-bo-bao-thu",
+            rawPosterUrl = rawThumb!!,
+            fallbackLanguage = liveDetail.language,
+            fallbackCurrentEpisode = liveDetail.currentEpisode,
+            isSeriesHint = true,
+            catalogPath = "films/danh-sach/phim-bo",
+        )
+        okHttpClient.newCall(Request.Builder().url(proxyPosterUrl).get().build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val bodyBytes = resp.body.bytes()
+            assertTrue("Proxied poster must contain valid image bytes", bodyBytes.size > 1024)
+            val rawBadgeHdr = resp.header("X-NguonC-Badges").orEmpty()
+            val decodedBadges = rawBadgeHdr.split('|')
+                .filter { it.isNotBlank() }
+                .map { java.net.URLDecoder.decode(it, "UTF-8") }
+            assertEquals(listOf("Thuyết minh 17", "Phụ đề 12"), decodedBadges)
+        }
     }
 
     @Test

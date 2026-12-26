@@ -19,7 +19,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import java.util.Calendar
 
 /**
  * Direct Cloudstream Provider for Nguồn C (https://phim.nguonc.com).
@@ -40,6 +39,10 @@ class NguonCProvider(
     internal val resolver: NguonCResolver = NguonCResolver(),
 ) : MainAPI() {
 
+    init {
+        LocalHlsProxy.bindApi(api)
+    }
+
     override var mainUrl: String = NguonCApi.DEFAULT_SITE_URL
     override var name: String = "Nguồn C"
     override var lang: String = "vi"
@@ -55,38 +58,15 @@ class NguonCProvider(
         TvType.AsianDrama,
     )
 
-    private val currentYear: Int = Calendar.getInstance().get(Calendar.YEAR).coerceAtLeast(2025)
-
     override val mainPage = mainPageOf(
-        // 1. Latest & Core Catalogs (/films/phim-moi-cap-nhat & /films/danh-sach/{slug})
-        "films/phim-moi-cap-nhat" to "Phim mới cập nhật",
-        "films/danh-sach/phim-bo" to "Phim bộ",
         "films/danh-sach/phim-le" to "Phim lẻ",
-        "films/the-loai/hoat-hinh" to "Hoạt hình",
+        "films/danh-sach/phim-bo" to "Phim bộ",
         "films/danh-sach/tv-shows" to "TV Shows",
-        // 2. Audio / Subtitle Tracks (/films/ngon-ngu/{slug})
-        "films/ngon-ngu/thuyet-minh" to "Phim Thuyết minh",
-        "films/ngon-ngu/long-tieng" to "Phim Lồng tiếng",
-        "films/ngon-ngu/vietsub" to "Phim Vietsub",
-        // 3. Popular Genres (/films/the-loai/{slug})
-        "films/the-loai/hanh-dong" to "Hành Động",
-        "films/the-loai/co-trang" to "Cổ Trang",
-        "films/the-loai/tinh-cam" to "Tình Cảm",
-        "films/the-loai/kinh-di" to "Kinh Dị",
-        "films/the-loai/khoa-hoc-vien-tuong" to "Khoa Học Viễn Tưởng",
-        "films/the-loai/hinh-su" to "Hình Sự",
-        "films/the-loai/phim-hai" to "Phim Hài",
-        "films/the-loai/tam-ly" to "Tâm Lý",
-        // 4. Countries (/films/quoc-gia/{slug})
-        "films/quoc-gia/han-quoc" to "Phim Hàn Quốc",
-        "films/quoc-gia/trung-quoc" to "Phim Trung Quốc",
-        "films/quoc-gia/my" to "Phim Âu Mỹ",
-        "films/quoc-gia/nhat-ban" to "Phim Nhật Bản",
+        "films/danh-sach/hoat-hinh" to "Hoạt hình",
         "films/quoc-gia/viet-nam" to "Phim Việt Nam",
-        "films/quoc-gia/thai-lan" to "Phim Thái Lan",
-        // 5. Release Year (/films/nam-phat-hanh/{year})
-        "films/nam-phat-hanh/$currentYear" to "Phim Năm $currentYear",
-        "films/nam-phat-hanh/${currentYear - 1}" to "Phim Năm ${currentYear - 1}",
+        "films/quoc-gia/trung-quoc" to "Phim Trung Quốc",
+        "films/quoc-gia/han-quoc" to "Phim Hàn Quốc",
+        "films/quoc-gia/my" to "Phim Âu Mỹ",
     )
 
     override suspend fun getMainPage(
@@ -98,7 +78,7 @@ class NguonCProvider(
         val rawItems = response?.items.orEmpty()
         val mapped = rawItems
             .distinctBy { it.slug }
-            .mapNotNull { toSearchResponse(it, fromSearch = false) }
+            .mapNotNull { toSearchResponse(it, fromSearch = false, catalogPath = request.data) }
 
         val hasNext = NguonCParser.hasNextPage(
             paginate = response?.paginate,
@@ -154,32 +134,51 @@ class NguonCProvider(
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val payload = NguonCParser.parseLinkPayload(data) ?: return false
-        val sources = payload.sources
-        if (sources.isEmpty()) return false
+        val orderedSources = NguonCParser.sortServerSourcesByPriority(payload.sources)
+        if (orderedSources.isEmpty()) return false
 
-        // Resolve all servers for the chosen episode concurrently (e.g. Vietsub #1 + Thuyết minh #1 + Lồng Tiếng #1)
+        data class SourceResolution(
+            val succeeded: Boolean,
+            val subtitles: List<SubtitleFile>,
+            val links: List<ExtractorLink>,
+        )
+
+        // Resolve all servers concurrently, then emit in deterministic priority order:
+        // Lồng tiếng -> Thuyết minh -> Phụ đề (Vietsub) -> other servers.
         // Each server runs isolated so one broken mirror never breaks playback on healthy mirrors.
-        val results = coroutineScope {
-            sources.map { source ->
+        val resolutions = coroutineScope {
+            orderedSources.map { source ->
                 async {
-                    try {
+                    val localSubs = mutableListOf<SubtitleFile>()
+                    val localLinks = mutableListOf<ExtractorLink>()
+                    val ok = try {
                         resolver.resolveSourceAndEmit(
                             providerName = name,
                             movieSlug = payload.movieSlug,
                             qualityHint = payload.quality,
                             source = source,
-                            subtitleCallback = subtitleCallback,
-                            callback = callback,
+                            subtitleCallback = { synchronized(localSubs) { localSubs.add(it) } },
+                            callback = { synchronized(localLinks) { localLinks.add(it) } },
                         )
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Exception) {
                         false
                     }
+                    SourceResolution(ok && localLinks.isNotEmpty(), localSubs, localLinks)
                 }
             }.awaitAll()
         }
 
-        return results.any { it }
+        var emittedAny = false
+        for (res in resolutions) {
+            if (res.succeeded) {
+                emittedAny = true
+                res.subtitles.forEach(subtitleCallback)
+                res.links.forEach(callback)
+            }
+        }
+
+        return emittedAny
     }
 }
