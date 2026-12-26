@@ -6,7 +6,8 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 buildscript {
     repositories {
         google()
-        mavenCentral()
+        // Google Cloud official mirror of Maven Central: avoids HTTP 429 rate limits on shared GitHub Actions IPs
+        maven("https://maven-central.storage-download.googleapis.com/maven2/")
         maven("https://jitpack.io")
     }
 
@@ -21,7 +22,7 @@ buildscript {
 allprojects {
     repositories {
         google()
-        mavenCentral()
+        maven("https://maven-central.storage-download.googleapis.com/maven2/")
         maven("https://jitpack.io")
     }
 }

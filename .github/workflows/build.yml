@@ -30,6 +30,29 @@ jobs:
           java-version: "21"
           cache: "gradle"
 
+      - name: Configure Google Maven Central Mirror for CI
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def GOOGLE_MAVEN_CENTRAL = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def rewriteCentral = { repo ->
+              if (repo instanceof MavenArtifactRepository) {
+                  def u = repo.url?.toString() ?: ""
+                  if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                      repo.setUrl(GOOGLE_MAVEN_CENTRAL)
+                  }
+              }
+          }
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement.repositories.all(rewriteCentral)
+              settings.dependencyResolutionManagement.repositories.all(rewriteCentral)
+          }
+          gradle.allprojects { project ->
+              project.buildscript.repositories.all(rewriteCentral)
+              project.repositories.all(rewriteCentral)
+          }
+          EOF
+
       - name: Prepare Pre-installed Android SDK (API 35)
         env:
           ANDROID_SDK_ROOT: ${{ env.ANDROID_HOME }}
@@ -50,7 +73,17 @@ jobs:
         run: |
           rm -f local.properties
           chmod +x gradlew
-          ./gradlew make makePluginsJson --no-daemon
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt $attempt..."
+            if ./gradlew make makePluginsJson --no-daemon --max-workers=2; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "Transient repository error, waiting 15s before retry..."
+            sleep 15
+          done
           mkdir -p publish_out
           cp NguonCProvider/build/*.cs3 publish_out/
           cp build/plugins.json publish_out/
