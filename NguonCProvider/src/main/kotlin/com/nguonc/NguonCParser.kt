@@ -16,6 +16,8 @@ import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.DubStatus
+import com.lagradost.cloudstream3.addDubStatus
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newMovieLoadResponse
@@ -319,13 +321,24 @@ object NguonCParser {
                         items = sv.items.orEmpty().filterNot { ep -> isPureTrailerItem(ep.name, ep.slug) }
                     )
                 }
-                val actualCount = groupAndSortEpisodes(filteredServers).size
-                if (actualCount > 0) {
+                // Badge number = highest episode number of this server (usually the last element), not item count.
+                val maxEpisode = filteredServers
+                    .flatMap { it.items.orEmpty() }
+                    .mapNotNull { ep ->
+                        val n = parseEpisodeNumericValue(
+                            ep.name?.trim().orEmpty(),
+                            ep.slug?.trim().orEmpty(),
+                        )
+                        n?.toInt()?.takeIf { it > 0 }
+                    }
+                    .maxOrNull()
+                val hasPlayable = filteredServers.any { it.items.orEmpty().isNotEmpty() }
+                if (hasPlayable) {
                     badges.add(
                         bucket.firstSeenIndex to PosterBadge(
                             kind = bucket.kind,
                             label = bucket.label,
-                            episodeCount = actualCount,
+                            episodeCount = maxEpisode,
                         )
                     )
                 }
@@ -506,6 +519,7 @@ object NguonCParser {
         item: NguonCFilmItem,
         fromSearch: Boolean = false,
         catalogPath: String? = null,
+        detail: NguonCMovieDetail? = null,
     ): SearchResponse? {
         val slug = item.slug?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val primaryName = item.name?.trim()?.takeIf { it.isNotBlank() }
@@ -544,39 +558,34 @@ object NguonCParser {
             else -> false
         }
 
-        val badgedPosterUrl = verticalPoster?.let { rawUrl ->
-            LocalHlsProxy.buildPosterUrl(
-                slug = slug,
-                rawPosterUrl = rawUrl,
-                fallbackLanguage = item.language,
-                fallbackCurrentEpisode = item.currentEpisode,
-                isSeriesHint = isSeries,
-                catalogPath = catalogPath,
-            )
-        }
-
-        return if (isSeries) {
-            newAnimeSearchResponse(
-                name = displayTitle,
-                url = itemUrl,
-                type = TvType.TvSeries,
-                fix = false,
-            ) {
-                this.posterUrl = badgedPosterUrl
-                this.year = parsedYear
-                this.otherName = origName
-                this.quality = searchQuality
-            }
+        // Real per-server data when detail is available, otherwise list-level fallback.
+        // Cloudstream only has 2 badge slots (Dub / Sub): keep the first 2 by priority, drop the rest.
+        val badges = (if (detail != null) {
+            computePosterBadgesFromDetail(detail, catalogPath)
         } else {
-            newMovieSearchResponse(
-                name = displayTitle,
-                url = itemUrl,
-                type = TvType.Movie,
-                fix = false,
-            ) {
-                this.posterUrl = badgedPosterUrl
-                this.year = parsedYear
-                this.quality = searchQuality
+            computePosterBadgesFromListItem(item.language, item.currentEpisode, isSeries)
+        }).take(2)
+
+        return newAnimeSearchResponse(
+            name = displayTitle,
+            url = itemUrl,
+            type = if (isSeries) TvType.TvSeries else TvType.Movie,
+            fix = false,
+        ) {
+            this.posterUrl = verticalPoster
+            this.year = parsedYear
+            this.otherName = origName
+            this.quality = searchQuality
+            when (badges.size) {
+                1 -> {
+                    val b = badges[0]
+                    val status = if (b.kind == AudioServerKind.PHU_DE) DubStatus.Subbed else DubStatus.Dubbed
+                    addDubStatus(status, b.episodeCount)
+                }
+                2 -> {
+                    addDubStatus(DubStatus.Dubbed, badges[0].episodeCount)
+                    addDubStatus(DubStatus.Subbed, badges[1].episodeCount)
+                }
             }
         }
     }

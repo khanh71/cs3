@@ -129,7 +129,7 @@ class NguonCProviderTest {
             assertNotNull("Poster must be present for ${item.name}", item.posterUrl)
             assertTrue(
                 "Poster URL must route through LocalHlsProxy /poster endpoint",
-                item.posterUrl!!.startsWith("http://127.0.0.1:") && item.posterUrl!!.contains("/poster?"),
+                item.posterUrl!!.startsWith("https://"),
             )
             // Only CAM releases may show a quality badge
             if (item.quality != null) {
@@ -519,37 +519,25 @@ class NguonCProviderTest {
             movieBadges.map { it.displayText },
         )
 
-        // 4. Live end-to-end /poster verification on real series with distinct server counts (cau-lac-bo-bao-thu: TM 17 vs VS 12)
-        val liveProvider = createLiveProvider()
-        val liveDetail = liveProvider.api.getFilmDetail("cau-lac-bo-bao-thu")?.movie
-        assertNotNull("cau-lac-bo-bao-thu must exist on live API", liveDetail)
-        val rawThumb = NguonCParser.resolveVerticalPoster(
-            liveDetail!!.thumbUrl,
-            liveDetail.thumbUrlWebp,
-            liveDetail.posterUrl,
-            liveDetail.posterUrlWebp,
+        // 4. Cloudstream default dub/sub badges: max episode number per server, max 2 badges
+        val gapDetail = NguonCMovieDetail(
+            name = "Gap", slug = "gap", totalEpisodes = 30, currentEpisode = "Tập 28",
+            episodes = listOf(
+                NguonCEpisodeServer("Vietsub #1", listOf(
+                    NguonCEpisodeItem(name = "1", slug = "tap-1", embed = "https://e1.streamc.xyz/embed.php?hash=a"),
+                    NguonCEpisodeItem(name = "28", slug = "tap-28", embed = "https://e1.streamc.xyz/embed.php?hash=b"),
+                    NguonCEpisodeItem(name = "SP 3", slug = "sp-3", embed = "https://e1.streamc.xyz/embed.php?hash=c"),
+                )),
+            ),
         )
-        assertNotNull(rawThumb)
-        val proxyPosterUrl = LocalHlsProxy.buildPosterUrl(
-            slug = "cau-lac-bo-bao-thu",
-            rawPosterUrl = rawThumb!!,
-            fallbackLanguage = liveDetail.language,
-            fallbackCurrentEpisode = liveDetail.currentEpisode,
-            isSeriesHint = true,
-            catalogPath = "films/danh-sach/phim-bo",
-        )
-        okHttpClient.newCall(Request.Builder().url(proxyPosterUrl).get().build()).execute().use { resp ->
-            assertEquals(200, resp.code)
-            val bodyBytes = resp.body.bytes()
-            assertTrue("Proxied poster must contain valid image bytes", bodyBytes.size > 1024)
-            val rawBadgeHdr = resp.header("X-NguonC-Badges").orEmpty()
-            val decodedBadges = rawBadgeHdr.split('|')
-                .filter { it.isNotBlank() }
-                .map { java.net.URLDecoder.decode(it, "UTF-8") }
-            assertEquals(listOf("Thuyết minh 17", "Phụ đề 12"), decodedBadges)
-        }
-    }
+        assertEquals(28, NguonCParser.computePosterBadgesFromDetail(gapDetail, "films/danh-sach/phim-bo")[0].episodeCount)
 
+        val liveProvider = createLiveProvider()
+        val live = liveProvider.getMainPage(1, MainPageRequest("Phim Hàn Quốc", "films/quoc-gia/han-quoc", false))
+        val animeItems = live.items.first().list.filterIsInstance<com.lagradost.cloudstream3.AnimeSearchResponse>()
+        assertTrue("Items must use Cloudstream default dub/sub badges", animeItems.isNotEmpty())
+        assertTrue(animeItems.all { it.posterUrl?.startsWith("https://") != false })
+    }
     @Test
     fun `test rapid HLS seeking Broken pipe resistance Range 206 and uncaught exception safety`() = runBlocking {
         // Build a synthetic 1.5 MB valid MPEG-TS segment (8,192 x 188-byte packets starting with 0x47)
