@@ -180,17 +180,80 @@ data class StreamCLegacyObf(
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class TmdbMediaResponse(
     @JsonProperty("id") val id: Int? = null,
+    @JsonProperty("adult") val adult: Boolean? = null,
     @JsonProperty("title") val title: String? = null,
     @JsonProperty("original_title") val originalTitle: String? = null,
     @JsonProperty("name") val name: String? = null,
     @JsonProperty("original_name") val originalName: String? = null,
+    @JsonProperty("overview") val overview: String? = null,
+    @JsonProperty("backdrop_path") val backdropPath: String? = null,
     @JsonProperty("release_date") val releaseDate: String? = null,
     @JsonProperty("first_air_date") val firstAirDate: String? = null,
     @JsonProperty("imdb_id") val imdbId: String? = null,
+    @JsonProperty("runtime") val runtime: Int? = null,
+    @JsonProperty("episode_run_time") val episodeRunTime: List<Int>? = null,
+    @JsonProperty("last_episode_to_air") val lastEpisodeToAir: TmdbEpisodeItem? = null,
+    @JsonProperty("seasons") val seasons: List<TmdbSeasonSummary>? = null,
     @JsonProperty("vote_average") val voteAverage: Double? = null,
     @JsonProperty("vote_count") val voteCount: Int? = null,
     @JsonProperty("credits") val credits: TmdbCreditsResponse? = null,
     @JsonProperty("aggregate_credits") val aggregateCredits: TmdbAggregateCreditsResponse? = null,
+    @JsonProperty("release_dates") val releaseDates: TmdbReleaseDatesEnvelope? = null,
+    @JsonProperty("content_ratings") val contentRatings: TmdbContentRatingsEnvelope? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbReleaseDatesEnvelope(
+    @JsonProperty("results") val results: List<TmdbReleaseCountry>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbReleaseCountry(
+    @JsonProperty("iso_3166_1") val iso31661: String? = null,
+    @JsonProperty("release_dates") val releaseDates: List<TmdbReleaseDateEntry>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbReleaseDateEntry(
+    @JsonProperty("certification") val certification: String? = null,
+    @JsonProperty("type") val type: Int? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbContentRatingsEnvelope(
+    @JsonProperty("results") val results: List<TmdbContentRatingEntry>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbContentRatingEntry(
+    @JsonProperty("iso_3166_1") val iso31661: String? = null,
+    @JsonProperty("rating") val rating: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbSeasonSummary(
+    @JsonProperty("season_number") val seasonNumber: Int? = null,
+    @JsonProperty("episode_count") val episodeCount: Int? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbSeasonDetailResponse(
+    @JsonProperty("id") val id: Int? = null,
+    @JsonProperty("season_number") val seasonNumber: Int? = null,
+    @JsonProperty("episodes") val episodes: List<TmdbEpisodeItem>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TmdbEpisodeItem(
+    @JsonProperty("episode_number") val episodeNumber: Int? = null,
+    @JsonProperty("season_number") val seasonNumber: Int? = null,
+    @JsonProperty("name") val name: String? = null,
+    @JsonProperty("overview") val overview: String? = null,
+    @JsonProperty("still_path") val stillPath: String? = null,
+    @JsonProperty("air_date") val airDate: String? = null,
+    @JsonProperty("vote_average") val voteAverage: Double? = null,
+    @JsonProperty("vote_count") val voteCount: Int? = null,
+    @JsonProperty("runtime") val runtime: Int? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)

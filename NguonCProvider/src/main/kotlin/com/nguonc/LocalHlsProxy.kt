@@ -61,11 +61,15 @@ object LocalHlsProxy {
     private const val MAX_STORED_PLAYLISTS = 64
     private const val STREAM_BUFFER_BYTES = 32 * 1024
     private const val POSTER_CACHE_TTL_MS = 5 * 60 * 1000L
-    private const val MAX_CACHED_POSTERS = 64
+    private const val MAX_CACHED_POSTERS = 36
     private const val POSTER_DETAIL_TIMEOUT_MS = 6_000L
+    // Minimum render width so vector badge text is drawn at native Retina/FHD sharpness
+    // (eliminates upscaling blur on 180px-336px source thumbnails)
+    private const val MIN_CRISP_POSTER_WIDTH = 600
+    private const val MAX_CRISP_POSTER_WIDTH = 900
     // Cloudstream vertical poster CardView display aspect ratio (~110dp x 174dp = 0.632)
     private const val CLOUDSTREAM_CARD_ASPECT = 0.632f
-    private const val POSTER_RENDER_VERSION = "v4"
+    private const val POSTER_RENDER_VERSION = "v8"
     private val PREFERRED_PORTS = intArrayOf(43829, 43830, 43831, 43832)
 
     private data class CachedPoster(
@@ -797,12 +801,8 @@ object LocalHlsProxy {
         val (finalBytes, finalContentType) = if (badges.isEmpty()) {
             upstreamImage.first to upstreamImage.second
         } else {
-            val renderedJpeg = renderBadgesOntoPoster(upstreamImage.first, badges)
-            if (renderedJpeg != null) {
-                renderedJpeg to "image/jpeg"
-            } else {
-                upstreamImage.first to upstreamImage.second
-            }
+            renderBadgesOntoPoster(upstreamImage.first, badges)
+                ?: (upstreamImage.first to upstreamImage.second)
         }
 
         synchronized(posterCacheLock) {
@@ -931,68 +931,101 @@ object LocalHlsProxy {
         )
     }
 
+    internal fun computeCrispCanvasDimensions(
+        srcWidth: Int,
+        srcHeight: Int,
+        minWidth: Int = MIN_CRISP_POSTER_WIDTH,
+        maxWidth: Int = MAX_CRISP_POSTER_WIDTH,
+    ): Pair<Int, Int> {
+        if (srcWidth <= 0 || srcHeight <= 0) return srcWidth to srcHeight
+        return when {
+            srcWidth < minWidth -> {
+                val factor = minWidth.toFloat() / srcWidth.toFloat()
+                minWidth to (srcHeight * factor).toInt().coerceAtLeast(1)
+            }
+            srcWidth > maxWidth -> {
+                val factor = maxWidth.toFloat() / srcWidth.toFloat()
+                maxWidth to (srcHeight * factor).toInt().coerceAtLeast(1)
+            }
+            else -> srcWidth to srcHeight
+        }
+    }
+
     private fun renderBadgesOntoPoster(
         sourceBytes: ByteArray,
         badges: List<NguonCParser.PosterBadge>,
-    ): ByteArray? {
+    ): Pair<ByteArray, String>? {
         if (badges.isEmpty()) return null
         var decoded: Bitmap? = null
-        var mutable: Bitmap? = null
+        var workBitmap: Bitmap? = null
         return try {
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
-                inMutable = true
+                inScaled = false
             }
             decoded = BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, opts) ?: return null
-            val width = decoded.width
-            val height = decoded.height
-            if (width <= 0 || height <= 0) return null
+            val srcW = decoded.width
+            val srcH = decoded.height
+            if (srcW <= 0 || srcH <= 0) return null
 
-            mutable = if (decoded.isMutable && decoded.config == Bitmap.Config.ARGB_8888) {
-                decoded
-            } else {
-                decoded.copy(Bitmap.Config.ARGB_8888, true) ?: return null
-            }
+            // Upscale low-resolution thumbnails (e.g. 200x300 or 336x504) to at least 600px width BEFORE
+            // drawing vector pills and typography so badge edges and text render at native screen sharpness.
+            val (targetW, targetH) = computeCrispCanvasDimensions(srcW, srcH)
+            val created = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            @Suppress("SENSELESS_COMPARISON")
+            if (created == null) return null // Guard against JVM unit-test stub returning null
+            workBitmap = created
+            val canvas = Canvas(workBitmap)
 
-            val canvas = Canvas(mutable)
-            val safeBox = computeTopRightSafeViewport(width, height)
-            val visibleWidth = safeBox.width.coerceAtLeast(64f)
-            val visibleHeight = safeBox.height.coerceAtLeast(96f)
+            val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+            canvas.drawBitmap(
+                decoded,
+                null,
+                RectF(0f, 0f, targetW.toFloat(), targetH.toFloat()),
+                bitmapPaint,
+            )
 
-            // Scale relative to visible card width (~318px on standard 336x504 Nguồn C posters)
-            val scale = (visibleWidth / 318f).coerceIn(0.55f, 3.5f)
+            val safeBox = computeTopRightSafeViewport(targetW, targetH)
+            val visibleWidth = safeBox.width.coerceAtLeast(120f)
+            val visibleHeight = safeBox.height.coerceAtLeast(180f)
 
-            // Inset from the visible top-right corner so CardView's rounded corner radius (~19px on 318px width)
-            // never clips or touches the top-right corner of the first badge pill.
-            val marginRight = 10f * scale
-            val marginTop = 10f * scale
-            val rightAnchorX = safeBox.right - marginRight
-            var currentY = safeBox.top + marginTop
+            // Reference visible card width = 568px (corresponding to a 600x900 2:3 poster inside 0.632 card)
+            val scale = (visibleWidth / 568f).coerceIn(0.6f, 2.5f)
 
-            val gapY = 5f * scale
-            val padX = 10.5f * scale
-            val pillHeight = 25f * scale
-            val cornerRadius = pillHeight * 0.5f // Clean rounded capsule matching Cloudstream's native top-right aesthetic
-            val maxPillWidth = (visibleWidth - marginRight * 2f) * 0.84f
-            val baseTextSize = 13.8f * scale
+            // Inset from visible top-right corner so CardView's rounded corner never clips the top pill
+            val marginRight = kotlin.math.round(16f * scale)
+            val marginTop = kotlin.math.round(16f * scale)
+            val rightAnchorX = kotlin.math.round(safeBox.right - marginRight)
+            var currentY = kotlin.math.round(safeBox.top + marginTop)
+
+            val gapY = kotlin.math.round(9f * scale)
+            val padX = kotlin.math.round(20f * scale)
+            val pillHeight = kotlin.math.round(52f * scale).coerceAtLeast(24f)
+            val cornerRadius = pillHeight * 0.5f
+            val maxPillWidth = (visibleWidth - marginRight * 2f) * 0.88f
+            // Prominent, clear font size (~5.8% of visible card width -> ~16px on a 274px phone poster card,
+            // matching Cloudstream's native badge legibility)
+            val baseTextSize = 33f * scale
 
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = 0xFFFFFFFF.toInt()
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                isFakeBoldText = false
+                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                isLinearText = true
+                hinting = Paint.HINTING_ON
                 textSize = baseTextSize
+                setShadowLayer(2.2f * scale, 0f, 1.2f * scale, 0x88000000.toInt())
             }
             val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
-                color = 0x52000000
+                color = 0x5C000000
             }
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
             }
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = 1f * scale
-                color = 0x45FFFFFF
+                strokeWidth = (1.6f * scale).coerceAtLeast(1f)
+                color = 0x58FFFFFF
             }
 
             for (badge in badges) {
@@ -1001,27 +1034,29 @@ object LocalHlsProxy {
 
                 textPaint.textSize = baseTextSize
                 var textWidth = textPaint.measureText(label)
-                val maxTextWidth = (maxPillWidth - padX * 2f).coerceAtLeast(28f * scale)
+                val maxTextWidth = (maxPillWidth - padX * 2f).coerceAtLeast(56f * scale)
                 if (textWidth > maxTextWidth && textWidth > 0f) {
-                    textPaint.textSize = (baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(10.5f * scale)
+                    textPaint.textSize = (baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(21f * scale)
                     textWidth = textPaint.measureText(label)
                 }
 
-                val pillWidth = (textWidth + padX * 2f).coerceAtMost(maxPillWidth)
-                val leftX = (rightAnchorX - pillWidth).coerceAtLeast(safeBox.left + marginRight)
+                val pillWidth = kotlin.math.ceil((textWidth + padX * 2f).toDouble()).toFloat().coerceAtMost(maxPillWidth)
+                val leftX = kotlin.math.round(rightAnchorX - pillWidth).coerceAtLeast(safeBox.left + marginRight)
                 val topY = currentY
-                val bottomY = currentY + pillHeight
+                val bottomY = topY + pillHeight
                 val centerY = (topY + bottomY) * 0.5f
                 val centerX = (leftX + rightAnchorX) * 0.5f
                 val rect = RectF(leftX, topY, rightAnchorX, bottomY)
-                val shadowRect = RectF(leftX, topY + 1.5f * scale, rightAnchorX, bottomY + 1.5f * scale)
+                val shadowOffset = kotlin.math.round(2.5f * scale).coerceAtLeast(1f)
+                val shadowRect = RectF(leftX, topY + shadowOffset, rightAnchorX, bottomY + shadowOffset)
 
+                // High-contrast, near-opaque colors so white text stays crisp over bright/busy poster art
                 bgPaint.color = when (badge.kind) {
-                    NguonCParser.AudioServerKind.LONG_TIENG -> 0xEEB45309.toInt()  // Warm Amber
-                    NguonCParser.AudioServerKind.THUYET_MINH -> 0xEE1D4ED8.toInt() // Royal Blue
-                    NguonCParser.AudioServerKind.PHU_DE -> 0xEE18181B.toInt()      // Sleek Dark Zinc
-                    NguonCParser.AudioServerKind.TRAILER -> 0xEEBE123C.toInt()     // Crimson Rose
-                    NguonCParser.AudioServerKind.OTHER -> 0xEE18181B.toInt()
+                    NguonCParser.AudioServerKind.LONG_TIENG -> 0xF6C2410C.toInt()  // Rich Deep Orange
+                    NguonCParser.AudioServerKind.THUYET_MINH -> 0xF61D4ED8.toInt() // Crisp Royal Blue
+                    NguonCParser.AudioServerKind.PHU_DE -> 0xF618181B.toInt()      // Solid Charcoal Black
+                    NguonCParser.AudioServerKind.TRAILER -> 0xF6BE123C.toInt()     // Vivid Crimson
+                    NguonCParser.AudioServerKind.OTHER -> 0xF618181B.toInt()
                 }
 
                 canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
@@ -1029,24 +1064,32 @@ object LocalHlsProxy {
                 canvas.drawRoundRect(rect, cornerRadius, cornerRadius, borderPaint)
 
                 val fm = textPaint.fontMetrics
-                val baseline = centerY - (fm.ascent + fm.descent) * 0.5f
-                val textX = centerX - textWidth * 0.5f
+                val baseline = kotlin.math.round(centerY - (fm.ascent + fm.descent) * 0.5f)
+                val textX = kotlin.math.round(centerX - textWidth * 0.5f)
                 canvas.drawText(label, textX, baseline, textPaint)
 
-                currentY += pillHeight + gapY
-                if (currentY + pillHeight > safeBox.top + visibleHeight * 0.82f) break
+                currentY = bottomY + gapY
+                if (currentY + pillHeight > safeBox.top + visibleHeight * 0.85f) break
             }
 
-            val out = ByteArrayOutputStream(sourceBytes.size.coerceAtLeast(24 * 1024))
-            if (!mutable.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+            // Encode as lossless PNG so colored pills & white glyphs have zero JPEG 4:2:0 chroma blur or ringing
+            val out = ByteArrayOutputStream(128 * 1024)
+            if (workBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                val pngBytes = out.toByteArray()
+                if (pngBytes.isNotEmpty()) {
+                    return pngBytes to "image/png"
+                }
+            }
+            out.reset()
+            if (!workBitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)) {
                 return null
             }
-            out.toByteArray().takeIf { it.isNotEmpty() }
+            out.toByteArray().takeIf { it.isNotEmpty() }?.let { it to "image/jpeg" }
         } catch (_: Throwable) {
             null
         } finally {
-            if (mutable != null && mutable !== decoded) {
-                runCatching { mutable.recycle() }
+            if (workBitmap != null && workBitmap !== decoded) {
+                runCatching { workBitmap.recycle() }
             }
             if (decoded != null) {
                 runCatching { decoded.recycle() }

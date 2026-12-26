@@ -201,7 +201,7 @@ class NguonCProviderTest {
             "Multi-server series must expose each server as a separate selectable SeasonData tab (got $seasons)",
             seasons.size >= 2,
         )
-        assertEquals(listOf("Thuyết Minh", "Vietsub"), seasons.take(2).map { it.name })
+        assertEquals(listOf("Thuyết Minh", "Phụ Đề"), seasons.take(2).map { it.name })
 
         for (seasonData in seasons.take(2)) {
             val firstEpInServer = series.episodes.firstOrNull { it.season == seasonData.season }
@@ -572,12 +572,17 @@ class NguonCProviderTest {
             NguonCParser.computePosterBadgesFromListItem("Vietsub", "Trailer", isSeries = true).map { it.displayText },
         )
 
-        // 5. Top-right safe viewport math (prevents centerCrop clipping on standard 336x504 2:3 posters)
+        // 5. Top-right safe viewport & crisp HD upscaling math
         val safeBox = LocalHlsProxy.computeTopRightSafeViewport(336, 504)
         assertTrue("Left/Right centerCrop inset must be > 8px on 336x504 poster (got ${safeBox.left})", safeBox.left > 8f)
         assertEquals(336f - safeBox.left, safeBox.right, 0.01f)
         assertEquals(0f, safeBox.top, 0.01f)
         assertEquals(504f, safeBox.bottom, 0.01f)
+
+        assertEquals(600 to 900, LocalHlsProxy.computeCrispCanvasDimensions(300, 450))
+        assertEquals(600 to 900, LocalHlsProxy.computeCrispCanvasDimensions(336, 504))
+        assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(720, 1080))
+        assertEquals(900 to 1350, LocalHlsProxy.computeCrispCanvasDimensions(1200, 1800))
 
         // 6. Gap + SP episode max calculation
         val gapDetail = NguonCMovieDetail(
@@ -912,9 +917,13 @@ class NguonCProviderTest {
     fun `test TMDB cast avatars roles score selectable server seasons and unified episode names`() = runBlocking {
         val provider = createLiveProvider()
 
-        // 1. Server display name normalization: strip #1/#2/noise, preserve platform suffixes (FPTPlay, VieON, TV360, Netflix)
-        assertEquals("Vietsub", NguonCParser.normalizeServerDisplayName("Vietsub #1"))
-        assertEquals("Vietsub", NguonCParser.normalizeServerDisplayName("Vietsub #2"))
+        // 1. Server display name normalization: rename Vietsub -> Phụ Đề, strip #1/#2/noise, preserve platform suffixes
+        assertEquals("Phụ Đề", NguonCParser.normalizeServerDisplayName("Vietsub #1"))
+        assertEquals("Phụ Đề", NguonCParser.normalizeServerDisplayName("Vietsub #2"))
+        assertEquals("Phụ Đề", NguonCParser.normalizeServerDisplayName("Viet sub #1"))
+        assertEquals("Phụ Đề", NguonCParser.normalizeServerDisplayName("Phụ đề #1"))
+        assertEquals("Phụ Đề (Netflix)", NguonCParser.normalizeServerDisplayName("Vietsub (Netflix) #1"))
+        assertEquals("Phụ Đề - FPTPlay", NguonCParser.normalizeServerDisplayName("Vietsub - FPTPlay #1"))
         assertEquals("Thuyết Minh", NguonCParser.normalizeServerDisplayName("Thuyết minh #1"))
         assertEquals("Lồng Tiếng", NguonCParser.normalizeServerDisplayName("Lồng Tiếng #1"))
         assertEquals("Lồng Tiếng (FPTPlay)", NguonCParser.normalizeServerDisplayName("Lồng Tiếng (FPTPlay)"))
@@ -923,7 +932,7 @@ class NguonCProviderTest {
         assertEquals("Lồng Tiếng (VieON)", NguonCParser.normalizeServerDisplayName("Lồng Tiếng (VieON) #2"))
         assertEquals("Thuyết Minh (TV360)", NguonCParser.normalizeServerDisplayName("Thuyết minh (TV360) #1"))
         assertEquals("Lồng Tiếng - FPTPlay", NguonCParser.normalizeServerDisplayName("Lồng tiếng - FPTPlay #1"))
-        assertEquals("Vietsub", NguonCParser.normalizeServerDisplayName("SV1 - Vietsub 01"))
+        assertEquals("Phụ Đề", NguonCParser.normalizeServerDisplayName("SV1 - Vietsub 01"))
 
         // 2. Unified episode normalization across messy server formats -> single standard
         val epVariantsForOne = listOf(
@@ -997,8 +1006,8 @@ class NguonCProviderTest {
                 1 to "Lồng Tiếng (FPTPlay)",
                 2 to "Lồng Tiếng (VieON)",
                 3 to "Thuyết Minh",
-                4 to "Vietsub",
-                5 to "Vietsub",
+                4 to "Phụ Đề",
+                5 to "Phụ Đề",
             ),
             unmergedLoad.seasonNames!!.map { it.season to it.name },
         )
@@ -1027,7 +1036,7 @@ class NguonCProviderTest {
         assertTrue(multiMovieResp is TvSeriesLoadResponse)
         assertEquals("Multi-server movie must still report TvType.Movie (Phim lẻ)", TvType.Movie, multiMovieResp!!.type)
         assertEquals(
-            listOf("Lồng Tiếng (FPTPlay)", "Vietsub"),
+            listOf("Lồng Tiếng (FPTPlay)", "Phụ Đề"),
             (multiMovieResp as TvSeriesLoadResponse).seasonNames!!.map { it.name },
         )
 
@@ -1069,13 +1078,118 @@ class NguonCProviderTest {
         assertNotNull("nghi-he-so-nghi-huu must include Huỳnh Lập from TMDB movie/1635423", huynhLap)
         assertEquals("Hoàng Quân", huynhLap!!.roleString)
 
-        // 5d. Conan Người Hùng Barbarian: TMDB Movie rating + cast (Jason Momoa -> Conan)
+        // 5d. Conan Người Hùng Barbarian: TMDB Movie rating + contentRating (US R -> T18) + cast (Jason Momoa -> Conan)
         val conan = provider.load("https://phim.nguonc.com/phim/conan-nguoi-hung-barbarian") as MovieLoadResponse
         assertNotNull("Conan must have rating score", conan.score)
         assertTrue("Conan score out of 10 must be > 4.0", conan.score!!.toDouble(10) > 4.0)
+        assertEquals("Conan contentRating (US R) must map to T18", "T18", conan.contentRating)
         val jason = conan.actors.orEmpty().firstOrNull { it.actor.name.equals("Jason Momoa", ignoreCase = true) }
         assertNotNull(jason)
         assertEquals("Conan", jason!!.roleString)
         assertTrue(jason.actor.image!!.startsWith("https://image.tmdb.org/t/p/"))
+    }
+
+    @Test
+    fun `test age content rating duration normalization and per-episode thumbnail synopsis score airDate`() = runBlocking {
+        val provider = createLiveProvider()
+
+        // 1. Age / Content Rating normalization across Vietnam & international certification codes
+        assertEquals("P", NguonCParser.normalizeAgeRatingLabel("P"))
+        assertEquals("P", NguonCParser.normalizeAgeRatingLabel("G"))
+        assertEquals("P", NguonCParser.normalizeAgeRatingLabel("TV-G"))
+        assertEquals("P", NguonCParser.normalizeAgeRatingLabel("ALL"))
+        assertEquals("K", NguonCParser.normalizeAgeRatingLabel("K"))
+        assertEquals("K", NguonCParser.normalizeAgeRatingLabel("PG"))
+        assertEquals("K", NguonCParser.normalizeAgeRatingLabel("TV-PG"))
+        assertEquals("K", NguonCParser.normalizeAgeRatingLabel("TV-Y7"))
+        assertEquals("T13", NguonCParser.normalizeAgeRatingLabel("T13"))
+        assertEquals("T13", NguonCParser.normalizeAgeRatingLabel("C13"))
+        assertEquals("T13", NguonCParser.normalizeAgeRatingLabel("PG-13"))
+        assertEquals("T13", NguonCParser.normalizeAgeRatingLabel("TV-14"))
+        assertEquals("T13", NguonCParser.normalizeAgeRatingLabel("12A"))
+        assertEquals("T16", NguonCParser.normalizeAgeRatingLabel("T16"))
+        assertEquals("T16", NguonCParser.normalizeAgeRatingLabel("15"))
+        assertEquals("T16", NguonCParser.normalizeAgeRatingLabel("MA 15+"))
+        assertEquals("T16", NguonCParser.normalizeAgeRatingLabel("NC16"))
+        assertEquals("T16", NguonCParser.normalizeAgeRatingLabel("น 15+"))
+        assertEquals("T18", NguonCParser.normalizeAgeRatingLabel("T18"))
+        assertEquals("T18", NguonCParser.normalizeAgeRatingLabel("C18"))
+        assertEquals("T18", NguonCParser.normalizeAgeRatingLabel("R"))
+        assertEquals("T18", NguonCParser.normalizeAgeRatingLabel("TV-MA"))
+        assertEquals("T18", NguonCParser.normalizeAgeRatingLabel("M18"))
+        assertEquals("T18", NguonCParser.normalizeAgeRatingLabel("19"))
+        assertNull(NguonCParser.normalizeAgeRatingLabel("NR"))
+        assertNull(NguonCParser.normalizeAgeRatingLabel("Unrated"))
+
+        // 2. Duration normalization across all Nguồn C formats & TMDB fallback
+        assertEquals(118, NguonCParser.parseDurationMinutes("118"))
+        assertEquals(113, NguonCParser.parseDurationMinutes("113 phút"))
+        assertEquals(67, NguonCParser.parseDurationMinutes("67 phút/tập"))
+        assertEquals(45, NguonCParser.parseDurationMinutes("45p/tập"))
+        assertEquals(90, NguonCParser.parseDurationMinutes("90 mins"))
+        assertEquals(90, NguonCParser.parseDurationMinutes("90'"))
+        assertEquals(48, NguonCParser.parseDurationMinutes("45 - 50 phút/tập"))
+        assertEquals(105, NguonCParser.parseDurationMinutes("1 giờ 45 phút"))
+        assertEquals(90, NguonCParser.parseDurationMinutes("1h30p"))
+        assertEquals(90, NguonCParser.parseDurationMinutes("1g30p"))
+        assertEquals(105, NguonCParser.parseDurationMinutes("1h45"))
+        assertEquals(90, NguonCParser.parseDurationMinutes("1.5 giờ"))
+        assertEquals(90, NguonCParser.parseDurationMinutes("1,5 tiếng"))
+        assertEquals(120, NguonCParser.parseDurationMinutes("2 tiếng"))
+        assertEquals(118, NguonCParser.parseDurationMinutes("01:58:00"))
+        assertEquals(90, NguonCParser.parseDurationMinutes("5400 giây"))
+        assertEquals(90, NguonCParser.parseDurationMinutes("5400s"))
+        assertNull(NguonCParser.parseDurationMinutes("0 phút"))
+        assertNull(NguonCParser.parseDurationMinutes("Đang cập nhật"))
+        assertNull(NguonCParser.parseDurationMinutes("?"))
+        assertNull("Bogus year in time field must be rejected", NguonCParser.parseDurationMinutes("2026"))
+
+        // TMDB duration fallback & total-season duration correction
+        assertEquals(24, NguonCParser.resolveNormalizedDurationMinutes(null, 24, isSeries = true))
+        assertEquals(117, NguonCParser.resolveNormalizedDurationMinutes("Đang cập nhật", 117, isSeries = false))
+        assertEquals(
+            "Series with total season minutes (540) must normalize to per-episode TMDB duration (45)",
+            45,
+            NguonCParser.resolveNormalizedDurationMinutes("540 phút", 45, isSeries = true),
+        )
+
+        // 3. Live per-episode metadata verification on Đám Cưới Đom Đóm (https://phim.nguonc.com/phim/dam-cuoi-dom-dom)
+        val damCuoi = provider.load("https://phim.nguonc.com/phim/dam-cuoi-dom-dom") as TvSeriesLoadResponse
+        assertEquals("T18", damCuoi.contentRating)
+        assertEquals(23, damCuoi.duration)
+        assertEquals(listOf("Phụ Đề"), damCuoi.seasonNames!!.map { it.name })
+        assertEquals(12, damCuoi.episodes.size)
+
+        val ep1 = damCuoi.episodes.first()
+        assertEquals(1, ep1.episode)
+        assertNotNull("Episode 1 must have 16:9 TMDB still thumbnail", ep1.posterUrl)
+        assertTrue(
+            "Episode 1 thumbnail must come from TMDB w500 still_path (got ${ep1.posterUrl})",
+            ep1.posterUrl!!.startsWith("https://image.tmdb.org/t/p/w500/"),
+        )
+        assertNotNull("Episode 1 must have Vietnamese synopsis from TMDB", ep1.description)
+        assertTrue(
+            "Episode 1 Vietnamese synopsis should mention Kirigaya Satoko (got ${ep1.description})",
+            ep1.description!!.contains("Satoko", ignoreCase = true),
+        )
+        assertNotNull("Episode 1 must have TMDB episode rating", ep1.score)
+        assertTrue("Episode 1 score must be > 0", ep1.score!!.toDouble(10) > 0.0)
+        assertNotNull("Episode 1 must have air date epoch ms", ep1.date)
+        assertEquals(NguonCParser.parseIsoDateToEpochMs("2026-10-09"), ep1.date)
+        assertEquals(23, ep1.runTime)
+
+        // 4. Live multi-server episode metadata propagation (Tân Liêu Trai: Thuyết Minh + Phụ Đề both get thumbnails, airDate, score)
+        val tanLieuTrai = provider.load("https://phim.nguonc.com/phim/tan-lieu-trai") as TvSeriesLoadResponse
+        val tltSeasonNames = tanLieuTrai.seasonNames!!.mapNotNull { it.name }
+        assertTrue("Server names must use 'Phụ Đề' instead of 'Vietsub' (got $tltSeasonNames)", tltSeasonNames.contains("Phụ Đề"))
+        assertFalse("Server names must NEVER contain 'Vietsub' (got $tltSeasonNames)", tltSeasonNames.any { it.contains("Vietsub", ignoreCase = true) })
+        val ep1AcrossServers = tanLieuTrai.episodes.filter { it.episode == 1 }
+        assertTrue(ep1AcrossServers.size >= 2)
+        for (serverEp1 in ep1AcrossServers) {
+            assertNotNull("Every server tab's Episode 1 must have thumbnail", serverEp1.posterUrl)
+            assertTrue(serverEp1.posterUrl!!.startsWith("https://image.tmdb.org/t/p/w500/"))
+            assertNotNull("Every server tab's Episode 1 must have air date", serverEp1.date)
+            assertNotNull("Every server tab's Episode 1 must have episode rating", serverEp1.score)
+        }
     }
 }

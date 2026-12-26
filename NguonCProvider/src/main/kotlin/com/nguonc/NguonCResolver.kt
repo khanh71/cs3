@@ -77,7 +77,7 @@ class NguonCResolver(
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val qualityValue = NguonCParser.parseQualityPixelValue(qualityHint)
-        val linkLabel = "$providerName - ${source.serverName}"
+        val linkLabel = "$providerName - ${NguonCParser.normalizeServerDisplayName(source.serverName)}"
         var emitted = false
 
         // 1. Direct m3u8 stream if present in API response

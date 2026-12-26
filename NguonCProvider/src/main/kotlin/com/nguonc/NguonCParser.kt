@@ -53,7 +53,7 @@ object NguonCParser {
     private val SERVER_ONLY_GENERIC_REGEX =
         Regex("""^(?:server|sv|máy\s*chủ|may\s*chu)(?:\s*#?\s*\d+)?$""", RegexOption.IGNORE_CASE)
     private val SERVER_BASE_PREFIX_REGEX =
-        Regex("""^(lồng\s*tiếng|long\s*tieng|thuyết\s*minh|thuyet\s*minh|viet\s*sub|vietsub|phụ\s*đề|phu\s*de)(?=$|\s|\(|\[|[-–:|/])(.*)$""", RegexOption.IGNORE_CASE)
+        Regex("""^(lồng\s*tiếng|long\s*tieng|thuyết\s*minh|thuyet\s*minh|viet\s*sub|vietsub|phụ\s*đề|phu\s*de|sub)(?=$|\s|\(|\[|[-–:|/])(.*)$""", RegexOption.IGNORE_CASE)
     private val PURE_DIGITS_REGEX = Regex("""^0*\d+$""")
     private val FULL_EPISODE_REGEX =
         Regex("""^(?:(?:tap|ban|phim)[\s_-]*)?full(?:[\s_-]*hd)?$""", RegexOption.IGNORE_CASE)
@@ -109,8 +109,27 @@ object NguonCParser {
         "web-dl",
         "trailer",
     )
-    private val HOUR_MIN_REGEX = Regex("""(?:(\d+)\s*(?:h|giờ|tiếng))?\s*(\d+)\s*(?:phút|phut|min|m)\b""", RegexOption.IGNORE_CASE)
-    private val HOUR_ONLY_REGEX = Regex("""(\d+)\s*(?:h|giờ|tiếng)\b""", RegexOption.IGNORE_CASE)
+    private val COLON_HMS_REGEX = Regex("""^0*(\d{1,2}):([0-5]\d):([0-5]\d)$""")
+    private val HOUR_MIN_EXPLICIT_REGEX =
+        Regex("""(\d+)\s*(?:h|g|giờ|gio|tiếng|tieng|hr|hrs|hour|hours)\s*(\d{1,2})(?:\s*(?:phút|phut|min|mins|minute|minutes|m|p|'))?(?!\d)""", RegexOption.IGNORE_CASE)
+    private val DECIMAL_HOUR_REGEX =
+        Regex("""(\d+)[.,](\d+)\s*(?:h|g|giờ|gio|tiếng|tieng|hr|hrs|hour|hours)(?=$|\s|/|[^\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+    private val MIN_RANGE_REGEX =
+        Regex("""(\d+)\s*[-–~]\s*(\d+)\s*(?:phút|phut|min|mins|minute|minutes|m|p|')(?:\s*/\s*(?:tập|tap|ep))?(?=$|\s|/|[^\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+    private val HOUR_MIN_REGEX =
+        Regex("""(?:(\d+)\s*(?:h|g|giờ|gio|tiếng|tieng|hr|hrs|hour|hours))?\s*(\d+)\s*(?:phút|phut|min|mins|minute|minutes|m|p|')(?:\s*/\s*(?:tập|tap|ep))?(?=$|\s|/|[^\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+    private val HOUR_ONLY_REGEX =
+        Regex("""(\d+)\s*(?:h|g|giờ|gio|tiếng|tieng|hr|hrs|hour|hours)(?=$|\s|/|[^\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+    private val SECONDS_DURATION_REGEX =
+        Regex("""(\d+)\s*(?:s|sec|secs|second|seconds|giây|giay)(?=$|\s|/|[^\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+    private val ISO_DATE_REGEX = Regex("""^(\d{4})-(\d{2})-(\d{2})""")
+    private val TITLE_SEASON_REGEX =
+        Regex("""(?:phần|phan|mùa|mua|season|ss)\s*0*(\d+)""", RegexOption.IGNORE_CASE)
+    private val SLUG_SEASON_REGEX =
+        Regex("""(?:^|-)(?:phan|mua|season|ss)-0*(\d+)(?:$|\b)""", RegexOption.IGNORE_CASE)
+    private val CONTENT_RATING_COUNTRY_PRIORITY = listOf(
+        "VN", "US", "KR", "JP", "SG", "GB", "AU", "CA", "TW", "HK", "DE", "FR", "ES", "BR", "PL", "TH", "PH", "ID", "MY"
+    )
     private val COMPLETED_RATIO_REGEX = Regex("""\((\d+)\s*/\s*(\d+)\)""")
     private val EPISODE_NUMBER_REGEX = Regex("""(?:tập|tap|ep|episode)?\s*0*(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
     private val PURE_NUMBER_REGEX = Regex("""^0*(\d+(?:\.\d+)?)$""")
@@ -141,9 +160,22 @@ object NguonCParser {
             get() = if (episodeCount != null && episodeCount > 0) "$label $episodeCount" else label
     }
 
+    data class EpisodeMeta(
+        val posterUrl: String? = null,
+        val description: String? = null,
+        val scoreOutOf10: Double? = null,
+        val airDateEpochMs: Long? = null,
+        val runTimeMinutes: Int? = null,
+    )
+
     data class ExternalMeta(
         val actors: List<ActorData> = emptyList(),
         val scoreOutOf10: Double? = null,
+        val contentRating: String? = null,
+        val durationMinutes: Int? = null,
+        val backdropUrl: String? = null,
+        val episodesByNumber: Map<Int, EpisodeMeta> = emptyMap(),
+        val movieEpisodeMeta: EpisodeMeta? = null,
     )
 
     data class NormalizedEpisodeSpec(
@@ -250,22 +282,236 @@ object NguonCParser {
     }
 
     /**
-     * Parses Vietnamese/English duration text into minutes (e.g., "113 phút" -> 113,
-     * "67 phút/tập" -> 67, "1 giờ 45 phút" -> 105). Returns null when missing/0/invalid.
+     * Parses and normalizes Vietnamese/English/numeric duration text into integer minutes:
+     * - Bare minutes: "118" -> 118 (rejecting <= 0 or bogus > 600 values such as years like "2026")
+     * - Standard/abbreviated units: "113 phút" -> 113, "67 phút/tập" -> 67, "45p/tập" -> 45, "90 mins" -> 90, "90'" -> 90
+     * - Ranges: "45 - 50 phút/tập" -> 48
+     * - Compound hours+minutes: "1 giờ 45 phút" -> 105, "1h30p" -> 90, "1h45" -> 105
+     * - Decimal/whole hours: "1.5 giờ" / "1,5 tiếng" -> 90, "2 giờ" -> 120
+     * - HH:MM:SS & seconds: "01:58:00" -> 118, "5400 giây" / "5400s" -> 90
      */
     fun parseDurationMinutes(time: String?): Int? {
-        val text = time?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        text.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+        val text = Normalizer.normalize(time?.trim().orEmpty(), Normalizer.Form.NFC)
+            .replace(WHITESPACE_REGEX, " ")
+            .takeIf { it.isNotBlank() } ?: return null
+        val folded = foldVietnameseAscii(text)
+        if (folded == "0" ||
+            folded.startsWith("0 ") ||
+            folded == "?" ||
+            folded.contains("dang cap nhat") ||
+            folded == "undefined" ||
+            folded == "n/a" ||
+            folded == "null"
+        ) {
+            return null
+        }
+
+        // 1. Pure integer minutes (bounded to 1..600 so bogus years like "2026" or raw seconds > 600 are never misread)
+        text.toIntOrNull()?.let { bare ->
+            return bare.takeIf { it in 1..600 }
+        }
+
+        // 2. HH:MM:SS
+        COLON_HMS_REGEX.matchEntire(text)?.let { m ->
+            val h = m.groupValues[1].toIntOrNull() ?: 0
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val sec = m.groupValues[3].toIntOrNull() ?: 0
+            val total = h * 60 + min + if (sec >= 30) 1 else 0
+            return total.takeIf { it in 1..600 }
+        }
+
+        // 3. Explicit hours + minutes (including "1h30p", "1g30p", "1h45", "1 giờ 45 phút")
+        HOUR_MIN_EXPLICIT_REGEX.find(text)?.let { m ->
+            val hours = m.groupValues[1].toIntOrNull() ?: 0
+            val mins = m.groupValues[2].toIntOrNull() ?: 0
+            val total = hours * 60 + mins
+            return total.takeIf { it in 1..600 }
+        }
+
+        // 4. Decimal hours ("1.5 giờ", "1,5 tiếng", "1.5h")
+        DECIMAL_HOUR_REGEX.find(text)?.let { m ->
+            val whole = m.groupValues[1].toIntOrNull() ?: 0
+            val fracStr = m.groupValues[2]
+            val hoursDecimal = "$whole.$fracStr".toDoubleOrNull() ?: 0.0
+            val total = kotlin.math.round(hoursDecimal * 60.0).toInt()
+            return total.takeIf { it in 1..600 }
+        }
+
+        // 5. Minute range ("45 - 50 phút/tập", "40~45p")
+        MIN_RANGE_REGEX.find(text)?.let { m ->
+            val low = m.groupValues[1].toIntOrNull() ?: 0
+            val high = m.groupValues[2].toIntOrNull() ?: 0
+            if (low > 0 && high >= low) {
+                val avg = kotlin.math.round((low + high) / 2.0).toInt()
+                return avg.takeIf { it in 1..600 }
+            }
+        }
+
+        // 6. Minutes (with optional leading hours)
         HOUR_MIN_REGEX.find(text)?.let { match ->
             val hours = match.groupValues[1].toIntOrNull() ?: 0
             val mins = match.groupValues[2].toIntOrNull() ?: 0
             val total = hours * 60 + mins
-            return total.takeIf { it > 0 }
+            return total.takeIf { it in 1..600 }
         }
+
+        // 7. Whole hours only ("2 giờ", "2 tiếng", "2h")
         HOUR_ONLY_REGEX.find(text)?.let { match ->
             val hours = match.groupValues[1].toIntOrNull() ?: 0
-            return (hours * 60).takeIf { it > 0 }
+            return (hours * 60).takeIf { it in 1..600 }
         }
+
+        // 8. Seconds ("5400 giây", "5400s")
+        SECONDS_DURATION_REGEX.find(text)?.let { match ->
+            val secs = match.groupValues[1].toIntOrNull() ?: 0
+            val mins = kotlin.math.round(secs / 60.0).toInt()
+            return mins.takeIf { it in 1..600 }
+        }
+
+        return null
+    }
+
+    /**
+     * Resolves clean standardized duration (in minutes) combining Nguồn C's `time` and TMDB's runtime:
+     * - Falls back to TMDB runtime/episode_run_time when Nguồn C `time` is null, "0 phút", or "Đang cập nhật".
+     * - Corrects TV series entries where Nguồn C stored total season duration (> 180 min) instead of per-episode duration.
+     */
+    fun resolveNormalizedDurationMinutes(
+        rawTime: String?,
+        tmdbDurationMinutes: Int?,
+        isSeries: Boolean,
+    ): Int? {
+        val parsedNguonC = parseDurationMinutes(rawTime)
+        val validTmdb = tmdbDurationMinutes?.takeIf { it in 1..600 }
+        if (parsedNguonC == null) return validTmdb
+        if (isSeries && parsedNguonC > 180 && validTmdb != null && validTmdb in 5..150) {
+            return validTmdb
+        }
+        return parsedNguonC
+    }
+
+    /**
+     * Parses ISO-8601 date prefix ("yyyy-MM-dd") into UTC noon epoch milliseconds so local timezone
+     * offsets never shift the displayed calendar day backward or forward.
+     */
+    fun parseIsoDateToEpochMs(rawDate: String?): Long? {
+        val text = rawDate?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val m = ISO_DATE_REGEX.find(text) ?: return null
+        val year = m.groupValues[1].toIntOrNull() ?: return null
+        val month = m.groupValues[2].toIntOrNull() ?: return null
+        val day = m.groupValues[3].toIntOrNull() ?: return null
+        if (year !in 1900..2100 || month !in 1..12 || day !in 1..31) return null
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            isLenient = false
+            clear()
+            set(year, month - 1, day, 12, 0, 0)
+        }
+        return runCatching { cal.timeInMillis }.getOrNull()
+    }
+
+    /**
+     * Infers target TMDB season number when `detail.tmdb.season` is absent (e.g. "Phần 2", "Mùa 2", "-phan-2").
+     */
+    fun inferTargetSeasonNumber(detail: NguonCMovieDetail): Int {
+        detail.tmdb?.season?.takeIf { it > 0 }?.let { return it }
+        for (candidate in listOfNotNull(detail.name, detail.originalName)) {
+            TITLE_SEASON_REGEX.find(candidate)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let {
+                return it
+            }
+        }
+        detail.slug?.let { slug ->
+            SLUG_SEASON_REGEX.find(slug)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let {
+                return it
+            }
+        }
+        return 1
+    }
+
+    /**
+     * Maps international & Vietnamese age/content certification codes into Vietnam's official
+     * standardized classification labels (`P`, `K`, `T13`, `T16`, `T18`).
+     */
+    fun normalizeAgeRatingLabel(rawCert: String?): String? {
+        val cleaned = rawCert?.trim()?.uppercase()
+            ?.replace("FSK", "")
+            ?.replace("USK", "")
+            ?.replace("น", "")
+            ?.replace("ฉ", "")
+            ?.replace(WHITESPACE_REGEX, " ")
+            ?.trim(' ', '-', ':', '/', '.')
+            ?.takeIf { it.isNotEmpty() } ?: return null
+
+        if (cleaned in setOf("NR", "NOT RATED", "UNRATED", "NONE", "UNKNOWN", "N/A", "TBD", "NA")) {
+            return null
+        }
+
+        val compact = cleaned.replace(" ", "").replace("-", "")
+        return when (compact) {
+            "P", "G", "TVG", "TVY", "ALL", "U", "0", "A", "AA", "ATP", "TP", "TODOS", "L", "SU", "AL" -> "P"
+            "K", "PG", "TVPG", "TVY7", "TVY7FV", "6", "6+", "7", "7+", "8", "9", "10", "11" -> "K"
+            "T13", "C13", "PG13", "TV14", "12", "12+", "12A", "13", "13+", "14", "14+", "14A", "M", "R13", "K12", "N13" -> "T13"
+            "T16", "C16", "15", "15+", "15A", "R15", "R15+", "MA15", "MA15+", "MA", "16", "16+", "NC16", "R16", "M16", "N16", "VM14", "B15", "K16" -> "T16"
+            "T18", "C18", "R", "NC17", "TVMA", "17", "17+", "18", "18+", "19", "19+", "20", "20+", "21", "21+", "M18", "R18", "R18+", "R21", "X", "RESTRICTED", "III", "CATIII", "K18" -> "T18"
+            else -> {
+                val ageDigits = Regex("""\d+""").find(compact)?.value?.toIntOrNull() ?: return null
+                when {
+                    ageDigits <= 5 -> "P"
+                    ageDigits in 6..11 -> "K"
+                    ageDigits in 12..14 -> "T13"
+                    ageDigits in 15..16 -> "T16"
+                    else -> "T18"
+                }
+            }
+        }
+    }
+
+    fun extractNormalizedContentRating(
+        media: TmdbMediaResponse?,
+        genres: List<String> = emptyList(),
+    ): String? {
+        if (media != null) {
+            val byCountry = LinkedHashMap<String, MutableList<String>>()
+
+            for (entry in media.contentRatings?.results.orEmpty()) {
+                val cc = entry.iso31661?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: continue
+                val cert = entry.rating?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                byCountry.getOrPut(cc) { mutableListOf() }.add(cert)
+            }
+
+            for (country in media.releaseDates?.results.orEmpty()) {
+                val cc = country.iso31661?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: continue
+                // Prefer theatrical (3) and digital/TV (4, 6) release certifications before festival/physical
+                val orderedCerts = country.releaseDates.orEmpty()
+                    .sortedBy { rd ->
+                        when (rd.type) {
+                            3 -> 0
+                            4 -> 1
+                            6 -> 2
+                            else -> 3
+                        }
+                    }
+                    .mapNotNull { it.certification?.trim()?.takeIf { c -> c.isNotEmpty() } }
+                if (orderedCerts.isNotEmpty()) {
+                    byCountry.getOrPut(cc) { mutableListOf() }.addAll(orderedCerts)
+                }
+            }
+
+            for (priorityCc in CONTENT_RATING_COUNTRY_PRIORITY) {
+                val certs = byCountry[priorityCc] ?: continue
+                for (raw in certs) {
+                    normalizeAgeRatingLabel(raw)?.let { return it }
+                }
+            }
+            for ((_, certs) in byCountry) {
+                for (raw in certs) {
+                    normalizeAgeRatingLabel(raw)?.let { return it }
+                }
+            }
+
+            if (media.adult == true) return "T18"
+        }
+
+        if (genres.any { it.contains("18+") }) return "T18"
         return null
     }
 
@@ -681,8 +927,7 @@ object NguonCParser {
             val canonicalBase = when {
                 foldedBase.startsWith("long") -> "Lồng Tiếng"
                 foldedBase.startsWith("thuyet") -> "Thuyết Minh"
-                foldedBase.startsWith("phu") -> "Phụ Đề"
-                else -> "Vietsub"
+                else -> "Phụ Đề"
             }
             val rawSuffix = m.groupValues[2].replace(WHITESPACE_REGEX, " ").trim()
             val strippedSuffixIndex = rawSuffix.trim { it in charArrayOf(' ', '-', '–', '—', ':', '|', '/') }
@@ -1329,7 +1574,6 @@ object NguonCParser {
 
         val yearValue = parseYear(detail.year)
             ?: categoryYears.firstNotNullOfOrNull { parseYear(it) }
-        val durationMinutes = parseDurationMinutes(detail.time)
         val totalEpisodes = parsePositiveInt(detail.totalEpisodes)
 
         val mappedEpisodes = groupAndSortEpisodes(detail.episodes)
@@ -1353,6 +1597,14 @@ object NguonCParser {
             totalEpisodes = totalEpisodes,
             mappedEpisodes = mappedEpisodes,
         )
+
+        val durationMinutes = resolveNormalizedDurationMinutes(
+            rawTime = detail.time,
+            tmdbDurationMinutes = externalMeta?.durationMinutes,
+            isSeries = isSeries,
+        )
+        val contentRatingValue = externalMeta?.contentRating
+            ?: extractNormalizedContentRating(media = null, genres = genres)
 
         val serverSeasons = buildServerSeasons(
             servers = detail.episodes,
@@ -1396,6 +1648,7 @@ object NguonCParser {
                 this.year = yearValue
                 this.plot = plot
                 this.score = scoreValue
+                this.contentRating = contentRatingValue
                 this.tags = tags.takeIf { it.isNotEmpty() }
                 this.duration = durationMinutes
                 this.comingSoon = movieSources.isEmpty()
@@ -1406,6 +1659,7 @@ object NguonCParser {
         }
 
         // Series / Anime / TV Show, OR Multi-server Movie (keeping movieType = "Phim lẻ" while exposing selectable server tabs!)
+        val fallbackEpisodePoster = externalMeta?.backdropUrl ?: horizontalBackdrop
         val csEpisodes: List<Episode> = serverSeasons.flatMap { section ->
             section.episodes.map { epEntry ->
                 val payloadJson = toJson(
@@ -1415,6 +1669,12 @@ object NguonCParser {
                         sources = listOf(epEntry.source),
                     )
                 )
+                val epMeta = if (!isSeries) {
+                    externalMeta?.movieEpisodeMeta
+                } else {
+                    epEntry.spec.episodeNumber?.let { externalMeta?.episodesByNumber?.get(it) }
+                }
+
                 newEpisode(
                     url = payloadJson,
                     fix = false,
@@ -1422,6 +1682,13 @@ object NguonCParser {
                         this.name = epEntry.spec.cloudstreamName
                         this.episode = epEntry.spec.episodeNumber
                         this.season = section.seasonNumber
+                        this.posterUrl = epMeta?.posterUrl ?: fallbackEpisodePoster
+                        this.description = epMeta?.description
+                        this.score = epMeta?.scoreOutOf10
+                            ?.takeIf { it in 0.1..10.0 }
+                            ?.let { Score.from10(it) }
+                        this.date = epMeta?.airDateEpochMs
+                        this.runTime = epMeta?.runTimeMinutes
                     },
                 )
             }
@@ -1455,6 +1722,7 @@ object NguonCParser {
             this.year = yearValue
             this.plot = plot
             this.score = scoreValue
+            this.contentRating = contentRatingValue
             this.tags = tags.takeIf { it.isNotEmpty() }
             this.duration = durationMinutes
             this.seasonNames = seasonNamesList.takeIf { it.isNotEmpty() }
