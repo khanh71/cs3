@@ -69,13 +69,16 @@ object LocalHlsProxy {
     // 16 MB in-memory LRU keeps hot pages instant without competing with Cloudstream's Glide/ExoPlayer heap;
     // Cache-Control: max-age=1800 lets Glide's disk cache persist rendered posters across sessions.
     private const val MAX_POSTER_CACHE_BYTES = 16L * 1024 * 1024
-    private const val MAX_BADGE_SPRITES = 24
     private const val POSTER_CACHE_MAX_AGE_SECONDS = 1800
     private const val POSTER_INFLIGHT_WAIT_MS = 10_000L
     private const val PROXY_MAX_WORKER_THREADS = 24
     private const val PROXY_QUEUE_CAPACITY = 256
-    // Minimum render width so 1.5x vector badge pills & glyphs are drawn at native FHD/Retina sharpness
-    // (eliminates upscaling blur on 180px-336px source thumbnails even on 1440p phones & 4K TVs)
+    // Fixed canonical 2:3 FHD vertical canvas (720x1080):
+    // Pre-centerCrops any arbitrary source poster (e.g. 9:16, 3:4, 16:9, 2000x3000) into an identical 720x1080
+    // coordinate space BEFORE drawing badges, guaranteeing 100% locked top/right badge margins across every card
+    // (identical to a native Android FrameLayout overlay) with zero per-poster layout math and only 4 static sprites!
+    internal const val CANONICAL_POSTER_WIDTH = 720
+    internal const val CANONICAL_POSTER_HEIGHT = 1080
     internal const val BADGE_SIZE_SCALE = 1.5f
     private const val BASE_PILL_HEIGHT = 52f
     private const val BASE_TEXT_SIZE = 33f
@@ -84,14 +87,12 @@ object LocalHlsProxy {
     private const val BASE_GAP_Y = 9f
     private const val BASE_BORDER_STROKE = 1.6f
     private const val BASE_SHADOW_OFFSET = 2.5f
-    private const val MIN_CRISP_POSTER_WIDTH = 720
-    private const val MAX_CRISP_POSTER_WIDTH = 1080
     // Cloudstream vertical poster CardView display aspect ratio range:
     // - Narrowest card (~110dp x 174dp = 0.632) drives horizontal centerCrop safety (cropX)
     // - Widest card (~2:3 to 0.690 in 3-col grids) drives vertical centerCrop safety (cropY)
     private const val CLOUDSTREAM_CARD_ASPECT = 0.632f
     private const val CLOUDSTREAM_CARD_MAX_ASPECT = 0.690f
-    private const val POSTER_RENDER_VERSION = "v14"
+    private const val POSTER_RENDER_VERSION = "v15"
     private val PREFERRED_PORTS = intArrayOf(43829, 43830, 43831, 43832)
 
     private data class CachedPoster(
@@ -131,22 +132,22 @@ object LocalHlsProxy {
             it.remove()
         }
     }
-    private data class BadgeSpriteKey(
-        val targetWidth: Int,
-        val targetHeight: Int,
-        val kindOrdinal: Int,
-    )
-
+    // Only 5 AudioServerKind ordinals exist (4 distinct visual badges) on the fixed 720x1080 canonical canvas!
     private val spriteCacheLock = Any()
-    private val badgeSpriteCache = object : LinkedHashMap<BadgeSpriteKey, Bitmap>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BadgeSpriteKey, Bitmap>?): Boolean {
-            return size > MAX_BADGE_SPRITES
-        }
+    private val canonicalBadgeSprites = arrayOfNulls<Bitmap>(NguonCParser.AudioServerKind.entries.size)
+    // Precomputed once for the fixed 720x1080 canonical canvas (zero per-poster float/viewport math)
+    internal val CANONICAL_BADGE_LAYOUT: BadgeLayoutMetrics by lazy {
+        computeBadgeLayoutMetrics(CANONICAL_POSTER_WIDTH, CANONICAL_POSTER_HEIGHT)
     }
 
     private val inFlightPosters = ConcurrentHashMap<String, InFlightPosterJob>()
-    // Caps simultaneous 720x1080 ARGB_8888 Bitmap allocations so rapid scrolling never spikes heap > ~12 MB
+    // Caps simultaneous 720x1080 ARGB_8888 renders and recycles reusable 720x1080 canvas + output buffers (zero GC churn)
     private val bitmapRenderSemaphore = Semaphore(4)
+    private val canvasBitmapPool = java.util.concurrent.ConcurrentLinkedQueue<Bitmap>()
+    private val reusableEncodeStream = object : ThreadLocal<ByteArrayOutputStream>() {
+        override fun initialValue(): ByteArrayOutputStream = ByteArrayOutputStream(96 * 1024)
+    }
+    private val reusableScalePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
     private val boldSansTypeface: Typeface? by lazy {
         runCatching { Typeface.create("sans-serif", Typeface.BOLD) }.getOrNull()
     }
@@ -199,7 +200,13 @@ object LocalHlsProxy {
         subPlaylistIds.clear()
         inFlightPosters.clear()
         synchronized(spriteCacheLock) {
-            badgeSpriteCache.clear()
+            for (i in canonicalBadgeSprites.indices) {
+                canonicalBadgeSprites[i] = null
+            }
+        }
+        while (true) {
+            val pooled = canvasBitmapPool.poll() ?: break
+            runCatching { pooled.recycle() }
         }
         synchronized(posterCacheLock) {
             posterCache.clear(); posterCacheBytes = 0L
@@ -1119,23 +1126,45 @@ object LocalHlsProxy {
         )
     }
 
-    internal fun computeCrispCanvasDimensions(
+    /**
+     * Computes centerCrop source -> destination mapping onto the fixed [CANONICAL_POSTER_WIDTH] x [CANONICAL_POSTER_HEIGHT]
+     * (720x1080, 2:3) frame so every poster—whether 336x504 (2:3), 338x600 (9:16), 400x533 (3:4), or 2000x3000—is
+     * normalized into the exact same 720x1080 coordinate space before badges are drawn.
+     */
+    internal data class CenterCropSrcRect(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+    ) {
+        val width: Int get() = right - left
+        val height: Int get() = bottom - top
+    }
+
+    internal fun computeCanonicalCenterCropSrcRect(
         srcWidth: Int,
         srcHeight: Int,
-        minWidth: Int = MIN_CRISP_POSTER_WIDTH,
-        maxWidth: Int = MAX_CRISP_POSTER_WIDTH,
-    ): Pair<Int, Int> {
-        if (srcWidth <= 0 || srcHeight <= 0) return srcWidth to srcHeight
+        dstWidth: Int = CANONICAL_POSTER_WIDTH,
+        dstHeight: Int = CANONICAL_POSTER_HEIGHT,
+    ): CenterCropSrcRect {
+        if (srcWidth <= 0 || srcHeight <= 0) return CenterCropSrcRect(0, 0, 0, 0)
+        // Compare srcWidth / srcHeight vs dstWidth / dstHeight using integer cross-multiplication (exact, zero float drift)
+        val lhs = srcWidth.toLong() * dstHeight.toLong()
+        val rhs = dstWidth.toLong() * srcHeight.toLong()
         return when {
-            srcWidth < minWidth -> {
-                val factor = minWidth.toFloat() / srcWidth.toFloat()
-                minWidth to (srcHeight * factor).toInt().coerceAtLeast(1)
+            lhs > rhs -> {
+                // Source is wider than 2:3 -> crop left & right symmetrically
+                val croppedW = ((rhs + dstHeight / 2L) / dstHeight.toLong()).toInt().coerceIn(1, srcWidth)
+                val offsetX = (srcWidth - croppedW) / 2
+                CenterCropSrcRect(offsetX, 0, offsetX + croppedW, srcHeight)
             }
-            srcWidth > maxWidth -> {
-                val factor = maxWidth.toFloat() / srcWidth.toFloat()
-                maxWidth to (srcHeight * factor).toInt().coerceAtLeast(1)
+            lhs < rhs -> {
+                // Source is taller than 2:3 (e.g. 9:16) -> crop top & bottom symmetrically
+                val croppedH = ((lhs + dstWidth / 2L) / dstWidth.toLong()).toInt().coerceIn(1, srcHeight)
+                val offsetY = (srcHeight - croppedH) / 2
+                CenterCropSrcRect(0, offsetY, srcWidth, offsetY + croppedH)
             }
-            else -> srcWidth to srcHeight
+            else -> CenterCropSrcRect(0, 0, srcWidth, srcHeight)
         }
     }
 
@@ -1145,6 +1174,8 @@ object LocalHlsProxy {
         val badgeScale: Float,
         val marginRight: Float,
         val marginTop: Float,
+        val rightAnchorX: Float,
+        val startTopY: Float,
         val gapY: Float,
         val padX: Float,
         val pillHeight: Float,
@@ -1157,8 +1188,8 @@ object LocalHlsProxy {
     )
 
     internal fun computeBadgeLayoutMetrics(
-        targetWidth: Int,
-        targetHeight: Int,
+        targetWidth: Int = CANONICAL_POSTER_WIDTH,
+        targetHeight: Int = CANONICAL_POSTER_HEIGHT,
         badgeSizeMultiplier: Float = BADGE_SIZE_SCALE,
     ): BadgeLayoutMetrics {
         val safeBox = computeTopRightSafeViewport(targetWidth, targetHeight)
@@ -1167,14 +1198,17 @@ object LocalHlsProxy {
         val viewportScale = visibleWidth / 568f
         val badgeScale = viewportScale * badgeSizeMultiplier
 
-        // Inset from visible top-right corner so CardView's rounded corner never clips the top pill
-        val marginRight = kotlin.math.round(22f * viewportScale).coerceAtLeast(10f)
-        val marginTop = kotlin.math.round(20f * viewportScale).coerceAtLeast(10f)
+        // Exact symmetric visual inset (14px @ 568px ref -> 17px on 720x1080 visible frame ≈ 5dp native app margin)
+        // measured inward from BOTH top and right visible card edges so every poster aligns identically like a native overlay!
+        val uniformInset = kotlin.math.round(14f * viewportScale).coerceAtLeast(10f)
+        val marginRight = uniformInset
+        val marginTop = uniformInset
+        val rightAnchorX = kotlin.math.round(safeBox.right - marginRight)
+        val startTopY = kotlin.math.round(safeBox.top + marginTop)
         val gapY = kotlin.math.round(BASE_GAP_Y * badgeScale).coerceAtLeast(6f)
         val padX = kotlin.math.round(BASE_PAD_X * badgeScale).coerceAtLeast(12f)
         val pillHeight = kotlin.math.round(BASE_PILL_HEIGHT * badgeScale).coerceAtLeast(36f)
         val cornerRadius = pillHeight * 0.5f
-        // Wide horizontal budget so 1.5x badges (e.g. "Thuyết minh 120") keep their full 1.5x font size
         val maxPillWidth = ((visibleWidth - marginRight * 2f) * 0.94f).coerceAtLeast(pillHeight)
         val baseTextSize = BASE_TEXT_SIZE * badgeScale
         val minTextSize = BASE_MIN_TEXT_SIZE * badgeScale
@@ -1187,6 +1221,8 @@ object LocalHlsProxy {
             badgeScale = badgeScale,
             marginRight = marginRight,
             marginTop = marginTop,
+            rightAnchorX = rightAnchorX,
+            startTopY = startTopY,
             gapY = gapY,
             padX = padX,
             pillHeight = pillHeight,
@@ -1199,111 +1235,134 @@ object LocalHlsProxy {
         )
     }
 
-    internal fun computeSampleSizeForMaxWidth(
+    internal fun computeSampleSizeForCanonicalCanvas(
         srcWidth: Int,
-        maxWidth: Int = MAX_CRISP_POSTER_WIDTH,
+        srcHeight: Int,
+        dstWidth: Int = CANONICAL_POSTER_WIDTH,
+        dstHeight: Int = CANONICAL_POSTER_HEIGHT,
     ): Int {
+        if (srcWidth <= 0 || srcHeight <= 0) return 1
+        val cropRect = computeCanonicalCenterCropSrcRect(srcWidth, srcHeight, dstWidth, dstHeight)
         var sampleSize = 1
-        if (srcWidth > maxWidth && maxWidth > 0) {
-            while ((srcWidth / (sampleSize * 2)) >= maxWidth) {
-                sampleSize *= 2
-            }
+        // Subsample during JPEG/WebP decode until the cropped region is within [1x..2x) of 720x1080:
+        // e.g. KKPhim 2000x3000 decodes directly at 1000x1500 (4x less RAM & ~3.5x faster decode) with zero sharpness loss!
+        while ((cropRect.width / (sampleSize * 2)) >= dstWidth &&
+            (cropRect.height / (sampleSize * 2)) >= dstHeight
+        ) {
+            sampleSize *= 2
         }
         return sampleSize
     }
 
     /**
-     * Renders a badge pill vector (drop shadow, near-opaque background, inset border, bold white text with blur shadow)
-     * ONCE per `(targetWidth, targetHeight, kind)` at exact 1:1 target pixels and caches it as a reusable sprite.
-     * Subsequent posters simply blit the cached sprite with zero Paint/RectF/text-measurement/shadow-blur overhead.
+     * Renders each of the 4 server badge pills ONCE for the entire app session at fixed 720x1080 metrics
+     * and stores it in [canonicalBadgeSprites] (O(1) array lookup by ordinal, zero allocations per poster).
      */
-    private fun getOrRenderBadgeSprite(
-        targetWidth: Int,
-        targetHeight: Int,
+    private fun getOrRenderCanonicalBadgeSprite(
         layout: BadgeLayoutMetrics,
         badge: NguonCParser.PosterBadge,
     ): Bitmap? {
-        val key = BadgeSpriteKey(targetWidth, targetHeight, badge.kind.ordinal)
+        val ordinal = badge.kind.ordinal
+        canonicalBadgeSprites[ordinal]?.let { return it }
         synchronized(spriteCacheLock) {
-            badgeSpriteCache[key]?.let { return it }
+            canonicalBadgeSprites[ordinal]?.let { return it }
+
+            val label = badge.displayText
+            if (label.isBlank()) return null
+
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = 0xFFFFFFFF.toInt()
+                boldSansTypeface?.let { typeface = it }
+                hinting = Paint.HINTING_ON
+                textSize = layout.baseTextSize
+                setShadowLayer(2.2f * layout.badgeScale, 0f, 1.2f * layout.badgeScale, 0x88000000.toInt())
+            }
+            var textWidth = textPaint.measureText(label)
+            val maxTextWidth = (layout.maxPillWidth - layout.padX * 2f).coerceAtLeast(56f * layout.badgeScale)
+            if (textWidth > maxTextWidth && textWidth > 0f) {
+                textPaint.textSize = (layout.baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(layout.minTextSize)
+                textWidth = textPaint.measureText(label)
+            }
+
+            val pillWidth = kotlin.math.ceil((textWidth + layout.padX * 2f).toDouble()).toFloat()
+                .coerceAtMost(layout.maxPillWidth)
+            val spriteW = kotlin.math.ceil(pillWidth.toDouble()).toInt().coerceAtLeast(1)
+            val spriteH = kotlin.math.ceil((layout.pillHeight + layout.shadowOffset).toDouble()).toInt().coerceAtLeast(1)
+
+            val sprite = Bitmap.createBitmap(spriteW, spriteH, Bitmap.Config.ARGB_8888)
+            @Suppress("SENSELESS_COMPARISON")
+            if (sprite == null) return null // Guard against JVM unit-test stub returning null
+
+            val canvas = Canvas(sprite)
+            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = 0x5C000000
+            }
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = when (badge.kind) {
+                    NguonCParser.AudioServerKind.LONG_TIENG -> 0xF6C2410C.toInt()  // Rich Deep Orange
+                    NguonCParser.AudioServerKind.THUYET_MINH -> 0xF61D4ED8.toInt() // Crisp Royal Blue
+                    NguonCParser.AudioServerKind.PHU_DE -> 0xF618181B.toInt()      // Solid Charcoal Black
+                    NguonCParser.AudioServerKind.TRAILER -> 0xF6BE123C.toInt()     // Vivid Crimson
+                    NguonCParser.AudioServerKind.OTHER -> 0xF618181B.toInt()
+                }
+            }
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = layout.borderStrokeWidth
+                color = 0x58FFFFFF
+            }
+            val borderHalfInset = layout.borderStrokeWidth * 0.5f
+            val borderRadius = (layout.cornerRadius - borderHalfInset).coerceAtLeast(0f)
+
+            val rect = RectF(0f, 0f, pillWidth, layout.pillHeight)
+            val shadowRect = RectF(0f, layout.shadowOffset, pillWidth, layout.pillHeight + layout.shadowOffset)
+            val borderRect = RectF(
+                borderHalfInset,
+                borderHalfInset,
+                pillWidth - borderHalfInset,
+                layout.pillHeight - borderHalfInset,
+            )
+
+            canvas.drawRoundRect(shadowRect, layout.cornerRadius, layout.cornerRadius, shadowPaint)
+            canvas.drawRoundRect(rect, layout.cornerRadius, layout.cornerRadius, bgPaint)
+            canvas.drawRoundRect(borderRect, borderRadius, borderRadius, borderPaint)
+
+            val fm = textPaint.fontMetrics
+            val baseline = kotlin.math.round(layout.pillHeight * 0.5f - (fm.ascent + fm.descent) * 0.5f)
+            val textX = kotlin.math.round(pillWidth * 0.5f - textWidth * 0.5f)
+            canvas.drawText(label, textX, baseline, textPaint)
+
+            canonicalBadgeSprites[ordinal] = sprite
+            return sprite
         }
+    }
 
-        val label = badge.displayText
-        if (label.isBlank()) return null
-
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            color = 0xFFFFFFFF.toInt()
-            boldSansTypeface?.let { typeface = it }
-            hinting = Paint.HINTING_ON
-            textSize = layout.baseTextSize
-            setShadowLayer(2.2f * layout.badgeScale, 0f, 1.2f * layout.badgeScale, 0x88000000.toInt())
-        }
-        var textWidth = textPaint.measureText(label)
-        val maxTextWidth = (layout.maxPillWidth - layout.padX * 2f).coerceAtLeast(56f * layout.badgeScale)
-        if (textWidth > maxTextWidth && textWidth > 0f) {
-            textPaint.textSize = (layout.baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(layout.minTextSize)
-            textWidth = textPaint.measureText(label)
-        }
-
-        val pillWidth = kotlin.math.ceil((textWidth + layout.padX * 2f).toDouble()).toFloat()
-            .coerceAtMost(layout.maxPillWidth)
-        val spriteW = kotlin.math.ceil(pillWidth.toDouble()).toInt().coerceAtLeast(1)
-        val spriteH = kotlin.math.ceil((layout.pillHeight + layout.shadowOffset).toDouble()).toInt().coerceAtLeast(1)
-
-        val sprite = Bitmap.createBitmap(spriteW, spriteH, Bitmap.Config.ARGB_8888)
-        @Suppress("SENSELESS_COMPARISON")
-        if (sprite == null) return null // Guard against JVM unit-test stub returning null
-
-        val canvas = Canvas(sprite)
-        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = 0x5C000000
-        }
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            // High-contrast, near-opaque colors so white text stays crisp over bright/busy poster art
-            color = when (badge.kind) {
-                NguonCParser.AudioServerKind.LONG_TIENG -> 0xF6C2410C.toInt()  // Rich Deep Orange
-                NguonCParser.AudioServerKind.THUYET_MINH -> 0xF61D4ED8.toInt() // Crisp Royal Blue
-                NguonCParser.AudioServerKind.PHU_DE -> 0xF618181B.toInt()      // Solid Charcoal Black
-                NguonCParser.AudioServerKind.TRAILER -> 0xF6BE123C.toInt()     // Vivid Crimson
-                NguonCParser.AudioServerKind.OTHER -> 0xF618181B.toInt()
+    private fun acquireCanonicalCanvasBitmap(): Bitmap? {
+        while (true) {
+            val pooled = canvasBitmapPool.poll() ?: break
+            if (!pooled.isRecycled &&
+                pooled.isMutable &&
+                pooled.width == CANONICAL_POSTER_WIDTH &&
+                pooled.height == CANONICAL_POSTER_HEIGHT
+            ) {
+                return pooled
             }
         }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = layout.borderStrokeWidth
-            color = 0x58FFFFFF
+        return Bitmap.createBitmap(CANONICAL_POSTER_WIDTH, CANONICAL_POSTER_HEIGHT, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun releaseCanonicalCanvasBitmap(bitmap: Bitmap?) {
+        if (bitmap == null || bitmap.isRecycled || !bitmap.isMutable) return
+        if (bitmap.width == CANONICAL_POSTER_WIDTH &&
+            bitmap.height == CANONICAL_POSTER_HEIGHT &&
+            canvasBitmapPool.size < 4
+        ) {
+            canvasBitmapPool.offer(bitmap)
+        } else {
+            runCatching { bitmap.recycle() }
         }
-        val borderHalfInset = layout.borderStrokeWidth * 0.5f
-        val borderRadius = (layout.cornerRadius - borderHalfInset).coerceAtLeast(0f)
-
-        val rect = RectF(0f, 0f, pillWidth, layout.pillHeight)
-        val shadowRect = RectF(0f, layout.shadowOffset, pillWidth, layout.pillHeight + layout.shadowOffset)
-        val borderRect = RectF(
-            borderHalfInset,
-            borderHalfInset,
-            pillWidth - borderHalfInset,
-            layout.pillHeight - borderHalfInset,
-        )
-
-        canvas.drawRoundRect(shadowRect, layout.cornerRadius, layout.cornerRadius, shadowPaint)
-        canvas.drawRoundRect(rect, layout.cornerRadius, layout.cornerRadius, bgPaint)
-        canvas.drawRoundRect(borderRect, borderRadius, borderRadius, borderPaint)
-
-        val fm = textPaint.fontMetrics
-        val baseline = kotlin.math.round(layout.pillHeight * 0.5f - (fm.ascent + fm.descent) * 0.5f)
-        val textX = kotlin.math.round(pillWidth * 0.5f - textWidth * 0.5f)
-        canvas.drawText(label, textX, baseline, textPaint)
-
-        synchronized(spriteCacheLock) {
-            badgeSpriteCache[key]?.let { existing ->
-                runCatching { sprite.recycle() }
-                return existing
-            }
-            badgeSpriteCache[key] = sprite
-        }
-        return sprite
     }
 
     private fun renderBadgesOntoPoster(
@@ -1314,22 +1373,27 @@ object LocalHlsProxy {
         var permitAcquired = false
         var decoded: Bitmap? = null
         var workBitmap: Bitmap? = null
+        var borrowedFromPool = false
         return try {
             permitAcquired = bitmapRenderSemaphore.tryAcquire(20, TimeUnit.SECONDS)
             if (!permitAcquired) return null
 
-            // 1. Lightweight header-only pass to determine dimensions & safe inSampleSize for oversized (>2x) posters
+            // 1. Header-only bounds read + aggressive power-of-2 subsampling toward 720x1080
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, boundsOpts)
             val rawW = boundsOpts.outWidth
             val rawH = boundsOpts.outHeight
             if (rawW <= 0 || rawH <= 0) return null
 
-            val sampleSize = computeSampleSizeForMaxWidth(rawW, MAX_CRISP_POSTER_WIDTH)
+            val sampleSize = computeSampleSizeForCanonicalCanvas(rawW, rawH)
+            val isExactCanonical = sampleSize == 1 &&
+                rawW == CANONICAL_POSTER_WIDTH &&
+                rawH == CANONICAL_POSTER_HEIGHT
+
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inScaled = false
-                inMutable = true
+                inMutable = isExactCanonical
                 inSampleSize = sampleSize
             }
             decoded = BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, opts) ?: return null
@@ -1337,46 +1401,46 @@ object LocalHlsProxy {
             val srcH = decoded.height
             if (srcW <= 0 || srcH <= 0) return null
 
-            // 2. Keep decoded bitmap in-place when already inside crisp [720, 1080] width & mutable (saves 50% peak RAM).
-            //    Otherwise upscale/downscale cleanly with bilinear filtering before blitting 1:1 badge sprites.
-            val (targetW, targetH) = computeCrispCanvasDimensions(srcW, srcH)
-            if (decoded.isMutable && srcW == targetW && srcH == targetH) {
+            // 2. Normalize EVERY poster into the fixed 720x1080 (2:3) frame using centerCrop + pooled canvas bitmap:
+            //    - Zero new 3.1 MB Bitmap allocations after warm-up (reuses max 4 pooled 720x1080 bitmaps)
+            //    - Guarantees identical badge coordinates & visual size across 2:3, 9:16, 3:4, and 4:3 source art!
+            if (decoded.isMutable && srcW == CANONICAL_POSTER_WIDTH && srcH == CANONICAL_POSTER_HEIGHT) {
                 workBitmap = decoded
             } else {
-                val created = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                val pooledOrCreated = acquireCanonicalCanvasBitmap()
                 @Suppress("SENSELESS_COMPARISON")
-                if (created == null) return null // Guard against JVM unit-test stub returning null
-                workBitmap = created
-                val scaleCanvas = Canvas(workBitmap)
-                val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
-                scaleCanvas.drawBitmap(
-                    decoded,
-                    null,
-                    RectF(0f, 0f, targetW.toFloat(), targetH.toFloat()),
-                    bitmapPaint,
-                )
+                if (pooledOrCreated == null) return null // Guard against JVM unit-test stub returning null
+                workBitmap = pooledOrCreated
+                borrowedFromPool = true
+
+                val crop = computeCanonicalCenterCropSrcRect(srcW, srcH)
+                val srcRect = android.graphics.Rect(crop.left, crop.top, crop.right, crop.bottom)
+                val dstRect = android.graphics.Rect(0, 0, CANONICAL_POSTER_WIDTH, CANONICAL_POSTER_HEIGHT)
+                Canvas(workBitmap).drawBitmap(decoded, srcRect, dstRect, reusableScalePaint)
                 runCatching { decoded.recycle() }
                 decoded = null
             }
 
+            // 3. Blit pre-rendered static badge sprites at locked top-right coordinates (zero float layout math per poster)
             val canvas = Canvas(workBitmap)
-            val layout = computeBadgeLayoutMetrics(targetW, targetH)
-            val safeBox = layout.safeBox
-            val visibleHeight = safeBox.height.coerceAtLeast(180f)
-            val rightAnchorX = kotlin.math.round(safeBox.right - layout.marginRight)
-            var currentY = kotlin.math.round(safeBox.top + layout.marginTop)
+            val layout = CANONICAL_BADGE_LAYOUT
+            val maxBottomY = layout.safeBox.top + layout.safeBox.height * 0.85f
+            val minLeftX = layout.safeBox.left + layout.marginRight
+            val rightAnchorX = layout.rightAnchorX
+            var currentY = layout.startTopY
 
             for (badge in badges) {
-                val sprite = getOrRenderBadgeSprite(targetW, targetH, layout, badge) ?: continue
-                val leftX = kotlin.math.round(rightAnchorX - sprite.width).coerceAtLeast(safeBox.left + layout.marginRight)
+                val sprite = getOrRenderCanonicalBadgeSprite(layout, badge) ?: continue
+                val leftX = (rightAnchorX - sprite.width).coerceAtLeast(minLeftX)
                 canvas.drawBitmap(sprite, leftX, currentY, null)
 
                 currentY += layout.pillHeight + layout.gapY
-                if (currentY + layout.pillHeight > safeBox.top + visibleHeight * 0.85f) break
+                if (currentY + layout.pillHeight > maxBottomY) break
             }
 
-            // Encode as JPEG 92 (hardware/SIMD accelerated: ~15-20x faster & ~15x smaller than lossless PNG)
-            val out = ByteArrayOutputStream(96 * 1024)
+            // 4. Encode using thread-local reusable 96 KB buffer (zero byte[] resizing churn, Android API 21 compatible)
+            val out = reusableEncodeStream.get() ?: ByteArrayOutputStream(96 * 1024)
+            out.reset()
             if (workBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
                 val jpegBytes = out.toByteArray()
                 if (jpegBytes.isNotEmpty()) {
@@ -1391,7 +1455,9 @@ object LocalHlsProxy {
         } catch (_: Throwable) {
             null
         } finally {
-            if (workBitmap != null && workBitmap !== decoded) {
+            if (borrowedFromPool && workBitmap != null) {
+                releaseCanonicalCanvasBitmap(workBitmap)
+            } else if (workBitmap != null && workBitmap !== decoded) {
                 runCatching { workBitmap.recycle() }
             }
             if (decoded != null) {

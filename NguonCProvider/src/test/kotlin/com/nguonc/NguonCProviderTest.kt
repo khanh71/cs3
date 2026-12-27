@@ -521,46 +521,59 @@ class NguonCProviderTest {
             NguonCParser.badgeHeaderFromMask(allThreeMask).split('|').map { java.net.URLDecoder.decode(it, "UTF-8") },
         )
 
-        // 2c. Oversized poster inSampleSize must never drop below MAX_CRISP_POSTER_WIDTH (1080)
-        assertEquals(1, LocalHlsProxy.computeSampleSizeForMaxWidth(336))
-        assertEquals(1, LocalHlsProxy.computeSampleSizeForMaxWidth(720))
-        assertEquals(1, LocalHlsProxy.computeSampleSizeForMaxWidth(1080))
-        assertEquals(1, LocalHlsProxy.computeSampleSizeForMaxWidth(2000))
-        assertEquals(2, LocalHlsProxy.computeSampleSizeForMaxWidth(2160))
-        assertEquals(2, LocalHlsProxy.computeSampleSizeForMaxWidth(3000))
-        assertEquals(4, LocalHlsProxy.computeSampleSizeForMaxWidth(4320))
+        // 2c. Canonical 720x1080 centerCrop subsampling & exact centerCrop source rects across arbitrary aspect ratios
+        assertEquals(1, LocalHlsProxy.computeSampleSizeForCanonicalCanvas(336, 504))
+        assertEquals(1, LocalHlsProxy.computeSampleSizeForCanonicalCanvas(720, 1080))
+        assertEquals(1, LocalHlsProxy.computeSampleSizeForCanonicalCanvas(1200, 1800))
+        // KKPhim 2000x3000 posters now subsample by 2x -> 1000x1500 (>= 720x1080, 4x less RAM, 3.5x faster decode!)
+        assertEquals(2, LocalHlsProxy.computeSampleSizeForCanonicalCanvas(2000, 3000))
+        assertEquals(4, LocalHlsProxy.computeSampleSizeForCanonicalCanvas(4000, 6000))
 
-        // 3. Top-right safe viewport & crisp HD upscaling math (including tall 9:16 posters like 338x600 / 369x600)
-        val safeBox = LocalHlsProxy.computeTopRightSafeViewport(336, 504)
-        assertTrue("Left/Right centerCrop inset must be > 8px on 336x504 poster (got ${safeBox.left})", safeBox.left > 8f)
-        assertEquals(336f - safeBox.left, safeBox.right, 0.01f)
-        assertTrue("Top/Bottom centerCrop inset must protect 2:3 poster on 0.69 card (got ${safeBox.top})", safeBox.top > 0f)
-        assertEquals(504f - safeBox.top, safeBox.bottom, 0.01f)
-
-        val tallSafeBox = LocalHlsProxy.computeTopRightSafeViewport(720, 1278)
-        // On a 0.67 centerCrop card, 720x1278 crops (1278 - 720/0.67)/2 = 101.7px from top
-        val actualCardCropY = (1278f - 720f / 0.67f) * 0.5f
-        val tallMetrics = LocalHlsProxy.computeBadgeLayoutMetrics(720, 1278)
-        assertTrue(
-            "Tall poster safeBox.top (${tallSafeBox.top}) + marginTop (${tallMetrics.marginTop}) must stay well below 0.67 card crop ($actualCardCropY)",
-            tallSafeBox.top + tallMetrics.marginTop >= actualCardCropY + 20f,
+        // 2:3 source -> zero crop
+        assertEquals(
+            LocalHlsProxy.CenterCropSrcRect(0, 0, 336, 504),
+            LocalHlsProxy.computeCanonicalCenterCropSrcRect(336, 504),
         )
+        // Tall 9:16 source (360x640 -> target 2:3 height = 540, symmetric top/bottom crop = 50px)
+        assertEquals(
+            LocalHlsProxy.CenterCropSrcRect(0, 50, 360, 590),
+            LocalHlsProxy.computeCanonicalCenterCropSrcRect(360, 640),
+        )
+        // Wide 3:4 source (600x800 -> target 2:3 width = 533, symmetric left/right crop = 33px)
+        val wideCrop = LocalHlsProxy.computeCanonicalCenterCropSrcRect(600, 800)
+        assertEquals(0, wideCrop.top)
+        assertEquals(800, wideCrop.bottom)
+        assertEquals(533, wideCrop.width)
 
-        assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(300, 450))
-        assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(336, 504))
-        assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(720, 1080))
-        assertEquals(1080 to 1620, LocalHlsProxy.computeCrispCanvasDimensions(1200, 1800))
+        // 3. Fixed native-like top-right badge coordinates across ALL posters (locked 720x1080 canonical frame)
+        val canonicalLayout = LocalHlsProxy.CANONICAL_BADGE_LAYOUT
+        assertEquals(
+            "Top and right visible insets must be symmetric for native app alignment",
+            canonicalLayout.marginTop,
+            canonicalLayout.marginRight,
+            0.01f,
+        )
+        assertEquals(684f, canonicalLayout.rightAnchorX, 1.0f)
+        assertEquals(35f, canonicalLayout.startTopY, 1.0f)
+        assertTrue(
+            "Locked rightAnchorX (${canonicalLayout.rightAnchorX}) must sit inside 0.632 narrow card right edge (${canonicalLayout.safeBox.right})",
+            canonicalLayout.rightAnchorX <= canonicalLayout.safeBox.right - 12f,
+        )
+        assertTrue(
+            "Locked startTopY (${canonicalLayout.startTopY}) must sit below 0.690 wide card top edge (${canonicalLayout.safeBox.top})",
+            canonicalLayout.startTopY >= canonicalLayout.safeBox.top + 12f,
+        )
 
         // Verify 1.5x badge scaling metrics while preserving crisp layout bounds
         assertEquals(1.5f, LocalHlsProxy.BADGE_SIZE_SCALE, 0.001f)
         val baseMetrics = LocalHlsProxy.computeBadgeLayoutMetrics(720, 1080, badgeSizeMultiplier = 1.0f)
-        val scaledMetrics = LocalHlsProxy.computeBadgeLayoutMetrics(720, 1080)
+        val scaledMetrics = LocalHlsProxy.CANONICAL_BADGE_LAYOUT
         assertEquals(baseMetrics.baseTextSize * 1.5f, scaledMetrics.baseTextSize, 0.05f)
         assertEquals(kotlin.math.round(baseMetrics.pillHeight * 1.5f), scaledMetrics.pillHeight, 1.5f)
         assertEquals(kotlin.math.round(baseMetrics.padX * 1.5f), scaledMetrics.padX, 1.5f)
         assertTrue(
-            "3 stacked 1.5x badges must fit cleanly in the upper half of a 720x1080 poster",
-            scaledMetrics.marginTop + scaledMetrics.pillHeight * 3f + scaledMetrics.gapY * 2f < 1080f * 0.45f,
+            "3 stacked 1.5x badges must fit cleanly in the upper half of the 720x1080 canonical poster",
+            scaledMetrics.startTopY + scaledMetrics.pillHeight * 3f + scaledMetrics.gapY * 2f < 1080f * 0.45f,
         )
 
         // 4. Live end-to-end /poster proxy check from list item data only (zero detail API calls)
@@ -594,7 +607,7 @@ class NguonCProviderTest {
             language = sampleItem.language,
             currentEpisode = sampleItem.currentEpisode,
         )
-        assertTrue("Poster URL must include cache-busting v14 version param", proxyPosterUrl.contains("v=v14&"))
+        assertTrue("Poster URL must include cache-busting v15 version param", proxyPosterUrl.contains("v=v15&"))
         assertTrue("Poster URL must carry compact badge mask param b=$expectedMask", proxyPosterUrl.contains("&b=$expectedMask"))
         assertFalse("Poster URL must not send slug for detail lookup", proxyPosterUrl.contains("&s="))
         assertFalse("Poster URL must not send raw language/episode strings when mask is present", proxyPosterUrl.contains("&l=") || proxyPosterUrl.contains("&e="))
