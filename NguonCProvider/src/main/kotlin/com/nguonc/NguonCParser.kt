@@ -305,10 +305,11 @@ object NguonCParser {
         if (data.isNullOrBlank()) return null
         val trimmed = data.trim()
         if (trimmed.startsWith("{")) {
-            AppUtils.tryParseJson<NguonCLinkPayload>(trimmed)?.let { return it }
+            runCatching { return mapper.readValue<NguonCLinkPayload>(trimmed) }
         }
         if (trimmed.startsWith("[")) {
-            AppUtils.tryParseJson<List<NguonCServerSource>>(trimmed)?.let { sources ->
+            runCatching {
+                val sources = mapper.readValue<List<NguonCServerSource>>(trimmed)
                 return NguonCLinkPayload(movieSlug = "", sources = sources)
             }
         }
