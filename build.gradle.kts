@@ -43,7 +43,7 @@ subprojects {
     }
 
     android {
-        namespace = "com.nguonc"
+        namespace = "com.lotusstream"
 
         sourceSets {
             getByName("main") {

@@ -1,0 +1,860 @@
+package com.lotusstream
+
+import com.fasterxml.jackson.module.kotlin.readValue
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.base64DecodeArray
+import com.lagradost.cloudstream3.mvvm.logError
+import com.lagradost.cloudstream3.newSubtitleFile
+import com.lagradost.cloudstream3.utils.AppUtils.toJson
+import com.lagradost.cloudstream3.utils.ExtractorApi
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.getAndUnpack
+import com.lagradost.cloudstream3.utils.getPacked
+import com.lagradost.cloudstream3.utils.httpsify
+import com.lagradost.cloudstream3.utils.loadExtractor
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.IOException
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Cloudstream native [ExtractorApi] registration for StreamC (`*.streamc.xyz`) embed hosts.
+ * Enables `loadExtractor()` compatibility across Cloudstream's extractor pipeline.
+ */
+open class StreamCExtractor(
+    private val resolver: NguonCResolver = NguonCResolver(),
+) : ExtractorApi() {
+    override val name: String = "StreamC"
+    override val mainUrl: String = "https://embed.streamc.xyz"
+    override val requiresReferer: Boolean = true
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        val movieSlug = NguonCParser.extractSlug(referer).orEmpty()
+        val resolved = resolver.resolveStreamCEmbed(url, movieSlug) ?: return
+        resolved.subtitles.forEach { (langLabel, subUrl) ->
+            subtitleCallback.invoke(newSubtitleFile(langLabel, subUrl))
+        }
+        callback.invoke(
+            newExtractorLink(
+                source = name,
+                name = name,
+                url = resolved.url,
+                type = resolved.type,
+            ) {
+                this.referer = resolved.referer
+                this.quality = Qualities.P1080.value
+                this.headers = resolved.headers
+            }
+        )
+    }
+}
+
+/**
+ * Resolves playable video streams from Nguồn C episode sources (primarily StreamC `*.streamc.xyz`).
+ *
+ * Resolution pipeline:
+ * 1. Direct HLS (.m3u8) or MP4 URL if provided by API (`m3u8` field or direct URL).
+ * 2. StreamC (`*.streamc.xyz/embed.php?hash=...`) Native HLS Bootstrap API:
+ *    - Sends HTTP/2 POST `{"action":"bootstrap", ...}` (without `aesgcm-v2` playlist lock) so StreamC
+ *      issues a signed 1-hour standard `#EXTM3U` VOD URL (`playlistFormat = "hls"`).
+ *    - Transparently decrypts `aesgcm-v1` sealed bootstrap envelopes (`SHA-256("stream-bootstrap-v1\n" + apiUrl)`)
+ *      if the server wraps the JSON response.
+ *    - Extracts any external subtitle tracks included in the bootstrap response.
+ * 3. StreamC Legacy HTML & Redirect Fallback:
+ *    - Follows redirects across StreamC mirror domains and retries bootstrap on the redirected host.
+ *    - Parses `<script id="stream-bootstrap">` in case the bootstrap API endpoint differs from the embed URL.
+ *    - Parses legacy `data-obf` Base64 JSON (`sUb`, `hD`) and `#ENC-AESGCM` playlist encryption.
+ *    - Unpacks Dean Edwards packed JS via Cloudstream's [getPacked]/[getAndUnpack] or extracts inline `.m3u8` URLs.
+ * 4. Built-in Cloudstream [loadExtractor] for third-party embed hosts (Okru, Dood, Filemoon, etc.).
+ *
+ * Guarantees:
+ * - NEVER emits an HTML `embed.php` URL as a fake `ExtractorLink`.
+ * - NEVER caches resolved stream URLs across playback sessions (tokens expire in 3600s),
+ *   while coalescing concurrent identical in-flight calls so duplicate probes never double-fetch.
+ * - Bounded timeouts and zero infinite retries.
+ */
+class NguonCResolver(
+    private val siteUrl: String = NguonCApi.DEFAULT_SITE_URL,
+    @Suppress("UNUSED_PARAMETER")
+    tempDirProvider: () -> File = { File(System.getProperty("java.io.tmpdir") ?: ".") },
+    private val customHttpTransport: HttpTransport? = null,
+) {
+    interface HttpTransport {
+        suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): TransportResponse
+        suspend fun postJson(url: String, jsonBody: String, headers: Map<String, String>, timeoutSec: Long): TransportResponse
+    }
+
+    data class TransportResponse(
+        val code: Int,
+        val body: String,
+        val finalUrl: String = "",
+    ) {
+        constructor(code: Int, body: String) : this(code, body, "")
+    }
+
+    data class ResolvedStream(
+        val url: String,
+        val type: ExtractorLinkType,
+        val referer: String,
+        val headers: Map<String, String>,
+        val subtitles: List<Pair<String, String>> = emptyList(),
+    )
+
+    private val inFlightLock = Any()
+    private val inFlightEmbeds = HashMap<String, Deferred<ResolvedStream?>>()
+
+    @Volatile
+    private var resolveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun ensureResolveScope(): CoroutineScope {
+        val current = resolveScope
+        if (current.isActive) return current
+        synchronized(inFlightLock) {
+            val recheck = resolveScope
+            if (recheck.isActive) return recheck
+            return CoroutineScope(SupervisorJob() + Dispatchers.IO).also { resolveScope = it }
+        }
+    }
+
+    fun close() {
+        synchronized(inFlightLock) {
+            inFlightEmbeds.clear()
+            resolveScope.cancel()
+        }
+    }
+
+    suspend fun resolveSourceAndEmit(
+        providerName: String,
+        movieSlug: String,
+        qualityHint: String?,
+        source: NguonCServerSource,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val qualityValue = NguonCParser.parseQualityPixelValue(qualityHint)
+        val linkLabel = "$providerName - ${NguonCParser.normalizeServerDisplayName(source.serverName)}"
+        var emitted = false
+
+        // 1. Direct m3u8 stream if present in API response
+        val directM3u8 = normalizeCandidateUrl(source.m3u8)
+        if (directM3u8 != null && !isEmbedHtmlUrl(directM3u8)) {
+            val origin = extractOrigin(directM3u8) ?: siteUrl
+            callback.invoke(
+                newExtractorLink(
+                    source = linkLabel,
+                    name = linkLabel,
+                    url = directM3u8,
+                    type = inferDirectType(directM3u8),
+                ) {
+                    this.referer = "$origin/"
+                    this.quality = qualityValue
+                    this.headers = mapOf(
+                        "User-Agent" to NguonCApi.USER_AGENT,
+                        "Origin" to origin,
+                    )
+                }
+            )
+            emitted = true
+        }
+
+        // 2. Embed URL resolution (skip if identical to already-emitted directM3u8)
+        val embedUrl = normalizeCandidateUrl(source.embed) ?: return emitted
+        if (directM3u8 != null && embedUrl.equals(directM3u8, ignoreCase = true)) {
+            return emitted
+        }
+
+        // Case A: Embed field itself is already a direct .m3u8 / .mp4 / .mkv file
+        if (isDirectMediaFileUrl(embedUrl)) {
+            val mediaOrigin = extractOrigin(embedUrl) ?: siteUrl
+            callback.invoke(
+                newExtractorLink(
+                    source = linkLabel,
+                    name = linkLabel,
+                    url = embedUrl,
+                    type = inferDirectType(embedUrl),
+                ) {
+                    this.referer = "$siteUrl/"
+                    this.quality = qualityValue
+                    this.headers = mapOf(
+                        "User-Agent" to NguonCApi.USER_AGENT,
+                        "Origin" to mediaOrigin,
+                    )
+                }
+            )
+            return true
+        }
+
+        // Case B: StreamC host (`*.streamc.xyz` or `/embed.php?hash=...`)
+        if (isStreamCEmbed(embedUrl)) {
+            val resolved = resolveStreamCEmbed(embedUrl, movieSlug)
+            if (resolved != null) {
+                emitResolvedStream(linkLabel, qualityValue, resolved, subtitleCallback, callback)
+                return true
+            }
+            return emitted
+        }
+
+        // Case C: Non-StreamC third-party embed hosts -> delegate to Cloudstream built-in extractors
+        // and fallback to generic HTML m3u8/bootstrap inspection if unknown to Cloudstream.
+        val extractedByBuiltIn = try {
+            if (customHttpTransport == null) {
+                loadExtractor(embedUrl, "$siteUrl/", subtitleCallback, callback)
+            } else {
+                false
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            logError(e)
+            false
+        }
+
+        if (extractedByBuiltIn) {
+            return true
+        }
+
+        val fallbackResolved = resolveStreamCEmbed(embedUrl, movieSlug)
+        if (fallbackResolved != null) {
+            emitResolvedStream(linkLabel, qualityValue, fallbackResolved, subtitleCallback, callback)
+            return true
+        }
+
+        return emitted
+    }
+
+    private suspend fun emitResolvedStream(
+        linkLabel: String,
+        qualityValue: Int,
+        resolved: ResolvedStream,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        resolved.subtitles.forEach { (langLabel, subUrl) ->
+            subtitleCallback.invoke(newSubtitleFile(langLabel, subUrl))
+        }
+        callback.invoke(
+            newExtractorLink(
+                source = linkLabel,
+                name = linkLabel,
+                url = resolved.url,
+                type = resolved.type,
+            ) {
+                this.referer = resolved.referer
+                this.quality = qualityValue
+                this.headers = resolved.headers
+            }
+        )
+    }
+
+    /**
+     * Resolves a StreamC embed URL into a verified playable HLS stream, coalescing concurrent
+     * identical in-flight calls without persisting expiring tokens across sessions.
+     */
+    suspend fun resolveStreamCEmbed(embedUrl: String, movieSlug: String = ""): ResolvedStream? {
+        val cleanEmbedUrl = normalizeCandidateUrl(embedUrl) ?: return null
+        val key = "$cleanEmbedUrl|$movieSlug"
+        val deferred = synchronized(inFlightLock) {
+            inFlightEmbeds[key] ?: run {
+                lateinit var created: Deferred<ResolvedStream?>
+                created = ensureResolveScope().async {
+                    try {
+                        resolveStreamCEmbedInternal(cleanEmbedUrl, movieSlug)
+                    } finally {
+                        synchronized(inFlightLock) {
+                            inFlightEmbeds.remove(key, created)
+                        }
+                    }
+                }
+                inFlightEmbeds[key] = created
+                created
+            }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun resolveStreamCEmbedInternal(embedUrl: String, movieSlug: String): ResolvedStream? {
+        val initialOrigin = extractOrigin(embedUrl) ?: return null
+        val initialHash = extractQueryParam(embedUrl, "hash").orEmpty()
+        val movieReferrer = if (movieSlug.isNotBlank()) {
+            "$siteUrl/phim/$movieSlug"
+        } else {
+            "$siteUrl/"
+        }
+
+        // Fast path: 1-RTT direct bootstrap POST against embedUrl
+        tryBootstrapPost(
+            apiUrl = embedUrl,
+            embedUrl = embedUrl,
+            origin = initialOrigin,
+            movieReferrer = movieReferrer,
+            fallbackVideoHash = initialHash,
+        )?.let { return it }
+
+        // Fallback path: GET embed HTML (following redirects across StreamC mirror domains)
+        val htmlResp = try {
+            httpGet(
+                url = embedUrl,
+                headers = mapOf(
+                    "User-Agent" to NguonCApi.USER_AGENT,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+                    "Referer" to movieReferrer,
+                    "Sec-Fetch-Dest" to "iframe",
+                    "Sec-Fetch-Mode" to "navigate",
+                    "Sec-Fetch-Site" to "cross-site",
+                ),
+                timeoutSec = RESOLVE_TIMEOUT_SECONDS,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            return null
+        } catch (e: Exception) {
+            logError(e)
+            return null
+        }
+
+        if (htmlResp.code != 200 || htmlResp.body.isBlank()) return null
+        val effectiveEmbedUrl = htmlResp.finalUrl.takeIf { isHttpUrl(it) } ?: embedUrl
+        val effectiveOrigin = extractOrigin(effectiveEmbedUrl) ?: initialOrigin
+        val videoHash = extractQueryParam(effectiveEmbedUrl, "hash")?.takeIf { it.isNotBlank() } ?: initialHash
+        val html = htmlResp.body
+
+        // If embedUrl redirected (e.g. 301/302 downgraded initial POST to GET), retry bootstrap POST on redirected URL
+        if (!effectiveEmbedUrl.equals(embedUrl, ignoreCase = true) && isStreamCEmbed(effectiveEmbedUrl)) {
+            tryBootstrapPost(
+                apiUrl = effectiveEmbedUrl,
+                embedUrl = effectiveEmbedUrl,
+                origin = effectiveOrigin,
+                movieReferrer = movieReferrer,
+                fallbackVideoHash = videoHash,
+            )?.let { return it }
+        }
+
+        // Check if HTML specifies a different bootstrap `api` endpoint (absolute or relative)
+        BOOTSTRAP_SCRIPT_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { seedJson ->
+            val rawSeedApi = runCatching {
+                NguonCParser.mapper.readValue<StreamCBootstrapSeed>(seedJson.trim()).api?.trim()
+            }.getOrNull()
+            val resolvedSeedApi = resolveRelativeOrHttpUrl(effectiveEmbedUrl, effectiveOrigin, rawSeedApi)
+            if (resolvedSeedApi != null &&
+                !resolvedSeedApi.equals(effectiveEmbedUrl, ignoreCase = true) &&
+                extractOrigin(resolvedSeedApi) == effectiveOrigin
+            ) {
+                tryBootstrapPost(
+                    apiUrl = resolvedSeedApi,
+                    embedUrl = effectiveEmbedUrl,
+                    origin = effectiveOrigin,
+                    movieReferrer = movieReferrer,
+                    fallbackVideoHash = videoHash,
+                )?.let { return it }
+            }
+        }
+
+        // Legacy StreamC `data-obf` Base64 JSON: {"sUb": "...", "hD": "..."}
+        DATA_OBF_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { obfB64 ->
+            resolveLegacyDataObf(obfB64, effectiveOrigin, effectiveEmbedUrl, videoHash)?.let { return it }
+        }
+
+        // Cloudstream built-in Dean Edwards unpacker (`eval(function(p,a,c,k,e,d/r)...)`)
+        if (!getPacked(html).isNullOrBlank()) {
+            val unpacked = runCatching { getAndUnpack(html) }.getOrNull()
+            if (!unpacked.isNullOrBlank() && unpacked != html) {
+                extractDirectM3u8FromText(unpacked, effectiveOrigin)?.let { return it }
+            }
+        }
+
+        // Direct .m3u8 link inside HTML
+        extractDirectM3u8FromText(html, effectiveOrigin)?.let { return it }
+
+        return null
+    }
+
+    private suspend fun tryBootstrapPost(
+        apiUrl: String,
+        embedUrl: String,
+        origin: String,
+        movieReferrer: String,
+        fallbackVideoHash: String,
+    ): ResolvedStream? {
+        // Request standard native HLS playlist (omitting `playlist_format: "aesgcm-v2"` so StreamC
+        // returns `playlistFormat: "hls"` directly playable by Android ExoPlayer).
+        val jsonBody = mapOf(
+            "action" to "bootstrap",
+            "referrer" to movieReferrer.take(4096),
+            "frame_origins" to listOf(siteUrl),
+            "request_grant" to true,
+            "pretty_url" to true,
+            "path_chunks" to true,
+        ).toJson()
+
+        val postResp = try {
+            httpPostJson(
+                url = apiUrl,
+                jsonBody = jsonBody,
+                headers = mapOf(
+                    "User-Agent" to NguonCApi.USER_AGENT,
+                    "Accept" to "application/json",
+                    "Origin" to origin,
+                    "Referer" to embedUrl,
+                ),
+                timeoutSec = RESOLVE_TIMEOUT_SECONDS,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            return null
+        } catch (e: Exception) {
+            logError(e)
+            return null
+        }
+
+        if (postResp.code != 200 || postResp.body.isBlank()) return null
+
+        val effectiveApiUrl = postResp.finalUrl.takeIf { isHttpUrl(it) } ?: apiUrl
+        val envelope = parseAndOpenBootstrapEnvelope(postResp.body, effectiveApiUrl)
+            ?: if (effectiveApiUrl != apiUrl) parseAndOpenBootstrapEnvelope(postResp.body, apiUrl) else null
+        if (envelope == null) return null
+
+        // Never attempt to bypass Turnstile/anti-bot if required without a preissued playlist
+        val rawPlaylist = envelope.preissued?.playlist?.trim()
+        val playlistUrl = resolveRelativeOrHttpUrl(effectiveApiUrl, origin, rawPlaylist) ?: return null
+        val resolvedHash = envelope.video?.takeIf { it.isNotBlank() } ?: fallbackVideoHash
+        val subtitles = extractSubtitles(envelope, origin)
+
+        return verifyOrDecryptPlaylistUrl(
+            playlistUrl = playlistUrl,
+            origin = origin,
+            embedUrl = embedUrl,
+            videoHash = resolvedHash,
+            subtitles = subtitles,
+        )
+    }
+
+    internal fun parseAndOpenBootstrapEnvelope(rawJson: String, apiUrl: String): StreamCBootstrapEnvelope? {
+        val outer = runCatching {
+            NguonCParser.mapper.readValue<StreamCBootstrapEnvelope>(rawJson)
+        }.getOrNull() ?: return null
+
+        if (outer.format == "aesgcm-v1") {
+            val ivHex = outer.iv?.trim().orEmpty()
+            val dataB64 = outer.data?.trim().orEmpty()
+            if (ivHex.length != 24 || dataB64.isEmpty()) return null
+            return runCatching {
+                val aad = ("stream-bootstrap-v1\n$apiUrl").toByteArray(StandardCharsets.UTF_8)
+                val key = sha256(aad)
+                val plaintext = aesGcmDecrypt(
+                    key = key,
+                    iv = hexToBytes(ivHex),
+                    ciphertext = base64DecodeBytes(dataB64),
+                    aad = aad,
+                )
+                NguonCParser.mapper.readValue<StreamCBootstrapEnvelope>(plaintext)
+            }.getOrNull()
+        }
+
+        return outer
+    }
+
+    private suspend fun resolveLegacyDataObf(
+        obfBase64: String,
+        origin: String,
+        embedUrl: String,
+        fallbackHash: String,
+    ): ResolvedStream? {
+        val decodedJson = runCatching {
+            String(base64DecodeBytes(obfBase64), StandardCharsets.UTF_8)
+        }.getOrNull() ?: return null
+
+        val obf = runCatching {
+            NguonCParser.mapper.readValue<StreamCLegacyObf>(decodedJson)
+        }.getOrNull() ?: return null
+
+        val subToken = obf.sub?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val suffix = if (subToken.endsWith(".m3u8", ignoreCase = true)) subToken else "$subToken.m3u8"
+        val playlistUrl = resolveRelativeOrHttpUrl(embedUrl, origin, suffix) ?: "$origin/${suffix.trimStart('/')}"
+        val videoHash = obf.hd?.takeIf { it.isNotBlank() } ?: fallbackHash
+
+        return verifyOrDecryptPlaylistUrl(
+            playlistUrl = playlistUrl,
+            origin = origin,
+            embedUrl = embedUrl,
+            videoHash = videoHash,
+            subtitles = emptyList(),
+        )
+    }
+
+    private suspend fun verifyOrDecryptPlaylistUrl(
+        playlistUrl: String,
+        origin: String,
+        embedUrl: String,
+        videoHash: String,
+        subtitles: List<Pair<String, String>>,
+    ): ResolvedStream? {
+        val plResp = try {
+            httpGet(
+                url = playlistUrl,
+                headers = mapOf(
+                    "User-Agent" to NguonCApi.USER_AGENT,
+                    "Referer" to embedUrl,
+                    "Origin" to origin,
+                ),
+                timeoutSec = RESOLVE_TIMEOUT_SECONDS,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            return null
+        } catch (e: Exception) {
+            logError(e)
+            return null
+        }
+
+        if (plResp.code != 200 || plResp.body.isBlank()) return null
+        val effectivePlaylistUrl = plResp.finalUrl.takeIf { isHttpUrl(it) } ?: playlistUrl
+        val body = plResp.body.trim()
+
+        val playbackHeaders = mapOf(
+            "User-Agent" to NguonCApi.USER_AGENT,
+            "Origin" to origin,
+        )
+
+        if (body.contains("#ENC-AESGCM")) {
+            if (videoHash.isBlank()) return null
+            val decrypted = runCatching { Companion.decryptAesGcmPlaylist(body, videoHash) }.getOrNull() ?: return null
+            if (!decrypted.startsWith("#EXTM3U")) return null
+            val proxiedUrl = LocalHlsProxy.registerPlaylist(
+                rawM3u8 = decrypted,
+                basePlaylistUrl = effectivePlaylistUrl,
+                referer = "$origin/",
+                userAgent = NguonCApi.USER_AGENT,
+                videoHash = videoHash,
+            )
+            return ResolvedStream(
+                url = proxiedUrl,
+                type = ExtractorLinkType.M3U8,
+                referer = "$origin/",
+                headers = playbackHeaders,
+                subtitles = subtitles,
+            )
+        }
+
+        if (body.startsWith("#EXTM3U")) {
+            val proxiedUrl = LocalHlsProxy.registerPlaylist(
+                rawM3u8 = body,
+                basePlaylistUrl = effectivePlaylistUrl,
+                referer = "$origin/",
+                userAgent = NguonCApi.USER_AGENT,
+                videoHash = videoHash,
+            )
+            return ResolvedStream(
+                url = proxiedUrl,
+                type = ExtractorLinkType.M3U8,
+                referer = "$origin/",
+                headers = playbackHeaders,
+                subtitles = subtitles,
+            )
+        }
+
+        return null
+    }
+
+    internal fun decryptAesGcmPlaylist(encryptedPlaylist: String, videoHash: String): String =
+        Companion.decryptAesGcmPlaylist(encryptedPlaylist, videoHash)
+
+    private fun extractDirectM3u8FromText(text: String, origin: String): ResolvedStream? {
+        val unescaped = text.replace("""\/""", "/")
+        val m3u8Url = DIRECT_M3U8_REGEX.find(unescaped)?.groupValues?.getOrNull(1)?.let { httpsify(it) }
+            ?: RELATIVE_TOKEN_REGEX.find(unescaped)?.groupValues?.getOrNull(1)?.let { "$origin/$it" }
+            ?: return null
+
+        if (!isHttpUrl(m3u8Url) || isEmbedHtmlUrl(m3u8Url)) return null
+        return ResolvedStream(
+            url = m3u8Url,
+            type = ExtractorLinkType.M3U8,
+            referer = "$origin/",
+            headers = mapOf(
+                "User-Agent" to NguonCApi.USER_AGENT,
+                "Origin" to origin,
+            ),
+        )
+    }
+
+    private fun extractSubtitles(
+        envelope: StreamCBootstrapEnvelope,
+        origin: String,
+    ): List<Pair<String, String>> {
+        val tracks = envelope.tracks.orEmpty()
+        val subs = envelope.subtitles.orEmpty()
+        if (tracks.isEmpty() && subs.isEmpty()) return emptyList()
+
+        val seenUrls = HashSet<String>()
+        val result = ArrayList<Pair<String, String>>(tracks.size + subs.size)
+
+        fun collect(list: List<StreamCSubtitleTrack>) {
+            for (track in list) {
+                val kind = track.kind?.lowercase(Locale.ROOT)
+                if (kind != null && kind != "captions" && kind != "subtitles") continue
+                val rawFile = track.file?.trim()?.takeIf { it.isNotBlank() } ?: continue
+                val subUrl = when {
+                    rawFile.startsWith("//") -> httpsify(rawFile)
+                    isHttpUrl(rawFile) -> rawFile
+                    rawFile.startsWith("/") -> "$origin$rawFile"
+                    else -> "$origin/$rawFile"
+                }
+                if (isHttpUrl(subUrl) && seenUrls.add(subUrl)) {
+                    val label = track.label?.trim()?.takeIf { it.isNotBlank() } ?: "Tiếng Việt"
+                    result.add(label to subUrl)
+                }
+            }
+        }
+
+        collect(tracks)
+        collect(subs)
+        return result
+    }
+
+    private suspend fun httpGet(
+        url: String,
+        headers: Map<String, String>,
+        timeoutSec: Long,
+    ): TransportResponse {
+        customHttpTransport?.let { return it.get(url, headers, timeoutSec) }
+        val resp = app.get(url = url, headers = headers, cacheTime = 0, timeout = timeoutSec)
+        return TransportResponse(code = resp.code, body = resp.text, finalUrl = resp.url)
+    }
+
+    private suspend fun httpPostJson(
+        url: String,
+        jsonBody: String,
+        headers: Map<String, String>,
+        timeoutSec: Long,
+    ): TransportResponse {
+        customHttpTransport?.let { return it.postJson(url, jsonBody, headers, timeoutSec) }
+        val requestBody = jsonBody.toRequestBody(JSON_MEDIA_TYPE)
+        val resp = app.post(
+            url = url,
+            headers = headers,
+            requestBody = requestBody,
+            cacheTime = 0,
+            timeout = timeoutSec,
+        )
+        return TransportResponse(code = resp.code, body = resp.text, finalUrl = resp.url)
+    }
+
+    companion object {
+        private const val RESOLVE_TIMEOUT_SECONDS = 15L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val STREAM_DERIVE_KEY = "stream-derive-v1".toByteArray(StandardCharsets.UTF_8)
+
+        private val BOOTSTRAP_SCRIPT_REGEX = Regex(
+            """<script\s+id=["']stream-bootstrap["'][^>]*>([\s\S]*?)</script>""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val DATA_OBF_REGEX = Regex("""data-obf=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        private val ENC_IV_REGEX = Regex("""iv=([0-9a-fA-F]+)""")
+        private val DIRECT_M3U8_REGEX = Regex("""(https?://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*)""", RegexOption.IGNORE_CASE)
+        private val RELATIVE_TOKEN_REGEX = Regex("""["'](eyJ[A-Za-z0-9+/=_-]{24,})["']""")
+
+        internal fun normalizeCandidateUrl(raw: String?): String? {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val normalized = httpsify(trimmed)
+            return normalized.takeIf { isHttpUrl(it) }
+        }
+
+        internal fun resolveRelativeOrHttpUrl(baseUrl: String, origin: String, candidate: String?): String? {
+            val trimmed = candidate?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (trimmed.startsWith("//")) return httpsify(trimmed).takeIf { isHttpUrl(it) }
+            if (isHttpUrl(trimmed)) return trimmed
+            if (trimmed.startsWith("/")) return "$origin$trimmed"
+            return baseUrl.toHttpUrlOrNull()?.resolve(trimmed)?.toString()
+                ?: "$origin/${trimmed.trimStart('/')}"
+        }
+
+        fun isHttpUrl(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            return url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+        }
+
+        fun isEmbedHtmlUrl(url: String): Boolean {
+            val path = url.toHttpUrlOrNull()?.encodedPath?.lowercase(Locale.ROOT)
+                ?: runCatching { URI(url).path?.lowercase(Locale.ROOT) }.getOrNull()
+                ?: url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+            return path.endsWith("/embed.php") || path.contains("/embed/")
+        }
+
+        fun isDirectMediaFileUrl(url: String): Boolean {
+            if (isEmbedHtmlUrl(url)) return false
+            val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+            return clean.endsWith(".m3u8") || clean.endsWith(".mp4") || clean.endsWith(".mkv")
+        }
+
+        fun inferDirectType(url: String): ExtractorLinkType {
+            val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+            return when {
+                clean.endsWith(".mp4") || clean.endsWith(".mkv") -> ExtractorLinkType.VIDEO
+                else -> ExtractorLinkType.M3U8
+            }
+        }
+
+        fun isStreamCEmbed(url: String): Boolean {
+            val httpUrl = httpsify(url).toHttpUrlOrNull()
+            if (httpUrl != null) {
+                val host = httpUrl.host.lowercase(Locale.ROOT)
+                val path = httpUrl.encodedPath.lowercase(Locale.ROOT)
+                return host.endsWith("streamc.xyz") ||
+                    (path.endsWith("/embed.php") && !httpUrl.queryParameter("hash").isNullOrBlank())
+            }
+            val uri = runCatching { URI(url) }.getOrNull() ?: return false
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
+            val query = uri.query?.lowercase(Locale.ROOT).orEmpty()
+            return host.endsWith("streamc.xyz") ||
+                (path.endsWith("/embed.php") && query.contains("hash="))
+        }
+
+        fun extractOrigin(url: String): String? {
+            val httpUrl = url.toHttpUrlOrNull()
+            if (httpUrl != null) {
+                val isDefaultPort = (httpUrl.scheme == "http" && httpUrl.port == 80) ||
+                    (httpUrl.scheme == "https" && httpUrl.port == 443)
+                val portPart = if (isDefaultPort) "" else ":${httpUrl.port}"
+                return "${httpUrl.scheme}://${httpUrl.host}$portPart"
+            }
+            val uri = runCatching { URI(url) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: return null
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+            val portPart = if (uri.port != -1 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
+            return "$scheme://$host$portPart"
+        }
+
+        fun extractQueryParam(url: String, paramName: String): String? {
+            url.toHttpUrlOrNull()?.let { httpUrl ->
+                for (name in httpUrl.queryParameterNames) {
+                    if (name.equals(paramName, ignoreCase = true)) {
+                        return httpUrl.queryParameter(name)
+                    }
+                }
+            }
+            val query = runCatching { URI(url).rawQuery }.getOrNull() ?: return null
+            for (pair in query.split('&')) {
+                val idx = pair.indexOf('=')
+                if (idx > 0) {
+                    val key = pair.substring(0, idx)
+                    if (key.equals(paramName, ignoreCase = true)) {
+                        return pair.substring(idx + 1)
+                    }
+                }
+            }
+            return null
+        }
+
+        internal fun decryptAesGcmPlaylist(encryptedPlaylist: String, videoHash: String): String {
+            var ivHex: String? = null
+            var dataB64: String? = null
+
+            for (line in encryptedPlaylist.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.contains("#ENC-AESGCM")) {
+                    ENC_IV_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { ivHex = it }
+                } else if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                    dataB64 = trimmed
+                }
+            }
+
+            val validIv = ivHex?.takeIf { it.length >= 24 } ?: throw IllegalArgumentException("Missing AES-GCM IV")
+            val validData = dataB64 ?: throw IllegalArgumentException("Missing AES-GCM ciphertext")
+
+            val key = hmacSha256(
+                key = STREAM_DERIVE_KEY,
+                data = videoHash.toByteArray(StandardCharsets.UTF_8),
+            )
+            return aesGcmDecrypt(
+                key = key,
+                iv = hexToBytes(validIv),
+                ciphertext = base64DecodeBytes(validData),
+                aad = null,
+            )
+        }
+
+        internal fun sha256(input: ByteArray): ByteArray =
+            MessageDigest.getInstance("SHA-256").digest(input)
+
+        internal fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key, "HmacSHA256"))
+            return mac.doFinal(data)
+        }
+
+        internal fun aesGcmDecrypt(
+            key: ByteArray,
+            iv: ByteArray,
+            ciphertext: ByteArray,
+            aad: ByteArray?,
+        ): String {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+            if (aad != null) {
+                cipher.updateAAD(aad)
+            }
+            return String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8)
+        }
+
+        internal fun hexToBytes(hex: String): ByteArray {
+            val clean = hex.trim()
+            require(clean.length % 2 == 0) { "Invalid hex length" }
+            return ByteArray(clean.length / 2) { i ->
+                clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        }
+
+        /**
+         * Uses Cloudstream's built-in [base64DecodeArray] (backed by Kotlin stdlib Base64)
+         * instead of `java.util.Base64` (which is unavailable on Android 5.0–7.1 / API 21–25).
+         */
+        internal fun base64DecodeBytes(b64: String): ByteArray {
+            val stripped = buildString(b64.length) {
+                for (ch in b64) {
+                    if (!ch.isWhitespace()) {
+                        append(
+                            when (ch) {
+                                '-' -> '+'
+                                '_' -> '/'
+                                else -> ch
+                            }
+                        )
+                    }
+                }
+            }
+            val mod = stripped.length % 4
+            val normalized = if (mod == 0) stripped else stripped + "=".repeat(4 - mod)
+            return base64DecodeArray(normalized)
+        }
+    }
+}

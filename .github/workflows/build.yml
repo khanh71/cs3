@@ -85,9 +85,9 @@ jobs:
             sleep 15
           done
           mkdir -p publish_out
-          cp NguonCProvider/build/*.cs3 publish_out/
-          cp KKPhimProvider/build/*.cs3 publish_out/
-          cp VSMOVProvider/build/*.cs3 publish_out/
+          cp NguonC/build/*.cs3 publish_out/
+          cp KKPhim/build/*.cs3 publish_out/
+          cp VSMOV/build/*.cs3 publish_out/
           cp build/plugins.json publish_out/
           ls -lh publish_out/
 

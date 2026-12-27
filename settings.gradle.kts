@@ -7,6 +7,6 @@ pluginManagement {
     }
 }
 
-rootProject.name = "CloudstreamNguonC"
+rootProject.name = "LotusStream"
 
-include("NguonCProvider", "KKPhimProvider", "VSMOVProvider")
+include("NguonC", "KKPhim", "VSMOV")

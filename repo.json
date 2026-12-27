@@ -1,6 +1,7 @@
 {
-    "name": "Nguồn C Cloudstream Repository",
-    "description": "Kho tiện ích mở rộng Nguồn C (phim.nguonc.com) cho Cloudstream",
+    "name": "Lotus Stream",
+    "description": "Kho nguồn phim Việt cho Cloudstream: gọn, nhanh, đầy đủ Vietsub và Thuyết minh.",
+    "iconUrl": "https://raw.githubusercontent.com/khanh71/cs3/main/logo.png",
     "manifestVersion": 1,
     "pluginLists": [
         "https://raw.githubusercontent.com/khanh71/cs3/builds/plugins.json"
