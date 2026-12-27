@@ -88,6 +88,7 @@ class NguonCProvider(
             requestedPage = safePage,
             itemCount = mapped.size,
         )
+        if (hasNext) api.prefetchCatalogPage(request.data, safePage + 1)
 
         return newHomePageResponse(
             list = HomePageList(
@@ -124,6 +125,7 @@ class NguonCProvider(
             requestedPage = safePage,
             itemCount = mapped.size,
         )
+        if (hasNext) api.prefetchSearchPage(query, safePage + 1)
         return newSearchResponseList(mapped, hasNext)
     }
 

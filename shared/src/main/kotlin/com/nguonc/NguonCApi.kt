@@ -1,4 +1,4 @@
-package com.nguonc
+﻿package com.nguonc
 
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.Actor
@@ -13,6 +13,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -191,6 +192,15 @@ class NguonCApi(
         val url = "$apiBaseUrl/$cleanPath${separator}page=$safePage"
         val entry = getJsonEntryCached(url, LIST_CACHE_TTL_MS)
         return parseCachedList(entry)
+    }
+
+    /** Fire-and-forget warm-up of the next catalog page; shares the in-flight/TTL cache, so no duplicate request. */
+    fun prefetchCatalogPage(endpointPath: String, page: Int) {
+        ensureIoScope().launch { runCatching { getFilmsByEndpointPath(endpointPath, page) } }
+    }
+
+    fun prefetchSearchPage(keyword: String, page: Int) {
+        ensureIoScope().launch { runCatching { searchFilms(keyword, page) } }
     }
 
     /**

@@ -64,8 +64,10 @@ object LocalHlsProxy {
     private const val PLAYLIST_TTL_MS = 6 * 60 * 60 * 1000L
     private const val MAX_STORED_PLAYLISTS = 64
     private const val STREAM_BUFFER_BYTES = 32 * 1024
-    private const val POSTER_CACHE_TTL_MS = 5 * 60 * 1000L
-    private const val MAX_CACHED_POSTERS = 36
+    private const val POSTER_CACHE_TTL_MS = 30 * 60 * 1000L
+    private const val MAX_CACHED_POSTERS = 320
+    // Byte budget keeps a full Home (8 rows x 24 posters) cached without risking heap pressure
+    private const val MAX_POSTER_CACHE_BYTES = 40L * 1024 * 1024
     private const val POSTER_INFLIGHT_WAIT_MS = 10_000L
     private const val PROXY_MAX_WORKER_THREADS = 24
     private const val PROXY_QUEUE_CAPACITY = 256
@@ -109,7 +111,21 @@ object LocalHlsProxy {
     private val posterCacheLock = Any()
     private val posterCache = object : LinkedHashMap<String, CachedPoster>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedPoster>?): Boolean {
-            return size > MAX_CACHED_POSTERS
+            return false // eviction handled by putPosterLocked (count + byte budget)
+        }
+    }
+    private var posterCacheBytes = 0L
+
+    /** Must be called while holding [posterCacheLock]. Evicts LRU entries until under the byte budget. */
+    private fun putPosterLocked(key: String, poster: CachedPoster) {
+        posterCache.put(key, poster)?.let { posterCacheBytes -= it.bytes.size }
+        posterCacheBytes += poster.bytes.size
+        val it = posterCache.entries.iterator()
+        while ((posterCacheBytes > MAX_POSTER_CACHE_BYTES || posterCache.size > MAX_CACHED_POSTERS) && it.hasNext()) {
+            val e = it.next()
+            if (e.key == key) continue
+            posterCacheBytes -= e.value.bytes.size
+            it.remove()
         }
     }
     private val inFlightPosters = ConcurrentHashMap<String, InFlightPosterJob>()
@@ -122,7 +138,7 @@ object LocalHlsProxy {
     fun bindApi(api: NguonCApi) {
         boundApi = api
         synchronized(posterCacheLock) {
-            posterCache.clear()
+            posterCache.clear(); posterCacheBytes = 0L
         }
     }
 
@@ -167,7 +183,7 @@ object LocalHlsProxy {
         subPlaylistIds.clear()
         inFlightPosters.clear()
         synchronized(posterCacheLock) {
-            posterCache.clear()
+            posterCache.clear(); posterCacheBytes = 0L
         }
     }
 
@@ -945,7 +961,7 @@ object LocalHlsProxy {
                     writePosterResponse(output, hit.bytes, hit.contentType, hit.badgeHeader, headOnly)
                     return
                 } else {
-                    posterCache.remove(cacheKey)
+                    posterCache.remove(cacheKey)?.let { posterCacheBytes -= it.bytes.size }
                 }
             }
         }
@@ -1006,7 +1022,7 @@ object LocalHlsProxy {
                 expiresAtMs = System.currentTimeMillis() + POSTER_CACHE_TTL_MS,
             )
             synchronized(posterCacheLock) {
-                posterCache[cacheKey] = cachedPoster
+                putPosterLocked(cacheKey, cachedPoster)
             }
             if (existingJob == null) {
                 ourJob.result = cachedPoster

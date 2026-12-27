@@ -24,6 +24,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -201,6 +202,14 @@ class KKPhimAdapter(
 
     override suspend fun searchFilms(keyword: String, page: Int): NguonCListResponse? {
         return searchFilms(keyword, page, filters = null)
+    }
+
+    override fun prefetchCatalogPage(endpointPath: String, page: Int) {
+        ensureIoScope().launch { runCatching { getFilmsByCatalog(endpointPath, page) } }
+    }
+
+    override fun prefetchSearchPage(keyword: String, page: Int) {
+        ensureIoScope().launch { runCatching { searchFilms(keyword, page) } }
     }
 
     suspend fun searchFilms(

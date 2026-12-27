@@ -43,6 +43,10 @@ interface FilmSourceAdapter {
     suspend fun getFilmDetail(slugOrUrl: String): NguonCDetailResponse?
     fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse?
 
+    /** Optional fire-and-forget warm-up of the next page (must share in-flight/TTL cache with normal calls). */
+    fun prefetchCatalogPage(endpointPath: String, page: Int) {}
+    fun prefetchSearchPage(keyword: String, page: Int) {}
+
     fun close() {}
 }
 
@@ -130,6 +134,7 @@ open class AdapterBackedProvider(
             requestedPage = safePage,
             itemCount = mapped.size,
         )
+        if (hasNext) adapter.prefetchCatalogPage(request.data, safePage + 1)
 
         return newHomePageResponse(
             list = HomePageList(
@@ -166,6 +171,7 @@ open class AdapterBackedProvider(
             requestedPage = safePage,
             itemCount = mapped.size,
         )
+        if (hasNext) adapter.prefetchSearchPage(query, safePage + 1)
         return newSearchResponseList(mapped, hasNext)
     }
 
