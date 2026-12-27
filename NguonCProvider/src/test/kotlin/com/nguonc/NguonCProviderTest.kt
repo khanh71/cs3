@@ -1260,4 +1260,172 @@ class NguonCProviderTest {
         assertEquals("Break Up", tokyoEp1.name)
         assertEquals(NguonCParser.parseIsoDateToEpochMs("2026-10-03"), tokyoEp1.date)
     }
+
+    @Test
+    fun `test pagination guards relative URLs redirect bootstrap in-flight stream coalescing and lifecycle cleanup`() = runBlocking {
+        // 1. Pagination guards: infinite-loop protection on stale current_page & total_items/items_per_page fallback
+        assertFalse(
+            "Empty items must never indicate hasNext",
+            NguonCParser.hasNextPage(NguonCPaginate(currentPage = 1, totalPage = 5), requestedPage = 1, itemCount = 0),
+        )
+        assertFalse(
+            "Buggy backend echoing current_page=1 on requestedPage=3/totalPage=3 must terminate pagination",
+            NguonCParser.hasNextPage(NguonCPaginate(currentPage = 1, totalPage = 3), requestedPage = 3, itemCount = 10),
+        )
+        assertTrue(
+            "Fallback totalItems/itemsPerPage (25 items / 10 per page = 3 pages) must enable page 2",
+            NguonCParser.hasNextPage(NguonCPaginate(currentPage = 1, totalPage = null, totalItems = 25, itemsPerPage = 10), requestedPage = 1, itemCount = 10),
+        )
+        assertFalse(
+            "Fallback totalItems/itemsPerPage must stop at page 3",
+            NguonCParser.hasNextPage(NguonCPaginate(currentPage = 3, totalPage = null, totalItems = 25, itemsPerPage = 10), requestedPage = 3, itemCount = 5),
+        )
+
+        // 2. Relative & protocol-relative URL normalization + slug extraction with percent-encoding/spaces
+        assertEquals(
+            "https://img.nguonc.com/poster.webp",
+            NguonCParser.normalizeHttpUrl("//img.nguonc.com/poster.webp"),
+        )
+        assertEquals(
+            "https://phim.nguonc.com/uploads/thumb.jpg",
+            NguonCParser.normalizeHttpUrl("/uploads/thumb.jpg"),
+        )
+        assertNull(NguonCParser.normalizeHttpUrl("null"))
+        assertNull(NguonCParser.normalizeHttpUrl("N/A"))
+        assertNull(NguonCParser.normalizeHttpUrl("javascript:alert(1)"))
+        assertEquals(
+            "conan-nguoi-hung",
+            NguonCParser.extractSlug("https://phim.nguonc.com/phim/conan%2Dnguoi%2Dhung?ref=home#top"),
+        )
+        assertEquals(
+            "phim-moi",
+            NguonCParser.extractSlug("//phim.nguonc.com/api/film/phim-moi/"),
+        )
+
+        // 3. Cancellation resilience in NguonCApi: cancelling one caller must not poison cache or drop result for sibling caller
+        val apiCallCount = AtomicInteger(0)
+        val cancelSafeApi = NguonCApi(
+            httpFetcher = { _, _, _ ->
+                apiCallCount.incrementAndGet()
+                delay(150)
+                NguonCApi.HttpResult(
+                    200,
+                    """{"status":"success","paginate":{"current_page":1,"total_page":1},"items":[{"name":"Conan","slug":"conan"},{"name":"Conan Dup","slug":" CONAN "}]}"""
+                )
+            }
+        )
+        val cancelledCaller = async { cancelSafeApi.searchFilms("conan", 1) }
+        val survivingCaller = async { cancelSafeApi.searchFilms("conan", 1) }
+        delay(30)
+        cancelledCaller.cancel()
+        val survivedResp = survivingCaller.await()
+        assertNotNull(survivedResp)
+        assertEquals("Only 1 network request must fire even when first caller cancels", 1, apiCallCount.get())
+
+        // Single-pass case-insensitive trimmed slug deduplication check
+        val dummyProvider = NguonCProvider(api = cancelSafeApi)
+        val dedupedResults = dummyProvider.search("conan")
+        assertEquals("Cached parsed response must be reused with 0 additional HTTP calls", 1, apiCallCount.get())
+        assertEquals("Case/whitespace duplicate slugs ('conan' vs ' CONAN ') must deduplicate to 1 item", 1, dedupedResults.size)
+
+        // 4. Cross-mirror HTTP redirect on embed.php + concurrent in-flight stream resolution coalescing + duplicate source elimination
+        val postCalls = AtomicInteger(0)
+        val getCalls = AtomicInteger(0)
+        val oldEmbedUrl = "https://embed1.streamc.xyz/embed.php?hash=abcdef0123456789abcdef0123456789"
+        val redirectedEmbedUrl = "https://embed18.streamc.xyz/embed.php?hash=abcdef0123456789abcdef0123456789"
+        val redirectedPlaylistUrl = "https://embed18.streamc.xyz/hls/master_token.m3u8"
+        val sampleM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:5
+            #EXTINF:5.0,
+            seg_0.png
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val redirectResolver = NguonCResolver(
+            customHttpTransport = object : NguonCResolver.HttpTransport {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): NguonCResolver.TransportResponse {
+                    getCalls.incrementAndGet()
+                    delay(80)
+                    return when (url) {
+                        // Simulate 302 redirect from embed1 -> embed18
+                        oldEmbedUrl -> NguonCResolver.TransportResponse(
+                            code = 200,
+                            body = """<html><body><script id="stream-bootstrap">{"api":"/embed.php?hash=abcdef0123456789abcdef0123456789"}</script></body></html>""",
+                            finalUrl = redirectedEmbedUrl,
+                        )
+                        redirectedPlaylistUrl -> NguonCResolver.TransportResponse(200, sampleM3u8, redirectedPlaylistUrl)
+                        else -> NguonCResolver.TransportResponse(404, "", url)
+                    }
+                }
+
+                override suspend fun postJson(url: String, jsonBody: String, headers: Map<String, String>, timeoutSec: Long): NguonCResolver.TransportResponse {
+                    postCalls.incrementAndGet()
+                    delay(80)
+                    return when (url) {
+                        // Simulate 302 redirect downgrading POST on oldEmbedUrl into HTML response
+                        oldEmbedUrl -> NguonCResolver.TransportResponse(200, "<html>Redirected</html>", redirectedEmbedUrl)
+                        redirectedEmbedUrl -> NguonCResolver.TransportResponse(
+                            code = 200,
+                            body = """{"video":"abcdef0123456789abcdef0123456789","preissued":{"playlist":"/hls/master_token.m3u8","playlistFormat":"hls"}}""",
+                            finalUrl = redirectedEmbedUrl,
+                        )
+                        else -> NguonCResolver.TransportResponse(404, "", url)
+                    }
+                }
+            }
+        )
+
+        val testProvider = NguonCProvider(api = cancelSafeApi, resolver = redirectResolver)
+        val duplicateSourcesPayload = NguonCParser.toJson(
+            NguonCLinkPayload(
+                movieSlug = "redirect-film",
+                quality = "1080p",
+                sources = listOf(
+                    // Duplicate identical embed URL across two mirrors -> must deduplicate upfront to 1 resolution
+                    NguonCServerSource("Vietsub #1", "1", "tap-1", embed = oldEmbedUrl),
+                    NguonCServerSource("Lồng Tiếng #1", "1", "tap-1", embed = oldEmbedUrl),
+                ),
+            )
+        )
+
+        // Fire 4 concurrent loadLinks calls simultaneously -> must coalesce in-flight embed resolution!
+        val concurrentLinkRuns = (1..4).map {
+            async {
+                val links = Collections.synchronizedList(mutableListOf<ExtractorLink>())
+                val ok = testProvider.loadLinks(duplicateSourcesPayload, false, {}, { links.add(it) })
+                ok to links.toList()
+            }
+        }.awaitAll()
+
+        assertTrue(concurrentLinkRuns.all { it.first && it.second.size == 1 })
+        assertEquals(
+            "Priority sort + duplicate URL dedup must keep highest-priority 'Nguồn C - Lồng Tiếng' label",
+            "Nguồn C - Lồng Tiếng",
+            concurrentLinkRuns.first().second.first().name,
+        )
+        assertEquals("4 concurrent loadLinks on identical redirected embed must coalesce to 2 POSTs (old + redirected)", 2, postCalls.get())
+        assertEquals("4 concurrent loadLinks on identical redirected embed must coalesce to 2 GETs (HTML + M3U8)", 2, getCalls.get())
+
+        // Verify StreamCExtractor (ExtractorApi) direct resolution
+        val extractorLinks = Collections.synchronizedList(mutableListOf<ExtractorLink>())
+        StreamCExtractor(redirectResolver).getUrl(
+            url = redirectedEmbedUrl,
+            referer = "https://phim.nguonc.com/phim/redirect-film",
+            subtitleCallback = {},
+            callback = { extractorLinks.add(it) },
+        )
+        assertEquals(1, extractorLinks.size)
+        assertTrue(extractorLinks.first().url.startsWith("http://127.0.0.1:"))
+
+        // 5. Lifecycle teardown & clean auto-restart check (LocalHlsProxy.stop() + api.close() + resolver.close())
+        cancelSafeApi.close()
+        redirectResolver.close()
+        LocalHlsProxy.stop()
+        val restartedPort = LocalHlsProxy.start()
+        assertTrue("LocalHlsProxy must cleanly re-bind after stop()", restartedPort > 0)
+        // Re-verify api still works after close() auto-recreates scope
+        assertNotNull(cancelSafeApi.searchFilms("conan", 1))
+    }
 }

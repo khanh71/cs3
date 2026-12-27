@@ -3,7 +3,6 @@ package com.nguonc
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
@@ -18,25 +17,46 @@ import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SeasonData
 import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.fixUrlNull
+import com.lagradost.cloudstream3.mapper as cloudstreamMapper
+import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.utils.AppUtils
+import com.lagradost.cloudstream3.utils.AppUtils.toJson as appToJson
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.getQualityFromName
+import com.lagradost.cloudstream3.utils.httpsify
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import java.net.URI
+import java.net.URLDecoder
 import java.text.Normalizer
+import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Stateless, deterministic parser & mapper between Nguồn C JSON schemas and Cloudstream models.
  */
 object NguonCParser {
 
-    val mapper: ObjectMapper = jacksonObjectMapper().apply {
+    /**
+     * Clones Cloudstream's pre-initialized Jackson [ObjectMapper] (reusing its registered KotlinModule)
+     * and adds PHP-backend array/object coercion tolerances required by Nguồn C responses.
+     */
+    val mapper: ObjectMapper = cloudstreamMapper.copy().apply {
         configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
         configure(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY, true)
         configure(DeserializationFeature.ACCEPT_EMPTY_ARRAY_AS_NULL_OBJECT, true)
     }
+
+    private val UTC_TIME_ZONE: TimeZone = TimeZone.getTimeZone("UTC")
+    private val DIGITS_REGEX = Regex("""\d+""")
+    private val SLUG_PART_SUFFIX_REGEX = Regex("""\d+[a-z]+$""")
+    private val NON_ALPHANUM_SLUG_REGEX = Regex("""[^a-z0-9]+""")
 
     private val YEAR_REGEX = Regex("""\b(19\d{2}|20\d{2})\b""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
@@ -237,35 +257,89 @@ object NguonCParser {
         val episodes: List<ServerEpisodeEntry>,
     )
 
+    /**
+     * Single-pass pre-parsed detail state shared across [NguonCProvider.load],
+     * [NguonCApi.fetchExternalMeta], and [toLoadResponse] so categories, episode counts,
+     * series classification, and normalized server episode specs are never recomputed.
+     */
+    data class PreparsedDetail(
+        val categories: Map<String, List<String>>,
+        val formats: List<String>,
+        val genres: List<String>,
+        val countries: List<String>,
+        val categoryYears: List<String>,
+        val totalEpisodes: Int?,
+        val distinctEpisodeCount: Int,
+        val distinctNonTrailerEpisodeCount: Int,
+        val isSeries: Boolean,
+        val serverSeasons: List<ServerSeasonSection>,
+        val minEpisodeNumber: Int,
+        val maxEpisodeNumber: Int,
+    )
+
     fun parseListResponse(json: String?): NguonCListResponse? {
         if (json.isNullOrBlank()) return null
-        return runCatching {
+        return try {
             val parsed = mapper.readValue<NguonCListResponse>(json)
             if (parsed.status.equals("error", ignoreCase = true)) null else parsed
-        }.getOrNull()
+        } catch (e: Exception) {
+            logError(e)
+            null
+        }
     }
 
     fun parseDetailResponse(json: String?): NguonCDetailResponse? {
         if (json.isNullOrBlank()) return null
-        return runCatching {
+        return try {
             val parsed = mapper.readValue<NguonCDetailResponse>(json)
             if (parsed.status.equals("error", ignoreCase = true) || parsed.movie == null) null else parsed
-        }.getOrNull()
+        } catch (e: Exception) {
+            logError(e)
+            null
+        }
     }
 
-    fun toJson(value: Any): String = mapper.writeValueAsString(value)
+    fun toJson(value: Any): String = value.appToJson()
 
     fun parseLinkPayload(data: String?): NguonCLinkPayload? {
         if (data.isNullOrBlank()) return null
         val trimmed = data.trim()
         if (trimmed.startsWith("{")) {
-            runCatching { return mapper.readValue<NguonCLinkPayload>(trimmed) }
+            AppUtils.tryParseJson<NguonCLinkPayload>(trimmed)?.let { return it }
         }
         if (trimmed.startsWith("[")) {
-            runCatching {
-                val sources = mapper.readValue<List<NguonCServerSource>>(trimmed)
+            AppUtils.tryParseJson<List<NguonCServerSource>>(trimmed)?.let { sources ->
                 return NguonCLinkPayload(movieSlug = "", sources = sources)
             }
+        }
+        return null
+    }
+
+    /**
+     * Normalizes absolute, protocol-relative (`//...`), or root-relative (`/...`) HTTP URLs
+     * using Cloudstream's [httpsify] while rejecting placeholder or non-HTTP schemes.
+     */
+    fun normalizeHttpUrl(rawUrl: String?, baseUrl: String = NguonCApi.DEFAULT_SITE_URL): String? {
+        val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (trimmed.equals("null", ignoreCase = true) ||
+            trimmed.equals("undefined", ignoreCase = true) ||
+            trimmed.equals("N/A", ignoreCase = true) ||
+            trimmed == "#" ||
+            trimmed.startsWith("javascript:", ignoreCase = true) ||
+            trimmed.startsWith("data:", ignoreCase = true) ||
+            trimmed.startsWith("about:", ignoreCase = true)
+        ) {
+            return null
+        }
+        val httpsified = httpsify(trimmed)
+        if (httpsified.startsWith("http://", ignoreCase = true) ||
+            httpsified.startsWith("https://", ignoreCase = true)
+        ) {
+            return httpsified
+        }
+        if (httpsified.startsWith("/")) {
+            val base = baseUrl.trimEnd('/')
+            return if (base.isNotEmpty()) "$base$httpsified" else null
         }
         return null
     }
@@ -274,7 +348,7 @@ object NguonCParser {
      * Extracts clean movie slug from any URL form:
      * - https://phim.nguonc.com/api/film/{slug}
      * - https://phim.nguonc.com/phim/{slug}
-     * - /film/{slug} or raw {slug}
+     * - /film/{slug}, percent-encoded URLs, or raw {slug}
      */
     fun extractSlug(
         input: String?,
@@ -282,10 +356,15 @@ object NguonCParser {
         apiBaseUrl: String = NguonCApi.DEFAULT_API_BASE_URL,
     ): String? {
         val raw = input?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        val path = if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
-            runCatching { URI(raw).path }.getOrNull() ?: raw
+        val normalized = httpsify(raw)
+        val path = if (normalized.startsWith("http://", ignoreCase = true) ||
+            normalized.startsWith("https://", ignoreCase = true)
+        ) {
+            normalized.toHttpUrlOrNull()?.encodedPath
+                ?: runCatching { URI(normalized).path }.getOrNull()
+                ?: normalized.substringAfter("://").substringAfter('/', "")
         } else {
-            raw.removePrefix(apiBaseUrl).removePrefix(siteUrl)
+            normalized.removePrefix(apiBaseUrl).removePrefix(siteUrl)
         }
         val clean = path
             .substringBefore('?')
@@ -295,7 +374,13 @@ object NguonCParser {
             .removePrefix("film/")
             .removePrefix("phim/")
             .trim('/')
-        return clean.takeIf { it.isNotBlank() && !it.contains('/') }
+        if (clean.isBlank() || clean.contains('/')) return null
+        val decoded = if (clean.contains('%')) {
+            runCatching { URLDecoder.decode(clean, "UTF-8").trim() }.getOrDefault(clean)
+        } else {
+            clean
+        }
+        return decoded.takeIf { it.isNotBlank() && !it.contains('/') }
     }
 
     fun parseYear(raw: Any?): Int? {
@@ -313,7 +398,7 @@ object NguonCParser {
     fun parsePositiveInt(raw: Any?): Int? {
         if (raw == null) return null
         if (raw is Number) return raw.toInt().takeIf { it > 0 }
-        val digits = Regex("""\d+""").find(raw.toString())?.value?.toIntOrNull()
+        val digits = DIGITS_REGEX.find(raw.toString())?.value?.toIntOrNull()
         return digits?.takeIf { it > 0 }
     }
 
@@ -437,12 +522,16 @@ object NguonCParser {
         val month = m.groupValues[2].toIntOrNull() ?: return null
         val day = m.groupValues[3].toIntOrNull() ?: return null
         if (year !in 1900..2100 || month !in 1..12 || day !in 1..31) return null
-        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+        val cal = java.util.Calendar.getInstance(UTC_TIME_ZONE).apply {
             isLenient = false
             clear()
             set(year, month - 1, day, 12, 0, 0)
         }
-        return runCatching { cal.timeInMillis }.getOrNull()
+        return try {
+            cal.timeInMillis
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }
 
     /**
@@ -581,7 +670,7 @@ object NguonCParser {
             "T16", "C16", "15", "15+", "15A", "R15", "R15+", "MA15", "MA15+", "MA", "16", "16+", "NC16", "R16", "M16", "N16", "VM14", "B15", "K16" -> "T16"
             "T18", "C18", "R", "NC17", "TVMA", "17", "17+", "18", "18+", "19", "19+", "20", "20+", "21", "21+", "M18", "R18", "R18+", "R21", "X", "RESTRICTED", "III", "CATIII", "K18" -> "T18"
             else -> {
-                val ageDigits = Regex("""\d+""").find(compact)?.value?.toIntOrNull() ?: return null
+                val ageDigits = DIGITS_REGEX.find(compact)?.value?.toIntOrNull() ?: return null
                 when {
                     ageDigits <= 5 -> "P"
                     ageDigits in 6..11 -> "K"
@@ -660,11 +749,21 @@ object NguonCParser {
 
     fun foldVietnameseAscii(input: String?): String {
         val raw = input?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
+        var isPureAscii = true
+        for (i in 0 until raw.length) {
+            if (raw[i].code >= 0x80) {
+                isPureAscii = false
+                break
+            }
+        }
+        if (isPureAscii) {
+            return raw.lowercase(Locale.ROOT)
+        }
         val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
         return DIACRITICS_REGEX.replace(decomposed, "")
             .replace('đ', 'd')
             .replace('Đ', 'D')
-            .lowercase()
+            .lowercase(Locale.ROOT)
     }
 
     fun classifyServerKind(serverOrLangName: String?): AudioServerKind {
@@ -723,80 +822,123 @@ object NguonCParser {
         }
     }
 
+    private fun countDistinctEpisodesFast(
+        servers: List<NguonCEpisodeServer>?,
+        stopNonTrailerAfter: Int = Int.MAX_VALUE,
+    ): Pair<Int, Int> {
+        if (servers.isNullOrEmpty()) return 0 to 0
+        val allKeys = HashSet<String>()
+        val nonTrailerKeys = HashSet<String>()
+        val seenInServer = HashSet<String>()
+
+        for (server in servers) {
+            val items = server.items ?: continue
+            seenInServer.clear()
+            for ((itemIdx, ep) in items.withIndex()) {
+                val hasEmbed = normalizeHttpUrl(ep.embed) != null
+                val hasM3u8 = normalizeHttpUrl(ep.m3u8) != null
+                if (!hasEmbed && !hasM3u8) continue
+
+                val rawName = ep.name?.trim()?.takeIf { it.isNotBlank() }
+                    ?: ep.slug?.trim()?.takeIf { it.isNotBlank() }
+                    ?: "${itemIdx + 1}"
+                val rawSlug = ep.slug?.trim()?.takeIf { it.isNotBlank() }
+                    ?: normalizeSlugFallback(rawName, itemIdx)
+                val numericOrder = parseEpisodeNumericValue(rawName, rawSlug)
+                val baseKey = buildCanonicalEpisodeKey(rawName, rawSlug, numericOrder)
+                val finalKey = if (seenInServer.add(baseKey)) {
+                    baseKey
+                } else {
+                    "$baseKey#${rawSlug.lowercase(Locale.ROOT)}#$itemIdx"
+                }
+                allKeys.add(finalKey)
+                if (!isPureTrailerItem(rawName, rawSlug)) {
+                    nonTrailerKeys.add(finalKey)
+                    if (nonTrailerKeys.size > stopNonTrailerAfter) {
+                        return allKeys.size to nonTrailerKeys.size
+                    }
+                }
+            }
+        }
+        return allKeys.size to nonTrailerKeys.size
+    }
+
     /**
-     * Computes poster server badges from real `/api/film/{slug}` detail data:
-     * - Consolidates multiple sources of the same audio server type (e.g. Lồng Tiếng FPTPlay + Lồng Tiếng VieON)
-     *   into a single badge among the 3 canonical labels (`Lồng tiếng`, `Thuyết minh`, `Phụ đề`),
-     *   taking the highest episode number across all sources of that server type.
-     * - Ordered strictly by: Lồng tiếng -> Thuyết minh -> Phụ đề (all up to 3 badges preserved, never truncated to 2).
-     * - For movies (Phim lẻ): shows which server types exist without episode count.
-     * - If the film has no playable episode sources yet (empty or trailer-only), returns a single `Trailer` badge.
+     * Computes poster server badges from real `/api/film/{slug}` detail data without constructing
+     * intermediate episode maps or sorting lists.
      */
     fun computePosterBadgesFromDetail(
         detail: NguonCMovieDetail,
         catalogPath: String? = null,
     ): List<PosterBadge> {
         val trailerBadge = listOf(PosterBadge(kind = AudioServerKind.TRAILER, label = AudioServerKind.TRAILER.defaultLabel))
+        val servers = detail.episodes
+        if (servers.isNullOrEmpty()) return trailerBadge
 
         val categories = extractCategories(detail.category)
         val formats = categories.entries
             .firstOrNull { foldVietnameseAscii(it.key) == "dinh dang" }
             ?.value.orEmpty()
         val totalEpisodes = parsePositiveInt(detail.totalEpisodes)
-        val mappedEpisodes = groupAndSortEpisodes(detail.episodes)
-        val isSeries = isSeriesFromDetail(
+        val (_, nonTrailerEpisodeCount) = countDistinctEpisodesFast(servers, stopNonTrailerAfter = 1)
+        val isSeries = isSeriesFromCounts(
             detail = detail,
             formats = formats,
             totalEpisodes = totalEpisodes,
-            mappedEpisodes = mappedEpisodes,
+            nonTrailerEpisodeCount = nonTrailerEpisodeCount,
             catalogPath = catalogPath,
         )
 
-        val servers = detail.episodes.orEmpty()
-        if (servers.isEmpty()) return trailerBadge
-
-        val buckets = LinkedHashMap<AudioServerKind, MutableList<NguonCEpisodeItem>>()
+        val maxEpisodeByKind = LinkedHashMap<AudioServerKind, Int?>()
         for (server in servers) {
-            val playableNonTrailerItems = server.items.orEmpty().filter { ep ->
-                val hasEmbed = ep.embed?.trim()?.startsWith("http", ignoreCase = true) == true
-                val hasM3u8 = ep.m3u8?.trim()?.startsWith("http", ignoreCase = true) == true
-                (hasEmbed || hasM3u8) && !isPureTrailerItem(ep.name, ep.slug)
+            val items = server.items ?: continue
+            var hasPlayable = false
+            var serverMaxEp: Int? = null
+
+            for (ep in items) {
+                val hasEmbed = normalizeHttpUrl(ep.embed) != null
+                val hasM3u8 = normalizeHttpUrl(ep.m3u8) != null
+                if ((!hasEmbed && !hasM3u8) || isPureTrailerItem(ep.name, ep.slug)) continue
+
+                hasPlayable = true
+                if (isSeries) {
+                    val n = parseEpisodeNumericValue(
+                        ep.name?.trim().orEmpty(),
+                        ep.slug?.trim().orEmpty(),
+                    )?.toInt()?.takeIf { it > 0 }
+                    if (n != null && (serverMaxEp == null || n > serverMaxEp)) {
+                        serverMaxEp = n
+                    }
+                }
             }
-            if (playableNonTrailerItems.isEmpty()) continue
+            if (!hasPlayable) continue
 
             val canonicalKind = resolveCanonicalAudioBadgeKind(server.serverName, detail.language)
-            buckets.getOrPut(canonicalKind) { mutableListOf() }.addAll(playableNonTrailerItems)
-        }
-
-        if (buckets.isEmpty()) return trailerBadge
-
-        val badges = buckets.entries.map { (kind, items) ->
             if (!isSeries) {
-                PosterBadge(
-                    kind = kind,
-                    label = kind.defaultLabel,
-                    episodeCount = null,
-                )
+                if (!maxEpisodeByKind.containsKey(canonicalKind)) {
+                    maxEpisodeByKind[canonicalKind] = null
+                }
             } else {
-                // Highest episode number across all sources belonging to this server type
-                val maxEpisode = items
-                    .mapNotNull { ep ->
-                        val n = parseEpisodeNumericValue(
-                            ep.name?.trim().orEmpty(),
-                            ep.slug?.trim().orEmpty(),
-                        )
-                        n?.toInt()?.takeIf { it > 0 }
-                    }
-                    .maxOrNull()
-                PosterBadge(
-                    kind = kind,
-                    label = kind.defaultLabel,
-                    episodeCount = maxEpisode,
-                )
+                val prevMax = maxEpisodeByKind[canonicalKind]
+                if (!maxEpisodeByKind.containsKey(canonicalKind) ||
+                    (serverMaxEp != null && (prevMax == null || serverMaxEp > prevMax))
+                ) {
+                    maxEpisodeByKind[canonicalKind] = serverMaxEp
+                }
             }
         }
 
-        return badges.sortedBy { it.kind.priority }
+        if (maxEpisodeByKind.isEmpty()) return trailerBadge
+
+        return maxEpisodeByKind.entries
+            .map { (kind, maxEp) ->
+                PosterBadge(
+                    kind = kind,
+                    label = kind.defaultLabel,
+                    episodeCount = if (isSeries) maxEp else null,
+                )
+            }
+            .sortedBy { it.kind.priority }
     }
 
     /**
@@ -856,14 +998,16 @@ object NguonCParser {
     }
 
     fun parseQualityPixelValue(quality: String?): Int {
-        val q = quality?.trim()?.lowercase().orEmpty()
+        val q = quality?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (q.isEmpty()) return Qualities.P1080.value
         return when {
-            q.contains("4k") || q.contains("2160") || q.contains("uhd") -> 2160
-            q.contains("fhd") || q.contains("fullhd") || q.contains("1080") || q == "hd" -> 1080
-            q.contains("720") -> 720
-            q.contains("sd") || q.contains("480") -> 480
-            q.contains("360") || q.contains("cam") -> 360
-            else -> 1080
+            q.contains("4k") || q.contains("2160") || q.contains("uhd") -> Qualities.P2160.value
+            q.contains("2k") || q.contains("1440") -> Qualities.P1440.value
+            q.contains("fhd") || q.contains("fullhd") || q.contains("full hd") || q.contains("1080") || q == "hd" -> Qualities.P1080.value
+            q.contains("720") -> Qualities.P720.value
+            q.contains("sd") || q.contains("480") -> Qualities.P480.value
+            q.contains("360") || q.contains("cam") -> Qualities.P360.value
+            else -> getQualityFromName(q).takeIf { it != Qualities.Unknown.value } ?: Qualities.P1080.value
         }
     }
 
@@ -886,16 +1030,28 @@ object NguonCParser {
 
     fun cleanHtmlDescription(raw: String?): String? {
         val text = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        val doc = Jsoup.parse(text)
-        doc.select("br").append("\\n")
-        doc.select("p").prepend("\\n")
-        val cleaned = doc.text()
-            .replace("\\n", "\n")
-            .lines()
-            .map { it.replace(WHITESPACE_REGEX, " ").trim() }
-            .filter { it.isNotBlank() }
-            .joinToString("\n\n")
-            .trim()
+        // Fast path: skip Jsoup HTML DOM construction when text contains no HTML tags or entities
+        val cleaned = if (!text.contains('<') && !text.contains('&')) {
+            if (!text.contains('\n') && !text.contains('\r')) {
+                text.replace(WHITESPACE_REGEX, " ").trim()
+            } else {
+                text.lines()
+                    .map { it.replace(WHITESPACE_REGEX, " ").trim() }
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n")
+            }
+        } else {
+            val doc = Jsoup.parse(text)
+            doc.select("br").append("\\n")
+            doc.select("p").prepend("\\n")
+            doc.text()
+                .replace("\\n", "\n")
+                .lines()
+                .map { it.replace(WHITESPACE_REGEX, " ").trim() }
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+                .trim()
+        }
         return cleaned.takeIf {
             it.isNotBlank() &&
                 !it.equals("Đang cập nhật", ignoreCase = true) &&
@@ -918,11 +1074,11 @@ object NguonCParser {
         return folded == "full" || folded.startsWith("full ") || folded.endsWith(" full")
     }
 
-    internal fun isSeriesFromDetail(
+    private fun isSeriesFromCounts(
         detail: NguonCMovieDetail,
         formats: List<String>,
         totalEpisodes: Int?,
-        mappedEpisodes: List<MappedEpisodeEntry>,
+        nonTrailerEpisodeCount: Int,
         catalogPath: String? = null,
     ): Boolean {
         val formatSaysMovie = formats.any { foldVietnameseAscii(it).contains("phim le") } ||
@@ -933,10 +1089,9 @@ object NguonCParser {
         } || catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
             catalogPath?.contains("tv-shows", ignoreCase = true) == true
 
-        val nonTrailerEpisodeCount = mappedEpisodes.count { !isPureTrailerItem(it.rawName, it.rawSlug) }
         val curIndicatesSeries = hasSeriesCurrentEpisodeMarker(detail.currentEpisode)
         val curIndicatesFullMovie = hasFullMovieCurrentEpisodeMarker(detail.currentEpisode)
-        val tmdbType = detail.tmdb?.type?.trim()?.lowercase()
+        val tmdbType = detail.tmdb?.type?.trim()?.lowercase(Locale.ROOT)
 
         return when {
             nonTrailerEpisodeCount > 1 -> true
@@ -950,6 +1105,23 @@ object NguonCParser {
             tmdbType == "tv" -> true
             else -> false
         }
+    }
+
+    internal fun isSeriesFromDetail(
+        detail: NguonCMovieDetail,
+        formats: List<String>,
+        totalEpisodes: Int?,
+        mappedEpisodes: List<MappedEpisodeEntry>,
+        catalogPath: String? = null,
+    ): Boolean {
+        val nonTrailerEpisodeCount = mappedEpisodes.count { !isPureTrailerItem(it.rawName, it.rawSlug) }
+        return isSeriesFromCounts(
+            detail = detail,
+            formats = formats,
+            totalEpisodes = totalEpisodes,
+            nonTrailerEpisodeCount = nonTrailerEpisodeCount,
+            catalogPath = catalogPath,
+        )
     }
 
     internal fun isSeriesFromListItem(
@@ -993,18 +1165,79 @@ object NguonCParser {
         }
     }
 
+    fun preparseDetail(
+        detail: NguonCMovieDetail,
+        catalogPath: String? = null,
+    ): PreparsedDetail {
+        val categories = extractCategories(detail.category)
+        var formats: List<String> = emptyList()
+        var genres: List<String> = emptyList()
+        var countries: List<String> = emptyList()
+        var categoryYears: List<String> = emptyList()
+
+        for ((key, values) in categories) {
+            when (foldVietnameseAscii(key)) {
+                "dinh dang" -> if (formats.isEmpty()) formats = values
+                "the loai" -> if (genres.isEmpty()) genres = values
+                "quoc gia" -> if (countries.isEmpty()) countries = values
+                "nam" -> if (categoryYears.isEmpty()) categoryYears = values
+            }
+        }
+
+        val totalEpisodes = parsePositiveInt(detail.totalEpisodes)
+        val (distinctEpisodeCount, distinctNonTrailerCount) = countDistinctEpisodesFast(detail.episodes)
+        val isSeries = isSeriesFromCounts(
+            detail = detail,
+            formats = formats,
+            totalEpisodes = totalEpisodes,
+            nonTrailerEpisodeCount = distinctNonTrailerCount,
+            catalogPath = catalogPath,
+        )
+        val serverSeasons = buildServerSeasons(
+            servers = detail.episodes,
+            preferNonTrailerForMovie = !isSeries,
+        )
+
+        var minEp = Int.MAX_VALUE
+        var maxEp = 0
+        for (section in serverSeasons) {
+            for (ep in section.episodes) {
+                val n = ep.spec.episodeNumber
+                if (n != null && n > 0) {
+                    if (n < minEp) minEp = n
+                    if (n > maxEp) maxEp = n
+                }
+            }
+        }
+
+        return PreparsedDetail(
+            categories = categories,
+            formats = formats,
+            genres = genres,
+            countries = countries,
+            categoryYears = categoryYears,
+            totalEpisodes = totalEpisodes,
+            distinctEpisodeCount = distinctEpisodeCount,
+            distinctNonTrailerEpisodeCount = distinctNonTrailerCount,
+            isSeries = isSeries,
+            serverSeasons = serverSeasons,
+            minEpisodeNumber = if (minEp == Int.MAX_VALUE) 1 else minEp,
+            maxEpisodeNumber = maxEp,
+        )
+    }
+
     fun detectIsSeries(detail: NguonCMovieDetail, catalogPath: String? = null): Boolean {
         val categories = extractCategories(detail.category)
         val formats = categories.entries
             .firstOrNull { foldVietnameseAscii(it.key) == "dinh dang" }
             ?.value.orEmpty()
         val totalEpisodes = parsePositiveInt(detail.totalEpisodes)
-        val mappedEpisodes = groupAndSortEpisodes(detail.episodes)
-        return isSeriesFromDetail(
+        val (_, nonTrailerCount) = countDistinctEpisodesFast(detail.episodes, stopNonTrailerAfter = 1)
+        return isSeriesFromCounts(
             detail = detail,
             formats = formats,
             totalEpisodes = totalEpisodes,
-            mappedEpisodes = mappedEpisodes,
+            nonTrailerEpisodeCount = nonTrailerCount,
             catalogPath = catalogPath,
         )
     }
@@ -1288,8 +1521,8 @@ object NguonCParser {
 
             val entries = mutableListOf<ServerEpisodeEntry>()
             for ((itemIdx, ep) in server.items.orEmpty().withIndex()) {
-                val embed = ep.embed?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
-                val m3u8 = ep.m3u8?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
+                val embed = normalizeHttpUrl(ep.embed)
+                val m3u8 = normalizeHttpUrl(ep.m3u8)
                 if (embed == null && m3u8 == null) continue
 
                 val rawName = ep.name?.trim()?.takeIf { it.isNotBlank() }
@@ -1361,31 +1594,44 @@ object NguonCParser {
     /**
      * Extracts category groups safely whether `category` is a JSON Object `{"1": ...}`
      * or a JSON Array `[...]` or null.
-     * Returns Map<GroupName, List<ItemName>> preserving order.
+     * Uses Android API 21-safe `while (it.hasNext())` iteration without intermediate list allocations.
      */
     fun extractCategories(categoryNode: JsonNode?): Map<String, List<String>> {
         if (categoryNode == null || categoryNode.isNull) return emptyMap()
-        val entries = mutableListOf<JsonNode>()
-        when {
-            categoryNode.isObject -> categoryNode.fields().forEachRemaining { entries.add(it.value) }
-            categoryNode.isArray -> categoryNode.elements().forEachRemaining { entries.add(it) }
-            else -> return emptyMap()
-        }
-
         val result = LinkedHashMap<String, MutableList<String>>()
-        for (entry in entries) {
+
+        fun collectEntry(entry: JsonNode?) {
+            if (entry == null || !entry.isObject) return
             val groupName = entry.get("group")?.get("name")?.asText()?.trim()
-                ?.takeIf { it.isNotEmpty() } ?: continue
+                ?.takeIf { it.isNotEmpty() } ?: return
             val listNode = entry.get("list")
             if (listNode != null && listNode.isArray) {
                 val bucket = result.getOrPut(groupName) { mutableListOf() }
-                listNode.elements().forEachRemaining { itemNode ->
+                val itemIter = listNode.elements()
+                while (itemIter.hasNext()) {
+                    val itemNode = itemIter.next()
                     val name = itemNode.get("name")?.asText()?.trim()
                     if (!name.isNullOrEmpty() && !bucket.contains(name)) {
                         bucket.add(name)
                     }
                 }
             }
+        }
+
+        when {
+            categoryNode.isObject -> {
+                val fieldIter = categoryNode.fields()
+                while (fieldIter.hasNext()) {
+                    collectEntry(fieldIter.next().value)
+                }
+            }
+            categoryNode.isArray -> {
+                val elemIter = categoryNode.elements()
+                while (elemIter.hasNext()) {
+                    collectEntry(elemIter.next())
+                }
+            }
+            else -> return emptyMap()
         }
         return result
     }
@@ -1424,12 +1670,41 @@ object NguonCParser {
     }
 
     fun hasNextPage(paginate: NguonCPaginate?, requestedPage: Int, itemCount: Int): Boolean {
-        val current = paginate?.currentPage ?: requestedPage
-        val total = paginate?.totalPage
-        if (total != null) {
-            return current < total && itemCount > 0
+        if (itemCount <= 0) return false
+        val safeRequested = requestedPage.coerceAtLeast(1)
+        // Guard against buggy backend pages echoing current_page < requestedPage (prevents infinite load-more loops)
+        val effectiveCurrent = maxOf(safeRequested, paginate?.currentPage ?: safeRequested)
+        val total = paginate?.totalPage?.takeIf { it > 0 }
+            ?: run {
+                val totalItems = paginate?.totalItems?.takeIf { it > 0 }
+                val perPage = paginate?.itemsPerPage?.takeIf { it > 0 }
+                if (totalItems != null && perPage != null) {
+                    (totalItems + perPage - 1) / perPage
+                } else {
+                    null
+                }
+            }
+        return total != null && effectiveCurrent < total
+    }
+
+    /**
+     * Single-pass mapping + slug deduplication for catalog/search pages (eliminates intermediate
+     * `.distinctBy` list allocation and handles whitespace/case variations in slugs).
+     */
+    fun MainAPI.mapDistinctSearchResponses(
+        items: List<NguonCFilmItem>?,
+        fromSearch: Boolean,
+        catalogPath: String? = null,
+    ): List<SearchResponse> {
+        if (items.isNullOrEmpty()) return emptyList()
+        val seenSlugs = HashSet<String>(items.size * 2)
+        val result = ArrayList<SearchResponse>(items.size)
+        for (item in items) {
+            val normalizedSlug = item.slug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: continue
+            if (!seenSlugs.add(normalizedSlug)) continue
+            toSearchResponse(item, fromSearch = fromSearch, catalogPath = catalogPath)?.let { result.add(it) }
         }
-        return false
+        return result
     }
 
     /**
@@ -1442,8 +1717,9 @@ object NguonCParser {
         thumbUrlWebp: String?,
         posterUrl: String?,
         posterUrlWebp: String?,
+        baseUrl: String = NguonCApi.DEFAULT_SITE_URL,
     ): String? {
-        return firstValidHttpUrl(thumbUrl, thumbUrlWebp, posterUrl, posterUrlWebp)
+        return firstValidHttpUrl(baseUrl, thumbUrl, thumbUrlWebp, posterUrl, posterUrlWebp)
     }
 
     fun resolveHorizontalBackdrop(
@@ -1451,12 +1727,17 @@ object NguonCParser {
         posterUrlWebp: String?,
         thumbUrl: String?,
         thumbUrlWebp: String?,
+        baseUrl: String = NguonCApi.DEFAULT_SITE_URL,
     ): String? {
-        return firstValidHttpUrl(posterUrl, posterUrlWebp, thumbUrl, thumbUrlWebp)
+        return firstValidHttpUrl(baseUrl, posterUrl, posterUrlWebp, thumbUrl, thumbUrlWebp)
     }
 
-    private fun firstValidHttpUrl(vararg candidates: String?): String? {
-        return candidates.firstOrNull { !it.isNullOrBlank() && it.trim().startsWith("http", ignoreCase = true) }?.trim()
+    private fun firstValidHttpUrl(baseUrl: String, vararg candidates: String?): String? {
+        for (candidate in candidates) {
+            val normalized = normalizeHttpUrl(candidate, baseUrl)
+            if (normalized != null) return normalized
+        }
+        return null
     }
 
     /**
@@ -1483,8 +1764,14 @@ object NguonCParser {
             primaryName
         }
 
-        val itemUrl = "${this.mainUrl}/phim/$slug"
-        val verticalPoster = resolveVerticalPoster(item.thumbUrl, item.thumbUrlWebp, item.posterUrl, item.posterUrlWebp)
+        val itemUrl = fixUrlNull("/phim/$slug") ?: "${this.mainUrl}/phim/$slug"
+        val verticalPoster = resolveVerticalPoster(
+            item.thumbUrl,
+            item.thumbUrlWebp,
+            item.posterUrl,
+            item.posterUrlWebp,
+            baseUrl = this.mainUrl,
+        )
         val parsedYear = parseYear(item.year)
         val searchQuality = parseSearchQuality(item.quality, item.currentEpisode)
         val isSeries = isSeriesFromListItem(item, catalogPath)
@@ -1533,7 +1820,7 @@ object NguonCParser {
             return it.takeIf { n -> n > 0 }
         }
         if (text.contains("Tập", ignoreCase = true) || text.contains("Tap", ignoreCase = true)) {
-            return Regex("""\d+""").find(text)?.value?.toIntOrNull()?.takeIf { it > 0 }
+            return DIGITS_REGEX.find(text)?.value?.toIntOrNull()?.takeIf { it > 0 }
         }
         return null
     }
@@ -1564,8 +1851,8 @@ object NguonCParser {
             val seenKeysInThisServer = HashSet<String>()
 
             for ((itemIdx, ep) in server.items.orEmpty().withIndex()) {
-                val embed = ep.embed?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
-                val m3u8 = ep.m3u8?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
+                val embed = normalizeHttpUrl(ep.embed)
+                val m3u8 = normalizeHttpUrl(ep.m3u8)
                 if (embed == null && m3u8 == null) continue
 
                 val rawName = ep.name?.trim()?.takeIf { it.isNotBlank() }
@@ -1645,7 +1932,7 @@ object NguonCParser {
 
         // Only merge across servers by numeric episode when neither name nor slug carries a distinct part/special suffix
         if (numericOrder != null && !SPECIAL_TOKEN_REGEX.containsMatchIn(trimmedName)) {
-            val slugHasPartSuffix = Regex("""\d+[a-z]+$""").containsMatchIn(lowerSlug) ||
+            val slugHasPartSuffix = SLUG_PART_SUFFIX_REGEX.containsMatchIn(lowerSlug) ||
                 lowerSlug.contains("phan-") ||
                 lowerSlug.contains("part-") ||
                 lowerSlug.contains("end-")
@@ -1667,7 +1954,7 @@ object NguonCParser {
     }
 
     private fun normalizeSlugFallback(rawName: String, index: Int): String {
-        val ascii = rawName.lowercase().replace(Regex("""[^a-z0-9]+"""), "-").trim('-')
+        val ascii = rawName.lowercase(Locale.ROOT).replace(NON_ALPHANUM_SLUG_REGEX, "-").trim('-')
         return ascii.ifBlank { "ep-${index + 1}" }
     }
 
@@ -1678,43 +1965,38 @@ object NguonCParser {
     suspend fun MainAPI.toLoadResponse(
         detail: NguonCMovieDetail,
         externalMeta: ExternalMeta? = null,
+        preparsed: PreparsedDetail? = null,
     ): LoadResponse? {
         val slug = detail.slug?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val title = formatDetailTitle(detail.name, detail.originalName) ?: return null
 
-        val canonicalUrl = "${this.mainUrl}/phim/$slug"
+        val canonicalUrl = fixUrlNull("/phim/$slug") ?: "${this.mainUrl}/phim/$slug"
         val verticalPoster = resolveVerticalPoster(
             detail.thumbUrl,
             detail.thumbUrlWebp,
             detail.posterUrl,
             detail.posterUrlWebp,
+            baseUrl = this.mainUrl,
         )
         val horizontalBackdrop = resolveHorizontalBackdrop(
             detail.posterUrl,
             detail.posterUrlWebp,
             detail.thumbUrl,
             detail.thumbUrlWebp,
+            baseUrl = this.mainUrl,
         )
 
-        val categories = extractCategories(detail.category)
-        val formats = categories.entries
-            .firstOrNull { foldVietnameseAscii(it.key) == "dinh dang" }
-            ?.value.orEmpty()
-        val genres = categories.entries
-            .firstOrNull { foldVietnameseAscii(it.key) == "the loai" }
-            ?.value.orEmpty()
-        val countries = categories.entries
-            .firstOrNull { foldVietnameseAscii(it.key) == "quoc gia" }
-            ?.value.orEmpty()
-        val categoryYears = categories.entries
-            .firstOrNull { foldVietnameseAscii(it.key) == "nam" }
-            ?.value.orEmpty()
+        val state = preparsed ?: preparseDetail(detail)
+        val formats = state.formats
+        val genres = state.genres
+        val countries = state.countries
+        val categoryYears = state.categoryYears
+        val totalEpisodes = state.totalEpisodes
+        val isSeries = state.isSeries
+        val serverSeasons = state.serverSeasons
 
         val yearValue = parseYear(detail.year)
             ?: categoryYears.firstNotNullOfOrNull { parseYear(it) }
-        val totalEpisodes = parsePositiveInt(detail.totalEpisodes)
-
-        val mappedEpisodes = groupAndSortEpisodes(detail.episodes)
 
         val isAnime = genres.any {
             val f = foldVietnameseAscii(it)
@@ -1729,13 +2011,6 @@ object NguonCParser {
             }
         }
 
-        val isSeries = isSeriesFromDetail(
-            detail = detail,
-            formats = formats,
-            totalEpisodes = totalEpisodes,
-            mappedEpisodes = mappedEpisodes,
-        )
-
         val durationMinutes = resolveNormalizedDurationMinutes(
             rawTime = detail.time,
             tmdbDurationMinutes = externalMeta?.durationMinutes,
@@ -1743,11 +2018,6 @@ object NguonCParser {
         )
         val contentRatingValue = externalMeta?.contentRating
             ?: extractNormalizedContentRating(media = null, genres = genres)
-
-        val serverSeasons = buildServerSeasons(
-            servers = detail.episodes,
-            preferNonTrailerForMovie = !isSeries,
-        )
 
         val tags = extractGenreTagsOnly(genres)
         val plot = cleanHtmlDescription(detail.description)
@@ -1764,22 +2034,20 @@ object NguonCParser {
         // Single-server (or upcoming 0-server) Movie: render clean Play button with TvType.Movie ("Phim lẻ")
         if (!isSeries && serverSeasons.size <= 1) {
             val movieSources = serverSeasons.firstOrNull()?.episodes?.map { it.source }.orEmpty()
-            val payloadJson = if (movieSources.isEmpty()) {
+            val payloadData: Any = if (movieSources.isEmpty()) {
                 ""
             } else {
-                toJson(
-                    NguonCLinkPayload(
-                        movieSlug = slug,
-                        quality = detail.quality,
-                        sources = movieSources,
-                    )
+                NguonCLinkPayload(
+                    movieSlug = slug,
+                    quality = detail.quality,
+                    sources = movieSources,
                 )
             }
             return newMovieLoadResponse(
                 name = title,
                 url = canonicalUrl,
                 type = movieType,
-                dataUrl = payloadJson,
+                data = payloadData,
             ) {
                 this.posterUrl = verticalPoster
                 this.backgroundPosterUrl = horizontalBackdrop
@@ -1798,14 +2066,15 @@ object NguonCParser {
 
         // Series / Anime / TV Show, OR Multi-server Movie (keeping movieType = "Phim lẻ" while exposing selectable server tabs!)
         val fallbackEpisodePoster = externalMeta?.backdropUrl ?: horizontalBackdrop
-        val csEpisodes: List<Episode> = serverSeasons.flatMap { section ->
-            section.episodes.map { epEntry ->
-                val payloadJson = toJson(
-                    NguonCLinkPayload(
-                        movieSlug = slug,
-                        quality = detail.quality,
-                        sources = listOf(epEntry.source),
-                    )
+        val totalEpEntries = serverSeasons.sumOf { it.episodes.size }
+        val csEpisodes = ArrayList<Episode>(totalEpEntries)
+
+        for (section in serverSeasons) {
+            for (epEntry in section.episodes) {
+                val payload = NguonCLinkPayload(
+                    movieSlug = slug,
+                    quality = detail.quality,
+                    sources = listOf(epEntry.source),
                 )
                 val epMeta = if (!isSeries) {
                     externalMeta?.movieEpisodeMeta
@@ -1813,10 +2082,8 @@ object NguonCParser {
                     epEntry.spec.episodeNumber?.let { externalMeta?.episodesByNumber?.get(it) }
                 }
 
-                newEpisode(
-                    url = payloadJson,
-                    fix = false,
-                    initializer = {
+                csEpisodes.add(
+                    newEpisode(data = payload) {
                         this.name = resolveEpisodeDisplayName(
                             spec = epEntry.spec,
                             externalEpisodeName = epMeta?.name,
@@ -1831,7 +2098,7 @@ object NguonCParser {
                             ?.let { Score.from10(it) }
                         this.date = epMeta?.airDateEpochMs
                         this.runTime = epMeta?.runTimeMinutes
-                    },
+                    }
                 )
             }
         }
@@ -1869,7 +2136,7 @@ object NguonCParser {
             this.duration = durationMinutes
             this.seasonNames = seasonNamesList.takeIf { it.isNotEmpty() }
             if (isSeries) {
-                this.showStatus = parseShowStatus(detail.currentEpisode, totalEpisodes, mappedEpisodes.size)
+                this.showStatus = parseShowStatus(detail.currentEpisode, totalEpisodes, state.distinctEpisodeCount)
             }
             this.comingSoon = csEpisodes.isEmpty()
             this.actors = actorDataList.takeIf { it.isNotEmpty() }

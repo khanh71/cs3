@@ -7,10 +7,20 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import com.lagradost.cloudstream3.app
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore as CoroutineSemaphore
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Dispatcher
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -28,10 +38,12 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.LinkedHashMap
-import java.util.concurrent.Callable
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -61,8 +73,10 @@ object LocalHlsProxy {
     private const val MAX_STORED_PLAYLISTS = 64
     private const val STREAM_BUFFER_BYTES = 32 * 1024
     private const val POSTER_CACHE_TTL_MS = 5 * 60 * 1000L
-    private const val MAX_CACHED_POSTERS = 36
+    private const val MAX_CACHED_POSTERS = 24
     private const val POSTER_DETAIL_TIMEOUT_MS = 6_000L
+    private const val PROXY_MAX_WORKER_THREADS = 24
+    private const val PROXY_QUEUE_CAPACITY = 256
     // Minimum render width so 1.5x vector badge pills & glyphs are drawn at native FHD/Retina sharpness
     // (eliminates upscaling blur on 180px-336px source thumbnails even on 1440p phones & 4K TVs)
     internal const val BADGE_SIZE_SCALE = 1.5f
@@ -87,16 +101,40 @@ object LocalHlsProxy {
         val expiresAtMs: Long,
     )
 
+    private class InFlightPosterJob {
+        val latch = CountDownLatch(1)
+        @Volatile var result: CachedPoster? = null
+    }
+
     @Volatile
     private var boundApi: NguonCApi = NguonCApi()
 
     private val posterCacheLock = Any()
-    private val posterCache = object : LinkedHashMap<String, CachedPoster>(64, 0.75f, true) {
+    private val posterCache = object : LinkedHashMap<String, CachedPoster>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedPoster>?): Boolean {
             return size > MAX_CACHED_POSTERS
         }
     }
-    private val detailFetchSemaphore = Semaphore(6)
+    private val inFlightPosters = ConcurrentHashMap<String, InFlightPosterJob>()
+    private val detailFetchSemaphore = CoroutineSemaphore(6)
+    // Caps simultaneous 720x1080 ARGB_8888 Bitmap allocations so rapid scrolling never spikes heap > ~12 MB
+    private val bitmapRenderSemaphore = Semaphore(4)
+    private val boldSansTypeface: Typeface? by lazy {
+        runCatching { Typeface.create("sans-serif", Typeface.BOLD) }.getOrNull()
+    }
+
+    @Volatile
+    private var proxyIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun ensureProxyIoScope(): CoroutineScope {
+        val current = proxyIoScope
+        if (current.isActive) return current
+        synchronized(this) {
+            val recheck = proxyIoScope
+            if (recheck.isActive) return recheck
+            return CoroutineScope(SupervisorJob() + Dispatchers.IO).also { proxyIoScope = it }
+        }
+    }
 
     fun bindApi(api: NguonCApi) {
         boundApi = api
@@ -106,6 +144,26 @@ object LocalHlsProxy {
     }
 
     fun start(): Int = runCatching { ensureStarted() }.getOrDefault(-1)
+
+    /**
+     * Cleanly releases the loopback ServerSocket, active proxy HTTP calls, coroutines,
+     * and memory caches when Cloudstream unloads or updates the plugin.
+     */
+    fun stop() {
+        synchronized(this) {
+            runCatching { serverSocket?.close() }
+            serverSocket = null
+            port = -1
+            runCatching { proxyIoScope.cancel() }
+            runCatching { cachedProxyClient?.dispatcher?.cancelAll() }
+        }
+        playlists.clear()
+        subPlaylistIds.clear()
+        inFlightPosters.clear()
+        synchronized(posterCacheLock) {
+            posterCache.clear()
+        }
+    }
 
     private val silentUncaughtHandler = Thread.UncaughtExceptionHandler { _, _ ->
         // Never allow client socket aborts or background I/O exceptions to hit Cloudstream's
@@ -133,42 +191,82 @@ object LocalHlsProxy {
     )
 
     private val playlists = ConcurrentHashMap<String, StoredPlaylist>()
+    private val subPlaylistIds = ConcurrentHashMap<String, String>()
     private val threadCounter = AtomicInteger(1)
 
-    private val executor = Executors.newCachedThreadPool { r ->
-        Thread(
-            {
-                try {
-                    r.run()
-                } catch (_: Throwable) {
-                }
-            },
-            "nguonc-hls-proxy-${threadCounter.getAndIncrement()}",
-        ).apply {
-            isDaemon = true
-            uncaughtExceptionHandler = silentUncaughtHandler
-        }
+    /**
+     * Bounded worker pool (scales 0..24 threads on demand and shrinks back to 0 when idle)
+     * so rapid RecyclerView scrolling or HLS seeking can never trigger unbounded thread OOM.
+     */
+    private val executor: ThreadPoolExecutor = ThreadPoolExecutor(
+        PROXY_MAX_WORKER_THREADS,
+        PROXY_MAX_WORKER_THREADS,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(PROXY_QUEUE_CAPACITY),
+        { r ->
+            Thread(
+                {
+                    try {
+                        r.run()
+                    } catch (_: Throwable) {
+                    }
+                },
+                "nguonc-hls-proxy-${threadCounter.getAndIncrement()}",
+            ).apply {
+                isDaemon = true
+                uncaughtExceptionHandler = silentUncaughtHandler
+            }
+        },
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    ).apply {
+        allowCoreThreadTimeOut(true)
     }
 
+    private val proxyClientLock = Any()
+    @Volatile
+    private var lastBaseClientRef: OkHttpClient? = null
+    @Volatile
+    private var cachedProxyClient: OkHttpClient? = null
+
     /**
-     * Dedicated high-concurrency client for segment streaming so rapid seeking (aborted calls)
-     * never stalls behind OkHttp's default `maxRequestsPerHost = 5` limit on `app.baseClient`.
+     * Dedicated high-concurrency client sharing Cloudstream's `app.baseClient` connection pool,
+     * TLS config, and user DNS-over-HTTPS settings while explicitly disabling OkHttp disk `.cache(null)`
+     * so `.png`-disguised MPEG-TS video segments never pollute or thrash Cloudstream's 50 MB `http_cache`.
      */
-    private val proxyClient: OkHttpClient by lazy {
-        val dispatcher = Dispatcher().apply {
-            maxRequests = 64
-            maxRequestsPerHost = 24
+    private fun getProxyClient(): OkHttpClient {
+        val currentBase = runCatching { app.baseClient }.getOrNull()
+        val existing = cachedProxyClient
+        if (existing != null && currentBase === lastBaseClientRef) {
+            return existing
         }
-        val builder = runCatching { app.baseClient.newBuilder() }
-            .getOrElse { OkHttpClient.Builder() }
-        builder
-            .dispatcher(dispatcher)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .retryOnConnectionFailure(true)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .build()
+        synchronized(proxyClientLock) {
+            val recheck = cachedProxyClient
+            if (recheck != null && currentBase === lastBaseClientRef) {
+                return recheck
+            }
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 24
+            }
+            val builder = if (currentBase != null) {
+                currentBase.newBuilder()
+            } else {
+                OkHttpClient.Builder()
+            }
+            val built = builder
+                .cache(null)
+                .dispatcher(dispatcher)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .build()
+            lastBaseClientRef = currentBase
+            cachedProxyClient = built
+            return built
+        }
     }
 
     @Volatile
@@ -290,7 +388,8 @@ object LocalHlsProxy {
         cleanupExpired()
 
         val id = java.util.UUID.randomUUID().toString().replace("-", "")
-        val baseUri = runCatching { URI(basePlaylistUrl) }.getOrNull()
+        val baseHttpUrl = basePlaylistUrl.toHttpUrlOrNull()
+        val baseUri = if (baseHttpUrl == null) runCatching { URI(basePlaylistUrl) }.getOrNull() else null
         val effectiveUa = userAgent.ifBlank { NguonCApi.USER_AGENT }
         val origin = NguonCResolver.extractOrigin(referer)
             ?: NguonCResolver.extractOrigin(basePlaylistUrl)
@@ -314,7 +413,7 @@ object LocalHlsProxy {
                     if (trimmed.contains("URI=\"")) {
                         URI_ATTR_REGEX.replace(line) { match ->
                             val rawUri = match.groupValues[1]
-                            val absUri = resolveUrl(baseUri, rawUri)
+                            val absUri = resolveUrl(baseHttpUrl, baseUri, rawUri)
                             val encUrl = URLEncoder.encode(absUri, "UTF-8")
                             val route = if (isSubPlaylistTag || isM3u8Path(absUri)) {
                                 "http://127.0.0.1:$localPort/sub.m3u8?id=$id&u=$encUrl"
@@ -331,7 +430,7 @@ object LocalHlsProxy {
                 else -> {
                     val isVariant = expectVariantStream || isM3u8Path(trimmed)
                     expectVariantStream = false
-                    val absUrl = resolveUrl(baseUri, trimmed)
+                    val absUrl = resolveUrl(baseHttpUrl, baseUri, trimmed)
                     if (isVariant) {
                         val encUrl = URLEncoder.encode(absUrl, "UTF-8")
                         "http://127.0.0.1:$localPort/sub.m3u8?id=$id&u=$encUrl"
@@ -355,27 +454,42 @@ object LocalHlsProxy {
         return "http://127.0.0.1:$localPort/pl.m3u8?id=$id"
     }
 
-    private fun resolveUrl(baseUri: URI?, raw: String): String {
+    private fun resolveUrl(baseHttpUrl: HttpUrl?, baseUri: URI?, raw: String): String {
         if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
             return raw
         }
+        baseHttpUrl?.resolve(raw)?.toString()?.let { return it }
         return runCatching { baseUri?.resolve(raw)?.toString() }.getOrNull() ?: raw
     }
 
     private fun isM3u8Path(url: String): Boolean {
-        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
         return clean.endsWith(".m3u8")
     }
 
     private fun cleanupExpired() {
         val now = System.currentTimeMillis()
         val cutoff = now - PLAYLIST_TTL_MS
-        playlists.entries.removeIf { it.value.lastAccessedAtMs < cutoff }
+        // Android API 21-safe iterator removal (avoids API 24+ Collection.removeIf NoSuchMethodError)
+        val iter = playlists.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.value.lastAccessedAtMs < cutoff) {
+                iter.remove()
+            }
+        }
 
         // Keep memory strictly bounded if user browses dozens of episodes in one session
         while (playlists.size > MAX_STORED_PLAYLISTS) {
             val oldestKey = playlists.entries.minByOrNull { it.value.lastAccessedAtMs }?.key ?: break
-            playlists.remove(oldestKey)
+            if (playlists.remove(oldestKey) == null) break
+        }
+
+        val subIter = subPlaylistIds.entries.iterator()
+        while (subIter.hasNext()) {
+            if (!playlists.containsKey(subIter.next().value)) {
+                subIter.remove()
+            }
         }
     }
 
@@ -541,6 +655,19 @@ object LocalHlsProxy {
 
         val parent = playlists[parentId]
         parent?.touch()
+        val subCacheKey = "$parentId|$targetUrl"
+        subPlaylistIds[subCacheKey]?.let { existingChildId ->
+            val existingChild = playlists[existingChildId]
+            if (existingChild != null) {
+                existingChild.touch()
+                val bytes = existingChild.content.toByteArray(StandardCharsets.UTF_8)
+                writeSimpleResponse(output, 200, "OK", "application/vnd.apple.mpegurl", bytes, headOnly)
+                return
+            } else {
+                subPlaylistIds.remove(subCacheKey, existingChildId)
+            }
+        }
+
         val referer = parent?.referer.orEmpty()
         val origin = parent?.origin ?: NguonCResolver.extractOrigin(targetUrl).orEmpty()
         val ua = parent?.userAgent ?: NguonCApi.USER_AGENT
@@ -553,14 +680,14 @@ object LocalHlsProxy {
         if (referer.isNotBlank()) reqBuilder.header("Referer", referer)
         if (origin.isNotBlank()) reqBuilder.header("Origin", origin)
 
-        proxyClient.newCall(reqBuilder.build()).execute().use { resp ->
+        getProxyClient().newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 writeSimpleResponse(output, resp.code, "Upstream Error", "text/plain; charset=utf-8", "Upstream playlist error".toByteArray(StandardCharsets.UTF_8), headOnly)
                 return
             }
             val rawText = (resp.body as ResponseBody?)?.string()?.trim().orEmpty()
             val plainM3u8 = if (rawText.contains("#ENC-AESGCM") && videoHash.isNotBlank()) {
-                runCatching { NguonCResolver().decryptAesGcmPlaylist(rawText, videoHash) }.getOrNull().orEmpty()
+                runCatching { NguonCResolver.decryptAesGcmPlaylist(rawText, videoHash) }.getOrNull().orEmpty()
             } else {
                 rawText
             }
@@ -569,14 +696,18 @@ object LocalHlsProxy {
                 return
             }
 
+            val effectiveBaseUrl = resp.request.url.toString().ifBlank { targetUrl }
             val childProxyUrl = registerPlaylist(
                 rawM3u8 = plainM3u8,
-                basePlaylistUrl = targetUrl,
+                basePlaylistUrl = effectiveBaseUrl,
                 referer = referer,
                 userAgent = ua,
                 videoHash = videoHash,
             )
             val childId = parseQuery(childProxyUrl.substringAfter('?', ""))["id"].orEmpty()
+            if (childId.isNotEmpty()) {
+                subPlaylistIds[subCacheKey] = childId
+            }
             val childEntry = playlists[childId]
             val bytes = (childEntry?.content ?: plainM3u8).toByteArray(StandardCharsets.UTF_8)
             writeSimpleResponse(output, 200, "OK", "application/vnd.apple.mpegurl", bytes, headOnly)
@@ -627,7 +758,7 @@ object LocalHlsProxy {
                     reqBuilder.get()
                 }
 
-                val call = proxyClient.newCall(reqBuilder.build())
+                val call = getProxyClient().newCall(reqBuilder.build())
                 activeCall = call
                 try {
                     val resp = call.execute()
@@ -772,90 +903,110 @@ object LocalHlsProxy {
             }
         }
 
-        // Launch detail metadata resolution in parallel with upstream poster download
-        val badgesFuture = executor.submit(
-            Callable<List<NguonCParser.PosterBadge>> {
-                resolvePosterBadges(
-                    slug = slug,
-                    catalogPath = catalogPath,
-                    fallbackLang = fallbackLang,
-                    fallbackEp = fallbackEp,
-                    isSeriesHint = isSeriesHint,
-                )
+        // Coalesce concurrent identical /poster requests (e.g. same film visible in multiple Home rows)
+        val ourJob = InFlightPosterJob()
+        val existingJob = inFlightPosters.putIfAbsent(cacheKey, ourJob)
+        if (existingJob != null) {
+            runCatching { existingJob.latch.await(POSTER_DETAIL_TIMEOUT_MS + 4_000L, TimeUnit.MILLISECONDS) }
+            val shared = existingJob.result
+            if (shared != null) {
+                writePosterResponse(output, shared.bytes, shared.contentType, shared.badgeHeader, headOnly)
+                return
             }
-        )
-
-        val upstreamImage = fetchUpstreamImageBytes(targetUrl)
-        if (upstreamImage == null) {
-            badgesFuture.cancel(true)
-            writeSimpleResponse(
-                output = output,
-                code = 502,
-                reason = "Bad Gateway",
-                contentType = "text/plain; charset=utf-8",
-                body = "Poster upstream unreachable".toByteArray(StandardCharsets.UTF_8),
-                headOnly = headOnly,
-            )
-            return
         }
 
-        val badges = runCatching {
-            badgesFuture.get(POSTER_DETAIL_TIMEOUT_MS + 500L, TimeUnit.MILLISECONDS)
-        }.getOrElse {
-            NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
-        }
+        try {
+            val api = boundApi
+            val immediateCachedMovie = if (slug.isNotBlank()) api.getCachedFilmDetail(slug)?.movie else null
+            // Launch coroutine detail lookup on Dispatchers.IO ONLY when not already in memory cache
+            // (zero nested tasks submitted to LocalHlsProxy.executor -> zero thread-pool starvation/deadlock)
+            val badgesDeferred: Deferred<List<NguonCParser.PosterBadge>>? = if (immediateCachedMovie == null && slug.isNotBlank()) {
+                ensureProxyIoScope().async {
+                    resolvePosterBadgesSuspend(
+                        api = api,
+                        slug = slug,
+                        catalogPath = catalogPath,
+                        fallbackLang = fallbackLang,
+                        fallbackEp = fallbackEp,
+                        isSeriesHint = isSeriesHint,
+                    )
+                }
+            } else {
+                null
+            }
 
-        val badgeHeader = badges.joinToString("|") { URLEncoder.encode(it.displayText, "UTF-8") }
-        val (finalBytes, finalContentType) = if (badges.isEmpty()) {
-            upstreamImage.first to upstreamImage.second
-        } else {
-            renderBadgesOntoPoster(upstreamImage.first, badges)
-                ?: (upstreamImage.first to upstreamImage.second)
-        }
+            val upstreamImage = fetchUpstreamImageBytes(targetUrl)
+            if (upstreamImage == null) {
+                badgesDeferred?.cancel()
+                writeSimpleResponse(
+                    output = output,
+                    code = 502,
+                    reason = "Bad Gateway",
+                    contentType = "text/plain; charset=utf-8",
+                    body = "Poster upstream unreachable".toByteArray(StandardCharsets.UTF_8),
+                    headOnly = headOnly,
+                )
+                return
+            }
 
-        synchronized(posterCacheLock) {
-            posterCache[cacheKey] = CachedPoster(
+            val badges = when {
+                immediateCachedMovie != null ->
+                    NguonCParser.computePosterBadgesFromDetail(immediateCachedMovie, catalogPath)
+                badgesDeferred != null -> runBlocking {
+                    withTimeoutOrNull(POSTER_DETAIL_TIMEOUT_MS + 250L) {
+                        badgesDeferred.await()
+                    }
+                } ?: NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
+                else ->
+                    NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
+            }
+
+            val badgeHeader = badges.joinToString("|") { URLEncoder.encode(it.displayText, "UTF-8") }
+            val (finalBytes, finalContentType) = if (badges.isEmpty()) {
+                upstreamImage.first to upstreamImage.second
+            } else {
+                renderBadgesOntoPoster(upstreamImage.first, badges)
+                    ?: (upstreamImage.first to upstreamImage.second)
+            }
+
+            val cachedPoster = CachedPoster(
                 bytes = finalBytes,
                 contentType = finalContentType,
                 badgeHeader = badgeHeader,
                 expiresAtMs = System.currentTimeMillis() + POSTER_CACHE_TTL_MS,
             )
+            synchronized(posterCacheLock) {
+                posterCache[cacheKey] = cachedPoster
+            }
+            if (existingJob == null) {
+                ourJob.result = cachedPoster
+            }
+            writePosterResponse(output, finalBytes, finalContentType, badgeHeader, headOnly)
+        } finally {
+            if (existingJob == null) {
+                inFlightPosters.remove(cacheKey, ourJob)
+                ourJob.latch.countDown()
+            }
         }
-
-        writePosterResponse(output, finalBytes, finalContentType, badgeHeader, headOnly)
     }
 
-    private fun resolvePosterBadges(
+    private suspend fun resolvePosterBadgesSuspend(
+        api: NguonCApi,
         slug: String,
         catalogPath: String?,
         fallbackLang: String?,
         fallbackEp: String?,
         isSeriesHint: Boolean,
     ): List<NguonCParser.PosterBadge> {
-        if (slug.isBlank()) {
-            return NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
-        }
-        val api = boundApi
         api.getCachedFilmDetail(slug)?.movie?.let { cachedMovie ->
             return NguonCParser.computePosterBadgesFromDetail(cachedMovie, catalogPath)
         }
 
-        var acquired = false
-        val detail = try {
-            acquired = detailFetchSemaphore.tryAcquire(POSTER_DETAIL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            if (!acquired) {
-                null
-            } else {
-                runBlocking {
-                    withTimeoutOrNull(POSTER_DETAIL_TIMEOUT_MS) {
-                        api.getFilmDetail(slug)?.movie
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            if (acquired) {
+        val detail = withTimeoutOrNull(POSTER_DETAIL_TIMEOUT_MS) {
+            detailFetchSemaphore.acquire()
+            try {
+                api.getFilmDetail(slug)?.movie
+            } finally {
                 detailFetchSemaphore.release()
             }
         }
@@ -878,7 +1029,7 @@ object LocalHlsProxy {
                 .get()
                 .build()
             try {
-                proxyClient.newCall(req).execute().use { resp ->
+                getProxyClient().newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         if (resp.code in 502..504 && attempt < 2) {
                             Thread.sleep(120)
@@ -1024,9 +1175,13 @@ object LocalHlsProxy {
         badges: List<NguonCParser.PosterBadge>,
     ): Pair<ByteArray, String>? {
         if (badges.isEmpty()) return null
+        var permitAcquired = false
         var decoded: Bitmap? = null
         var workBitmap: Bitmap? = null
         return try {
+            permitAcquired = bitmapRenderSemaphore.tryAcquire(4, TimeUnit.SECONDS)
+            if (!permitAcquired) return null
+
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inScaled = false
@@ -1052,6 +1207,11 @@ object LocalHlsProxy {
                 RectF(0f, 0f, targetW.toFloat(), targetH.toFloat()),
                 bitmapPaint,
             )
+            // Free source bitmap immediately before drawing vector overlays & encoding PNG (halves peak Bitmap memory)
+            if (decoded !== workBitmap) {
+                runCatching { decoded.recycle() }
+                decoded = null
+            }
 
             val layout = computeBadgeLayoutMetrics(targetW, targetH)
             val safeBox = layout.safeBox
@@ -1061,7 +1221,7 @@ object LocalHlsProxy {
 
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = 0xFFFFFFFF.toInt()
-                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                boldSansTypeface?.let { typeface = it }
                 hinting = Paint.HINTING_ON
                 textSize = layout.baseTextSize
                 setShadowLayer(2.2f * layout.badgeScale, 0f, 1.2f * layout.badgeScale, 0x88000000.toInt())
@@ -1079,6 +1239,11 @@ object LocalHlsProxy {
                 color = 0x58FFFFFF
             }
             val borderHalfInset = layout.borderStrokeWidth * 0.5f
+            val borderRadius = (layout.cornerRadius - borderHalfInset).coerceAtLeast(0f)
+
+            val rect = RectF()
+            val borderRect = RectF()
+            val shadowRect = RectF()
 
             for (badge in badges) {
                 val label = badge.displayText
@@ -1099,16 +1264,15 @@ object LocalHlsProxy {
                 val bottomY = topY + layout.pillHeight
                 val centerY = (topY + bottomY) * 0.5f
                 val centerX = (leftX + rightAnchorX) * 0.5f
-                val rect = RectF(leftX, topY, rightAnchorX, bottomY)
+                rect.set(leftX, topY, rightAnchorX, bottomY)
                 // Inset border by half stroke width so outer edge has zero translucent halo bleed
-                val borderRect = RectF(
+                borderRect.set(
                     leftX + borderHalfInset,
                     topY + borderHalfInset,
                     rightAnchorX - borderHalfInset,
                     bottomY - borderHalfInset,
                 )
-                val borderRadius = (layout.cornerRadius - borderHalfInset).coerceAtLeast(0f)
-                val shadowRect = RectF(leftX, topY + layout.shadowOffset, rightAnchorX, bottomY + layout.shadowOffset)
+                shadowRect.set(leftX, topY + layout.shadowOffset, rightAnchorX, bottomY + layout.shadowOffset)
 
                 // High-contrast, near-opaque colors so white text stays crisp over bright/busy poster art
                 bgPaint.color = when (badge.kind) {
@@ -1153,6 +1317,9 @@ object LocalHlsProxy {
             }
             if (decoded != null) {
                 runCatching { decoded.recycle() }
+            }
+            if (permitAcquired) {
+                bitmapRenderSemaphore.release()
             }
         }
     }

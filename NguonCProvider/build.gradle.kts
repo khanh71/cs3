@@ -1,4 +1,4 @@
-version = 10
+version = 11
 
 cloudstream {
     description = "Xem phim Vietsub, Thuyết minh, Lồng tiếng chất lượng cao từ Nguồn C (phim.nguonc.com)"

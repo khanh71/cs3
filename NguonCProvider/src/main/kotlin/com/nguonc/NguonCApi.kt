@@ -3,18 +3,24 @@ package com.nguonc
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
+import com.lagradost.cloudstream3.USER_AGENT as CLOUDSTREAM_USER_AGENT
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.mvvm.logError
+import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.isActive
 import java.net.URLEncoder
 import java.util.LinkedHashMap
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * Coroutine-safe HTTP client for Nguồn C official API (https://phim.nguonc.com/api).
@@ -37,8 +43,14 @@ class NguonCApi(
         val body: String,
     )
 
-    private data class CacheEntry(
+    private class CacheEntry(
         val body: String,
+        val expiresAtMs: Long,
+        @Volatile var parsed: Any? = null,
+    )
+
+    private data class ExternalMetaCacheEntry(
+        val meta: NguonCParser.ExternalMeta,
         val expiresAtMs: Long,
     )
 
@@ -49,17 +61,65 @@ class NguonCApi(
         }
     }
 
-    private val inFlightMutex = Mutex()
-    private val inFlightRequests = HashMap<String, Deferred<String?>>()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val externalMetaCacheLock = Any()
+    private val externalMetaCache = object : LinkedHashMap<String, ExternalMetaCacheEntry>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ExternalMetaCacheEntry>?): Boolean {
+            return size > MAX_EXTERNAL_META_CACHE_ENTRIES
+        }
+    }
+
+    private val inFlightLock = Any()
+    private val inFlightRequests = HashMap<String, Deferred<CacheEntry?>>()
+    private val inFlightExternalMeta = HashMap<String, Deferred<NguonCParser.ExternalMeta>>()
+
+    @Volatile
+    private var ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val nguonCHeaders: Map<String, String> = mapOf(
+        "Accept" to "application/json",
+        "User-Agent" to USER_AGENT,
+        "Referer" to "$siteUrl/",
+    )
+
+    private val externalApiHeaders: Map<String, String> = mapOf(
+        "Accept" to "application/json",
+        "User-Agent" to USER_AGENT,
+    )
+
+    private fun ensureIoScope(): CoroutineScope {
+        val current = ioScope
+        if (current.isActive) return current
+        synchronized(inFlightLock) {
+            val recheck = ioScope
+            if (recheck.isActive) return recheck
+            return CoroutineScope(SupervisorJob() + Dispatchers.IO).also { ioScope = it }
+        }
+    }
+
+    private fun parseCachedList(entry: CacheEntry?): NguonCListResponse? {
+        if (entry == null) return null
+        (entry.parsed as? NguonCListResponse)?.let { return it }
+        return NguonCParser.parseListResponse(entry.body)?.also { entry.parsed = it }
+    }
+
+    private fun parseCachedDetail(entry: CacheEntry?): NguonCDetailResponse? {
+        if (entry == null) return null
+        (entry.parsed as? NguonCDetailResponse)?.let { return it }
+        return NguonCParser.parseDetailResponse(entry.body)?.also { entry.parsed = it }
+    }
+
+    private fun encodePathSegment(segment: String): String {
+        return runCatching { segment.encodeUri().replace("+", "%20") }
+            .getOrElse { URLEncoder.encode(segment, "UTF-8").replace("+", "%20") }
+    }
 
     /**
      * 1. GET /films/phim-moi-cap-nhat?page={page}
      */
     suspend fun getLatestFilms(page: Int = 1): NguonCListResponse? {
         val safePage = page.coerceAtLeast(1)
-        val body = getJsonCached("$apiBaseUrl/films/phim-moi-cap-nhat?page=$safePage", LIST_CACHE_TTL_MS)
-        return NguonCParser.parseListResponse(body)
+        val entry = getJsonEntryCached("$apiBaseUrl/films/phim-moi-cap-nhat?page=$safePage", LIST_CACHE_TTL_MS)
+        return parseCachedList(entry)
     }
 
     /**
@@ -70,8 +130,8 @@ class NguonCApi(
         val cleanSlug = slug.trim('/')
         if (cleanSlug.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
-        val body = getJsonCached("$apiBaseUrl/films/danh-sach/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
-        return NguonCParser.parseListResponse(body)
+        val entry = getJsonEntryCached("$apiBaseUrl/films/danh-sach/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
+        return parseCachedList(entry)
     }
 
     /**
@@ -81,8 +141,8 @@ class NguonCApi(
         val cleanSlug = slug.trim('/')
         if (cleanSlug.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
-        val body = getJsonCached("$apiBaseUrl/films/the-loai/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
-        return NguonCParser.parseListResponse(body)
+        val entry = getJsonEntryCached("$apiBaseUrl/films/the-loai/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
+        return parseCachedList(entry)
     }
 
     /**
@@ -92,8 +152,8 @@ class NguonCApi(
         val cleanSlug = slug.trim('/')
         if (cleanSlug.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
-        val body = getJsonCached("$apiBaseUrl/films/quoc-gia/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
-        return NguonCParser.parseListResponse(body)
+        val entry = getJsonEntryCached("$apiBaseUrl/films/quoc-gia/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
+        return parseCachedList(entry)
     }
 
     /**
@@ -103,8 +163,8 @@ class NguonCApi(
     suspend fun getFilmsByYear(year: Int, page: Int = 1): NguonCListResponse? {
         if (year < 1900 || year > 2100) return null
         val safePage = page.coerceAtLeast(1)
-        val body = getJsonCached("$apiBaseUrl/films/nam-phat-hanh/$year?page=$safePage", LIST_CACHE_TTL_MS)
-        return NguonCParser.parseListResponse(body)
+        val entry = getJsonEntryCached("$apiBaseUrl/films/nam-phat-hanh/$year?page=$safePage", LIST_CACHE_TTL_MS)
+        return parseCachedList(entry)
     }
 
     /**
@@ -115,8 +175,8 @@ class NguonCApi(
         val cleanSlug = slug.trim('/')
         if (cleanSlug.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
-        val body = getJsonCached("$apiBaseUrl/films/ngon-ngu/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
-        return NguonCParser.parseListResponse(body)
+        val entry = getJsonEntryCached("$apiBaseUrl/films/ngon-ngu/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
+        return parseCachedList(entry)
     }
 
     /**
@@ -129,8 +189,8 @@ class NguonCApi(
         val safePage = page.coerceAtLeast(1)
         val separator = if (cleanPath.contains('?')) '&' else '?'
         val url = "$apiBaseUrl/$cleanPath${separator}page=$safePage"
-        val body = getJsonCached(url, LIST_CACHE_TTL_MS)
-        return NguonCParser.parseListResponse(body)
+        val entry = getJsonEntryCached(url, LIST_CACHE_TTL_MS)
+        return parseCachedList(entry)
     }
 
     /**
@@ -142,8 +202,8 @@ class NguonCApi(
         val safePage = page.coerceAtLeast(1)
         val encodedKeyword = URLEncoder.encode(normalized, "UTF-8")
         val url = "$apiBaseUrl/films/search?keyword=$encodedKeyword&page=$safePage"
-        val body = getJsonCached(url, SEARCH_CACHE_TTL_MS)
-        return NguonCParser.parseListResponse(body)
+        val entry = getJsonEntryCached(url, SEARCH_CACHE_TTL_MS)
+        return parseCachedList(entry)
     }
 
     /**
@@ -151,48 +211,118 @@ class NguonCApi(
      */
     suspend fun getFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
         val slug = NguonCParser.extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
-        val encodedSlug = URLEncoder.encode(slug, "UTF-8")
+        val encodedSlug = encodePathSegment(slug)
         val url = "$apiBaseUrl/film/$encodedSlug"
-        val body = getJsonCached(url, DETAIL_CACHE_TTL_MS)
-        return NguonCParser.parseDetailResponse(body)
+        val entry = getJsonEntryCached(url, DETAIL_CACHE_TTL_MS)
+        return parseCachedDetail(entry)
     }
 
     fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
         val slug = NguonCParser.extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
-        val encodedSlug = URLEncoder.encode(slug, "UTF-8")
+        val encodedSlug = encodePathSegment(slug)
         val url = "$apiBaseUrl/film/$encodedSlug"
         val now = System.currentTimeMillis()
-        val cachedBody = synchronized(cacheLock) {
+        val cachedEntry = synchronized(cacheLock) {
             val hit = metadataCache[url]
-            if (hit != null && now < hit.expiresAtMs) {
-                hit.body
+            if (hit != null) {
+                if (now < hit.expiresAtMs) {
+                    hit
+                } else {
+                    metadataCache.remove(url)
+                    null
+                }
             } else {
                 null
             }
         } ?: return null
-        return NguonCParser.parseDetailResponse(cachedBody)
+        return parseCachedDetail(cachedEntry)
     }
 
     fun clearCache() {
         synchronized(cacheLock) {
             metadataCache.clear()
         }
+        synchronized(externalMetaCacheLock) {
+            externalMetaCache.clear()
+        }
+    }
+
+    fun close() {
+        synchronized(inFlightLock) {
+            inFlightRequests.clear()
+            inFlightExternalMeta.clear()
+            ioScope.cancel()
+        }
+        clearCache()
     }
 
     /**
      * Enriches film details with cast avatars, localized actor names, character role names,
      * and audience rating (0..10 scale) from TMDB (with Cinemeta IMDb rating fallback).
+     * Memoizes resolved [NguonCParser.ExternalMeta] and deduplicates concurrent requests.
      * Never throws; returns empty metadata if external APIs are unreachable.
      */
     suspend fun fetchExternalMeta(
         detail: NguonCMovieDetail,
         isSeries: Boolean,
+        preparsed: NguonCParser.PreparsedDetail? = null,
     ): NguonCParser.ExternalMeta {
+        val slugKey = detail.slug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        val cacheKey = if (slugKey != null) "$slugKey|$isSeries|${detail.tmdb?.id ?: 0}|${detail.imdb?.id.orEmpty()}" else null
+
+        if (cacheKey != null) {
+            val now = System.currentTimeMillis()
+            synchronized(externalMetaCacheLock) {
+                val hit = externalMetaCache[cacheKey]
+                if (hit != null) {
+                    if (now < hit.expiresAtMs) return hit.meta
+                    externalMetaCache.remove(cacheKey)
+                }
+            }
+        }
+
         return try {
-            resolveExternalMetaInternal(detail, isSeries)
+            if (cacheKey == null) {
+                resolveExternalMetaInternal(detail, isSeries, preparsed)
+            } else {
+                var cachedHit: NguonCParser.ExternalMeta? = null
+                val deferred: Deferred<NguonCParser.ExternalMeta>? = synchronized(inFlightLock) {
+                    val now = System.currentTimeMillis()
+                    synchronized(externalMetaCacheLock) {
+                        val hit = externalMetaCache[cacheKey]
+                        if (hit != null && now < hit.expiresAtMs) {
+                            cachedHit = hit.meta
+                            return@synchronized null
+                        }
+                    }
+                    inFlightExternalMeta[cacheKey] ?: run {
+                        lateinit var created: Deferred<NguonCParser.ExternalMeta>
+                        created = ensureIoScope().async {
+                            try {
+                                val resolved = resolveExternalMetaInternal(detail, isSeries, preparsed)
+                                synchronized(externalMetaCacheLock) {
+                                    externalMetaCache[cacheKey] = ExternalMetaCacheEntry(
+                                        meta = resolved,
+                                        expiresAtMs = System.currentTimeMillis() + EXTERNAL_META_CACHE_TTL_MS,
+                                    )
+                                }
+                                resolved
+                            } finally {
+                                synchronized(inFlightLock) {
+                                    inFlightExternalMeta.remove(cacheKey, created)
+                                }
+                            }
+                        }
+                        inFlightExternalMeta[cacheKey] = created
+                        created
+                    }
+                }
+                cachedHit ?: deferred?.await() ?: NguonCParser.ExternalMeta()
+            }
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logError(e)
             NguonCParser.ExternalMeta()
         }
     }
@@ -200,6 +330,7 @@ class NguonCApi(
     private suspend fun resolveExternalMetaInternal(
         detail: NguonCMovieDetail,
         isSeries: Boolean,
+        preparsed: NguonCParser.PreparsedDetail? = null,
     ): NguonCParser.ExternalMeta {
         val preferredType = if (isSeries) "tv" else "movie"
         val alternateType = if (isSeries) "movie" else "tv"
@@ -283,31 +414,49 @@ class NguonCApi(
         }
 
         val rawCast = extractMergedTmdbCast(mediaVi)
-        // If any top cast member in vi-VN fell back to non-Latin script (Hangul/Hanzi/Kana), fetch en-US credits for clean Romanized names
-        val englishCastById: Map<Int, RawCastEntry> = if (
-            resolvedType != null &&
-            resolvedId != null &&
-            rawCast.any { NguonCParser.needsLatinScriptFallback(it.name) || NguonCParser.needsLatinScriptFallback(it.character) }
-        ) {
-            val mediaEn = fetchTmdbCreditsOnly(resolvedType, resolvedId, "en-US")
-            extractMergedTmdbCast(mediaEn).associateBy { it.personId }
-        } else {
-            emptyMap()
-        }
-
-        val actors = buildTmdbActorsList(rawCast, englishCastById)
-
         val tmdbScore = mediaVi?.voteAverage?.takeIf {
             it in 0.1..10.0 && (mediaVi.voteCount ?: 0) > 0
         }
-        val cinemetaMeta: CinemetaMeta? = if (imdbId != null && (tmdbScore == null || (isSeries && resolvedType != "tv"))) {
-            fetchCinemetaMeta(imdbId, isSeries)
-        } else {
-            null
-        }
-        val finalScore = tmdbScore ?: extractCinemetaImdbScore(cinemetaMeta)
+        val needsEnCast = resolvedType != null &&
+            resolvedId != null &&
+            rawCast.any { NguonCParser.needsLatinScriptFallback(it.name) || NguonCParser.needsLatinScriptFallback(it.character) }
+        val needsEagerCinemeta = imdbId != null && (tmdbScore == null || (isSeries && resolvedType != "tv"))
+        val finalResolvedType = resolvedType
+        val finalResolvedId = resolvedId
+        val finalMediaVi = mediaVi
 
-        val genres = NguonCParser.extractCategories(detail.category)
+        // Execute independent post-mediaVi requests (en-US cast localization, TMDB season episodes,
+        // and Cinemeta score/episode fallback) concurrently instead of waiting sequentially.
+        val (englishCastById, tmdbEpisodesByNumber, eagerCinemeta) = coroutineScope {
+            val enCastDeferred = async {
+                if (needsEnCast) {
+                    val mediaEn = fetchTmdbCreditsOnly(finalResolvedType, finalResolvedId, "en-US")
+                    extractMergedTmdbCast(mediaEn).associateBy { it.personId }
+                } else {
+                    emptyMap()
+                }
+            }
+            val seasonEpisodesDeferred = async {
+                if (finalResolvedType == "tv" && finalResolvedId != null && finalMediaVi != null) {
+                    fetchTvSeasonEpisodesMeta(detail, finalResolvedId, finalMediaVi, expectedYear, preparsed)
+                } else {
+                    emptyMap()
+                }
+            }
+            val cinemetaDeferred = async {
+                if (needsEagerCinemeta) {
+                    fetchCinemetaMeta(imdbId, isSeries)
+                } else {
+                    null
+                }
+            }
+            Triple(enCastDeferred.await(), seasonEpisodesDeferred.await(), cinemetaDeferred.await())
+        }
+
+        val actors = buildTmdbActorsList(rawCast, englishCastById)
+        val finalScore = tmdbScore ?: extractCinemetaImdbScore(eagerCinemeta)
+
+        val genres = preparsed?.genres ?: NguonCParser.extractCategories(detail.category)
             .entries
             .firstOrNull { NguonCParser.foldVietnameseAscii(it.key) == "the loai" }
             ?.value.orEmpty()
@@ -321,17 +470,12 @@ class NguonCApi(
             }
         }
 
-        val tmdbEpisodesByNumber: Map<Int, NguonCParser.EpisodeMeta> = if (resolvedType == "tv" && resolvedId != null && mediaVi != null) {
-            fetchTvSeasonEpisodesMeta(detail, resolvedId, mediaVi, expectedYear)
-        } else {
-            emptyMap()
-        }
         val episodesByNumber: Map<Int, NguonCParser.EpisodeMeta> = if (
             isSeries &&
             imdbId != null &&
             (tmdbEpisodesByNumber.isEmpty() || tmdbEpisodesByNumber.values.none { !it.name.isNullOrBlank() })
         ) {
-            val cm = cinemetaMeta ?: fetchCinemetaMeta(imdbId, isSeries = true)
+            val cm = eagerCinemeta ?: fetchCinemetaMeta(imdbId, isSeries = true)
             mergeCinemetaEpisodesFallback(detail, tmdbEpisodesByNumber, cm)
         } else {
             tmdbEpisodesByNumber
@@ -379,6 +523,7 @@ class NguonCApi(
         tmdbId: Int,
         mediaVi: TmdbMediaResponse,
         expectedYear: Int?,
+        preparsed: NguonCParser.PreparsedDetail? = null,
     ): Map<Int, NguonCParser.EpisodeMeta> {
         val positiveSeasonSummaries = mediaVi.seasons.orEmpty()
             .filter { (it.seasonNumber ?: 0) > 0 }
@@ -394,16 +539,23 @@ class NguonCApi(
             expectedYear = expectedYear,
         )
 
-        val nguonCEpNums = detail.episodes.orEmpty()
-            .flatMap { it.items.orEmpty() }
-            .mapNotNull { item ->
-                NguonCParser.normalizeEpisodeSpec(
-                    item.name?.trim().orEmpty(),
-                    item.slug?.trim().orEmpty(),
-                ).episodeNumber?.takeIf { it > 0 }
-            }
-        val minNguonCEp = nguonCEpNums.minOrNull() ?: 1
-        val maxNguonCEp = nguonCEpNums.maxOrNull() ?: 0
+        val minNguonCEp: Int
+        val maxNguonCEp: Int
+        if (preparsed != null) {
+            minNguonCEp = preparsed.minEpisodeNumber
+            maxNguonCEp = preparsed.maxEpisodeNumber
+        } else {
+            val nguonCEpNums = detail.episodes.orEmpty()
+                .flatMap { it.items.orEmpty() }
+                .mapNotNull { item ->
+                    NguonCParser.normalizeEpisodeSpec(
+                        item.name?.trim().orEmpty(),
+                        item.slug?.trim().orEmpty(),
+                    ).episodeNumber?.takeIf { it > 0 }
+                }
+            minNguonCEp = nguonCEpNums.minOrNull() ?: 1
+            maxNguonCEp = nguonCEpNums.maxOrNull() ?: 0
+        }
 
         val primaryLoaded = fetchTmdbSeasonWithLanguageFallback(tmdbId, targetSeason) ?: return emptyMap()
         val arcStartEp = detectContinuousSeasonArcStartEpisode(
@@ -856,56 +1008,68 @@ class NguonCApi(
         ttlMs: Long,
         timeoutSec: Long = REQUEST_TIMEOUT_SECONDS,
         maxAttempts: Int = MAX_ATTEMPTS,
-    ): String? {
+    ): String? = getJsonEntryCached(url, ttlMs, timeoutSec, maxAttempts)?.body
+
+    private suspend fun getJsonEntryCached(
+        url: String,
+        ttlMs: Long,
+        timeoutSec: Long = REQUEST_TIMEOUT_SECONDS,
+        maxAttempts: Int = MAX_ATTEMPTS,
+    ): CacheEntry? {
         val now = System.currentTimeMillis()
         synchronized(cacheLock) {
             val hit = metadataCache[url]
             if (hit != null) {
                 if (now < hit.expiresAtMs) {
-                    return hit.body
+                    return hit
                 } else {
                     metadataCache.remove(url)
                 }
             }
         }
 
-        val deferred = inFlightMutex.withLock {
-            // Re-check cache after acquiring lock
+        var immediateHit: CacheEntry? = null
+        val deferred: Deferred<CacheEntry?>? = synchronized(inFlightLock) {
+            val recheckNow = System.currentTimeMillis()
             synchronized(cacheLock) {
                 val hit = metadataCache[url]
-                if (hit != null && System.currentTimeMillis() < hit.expiresAtMs) {
-                    return@withLock null
+                if (hit != null && recheckNow < hit.expiresAtMs) {
+                    immediateHit = hit
+                    return@synchronized null
                 }
             }
-            inFlightRequests[url] ?: ioScope.async {
-                try {
-                    fetchWithSingleRetry(url, timeoutSec, maxAttempts)
-                } finally {
-                    inFlightMutex.withLock {
-                        inFlightRequests.remove(url)
+            inFlightRequests[url] ?: run {
+                lateinit var created: Deferred<CacheEntry?>
+                created = ensureIoScope().async {
+                    try {
+                        val fetched = fetchWithSingleRetry(url, timeoutSec, maxAttempts)
+                        if (fetched != null) {
+                            val entry = CacheEntry(
+                                body = fetched,
+                                expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
+                            )
+                            if (ttlMs > 0L) {
+                                synchronized(cacheLock) {
+                                    metadataCache[url] = entry
+                                }
+                            }
+                            entry
+                        } else {
+                            null
+                        }
+                    } finally {
+                        synchronized(inFlightLock) {
+                            inFlightRequests.remove(url, created)
+                        }
                     }
                 }
-            }.also { created ->
                 inFlightRequests[url] = created
+                created
             }
         }
 
-        if (deferred == null) {
-            synchronized(cacheLock) {
-                return metadataCache[url]?.body
-            }
-        }
-
-        val fetched = deferred.await() ?: return null
-        if (ttlMs > 0L) {
-            synchronized(cacheLock) {
-                metadataCache[url] = CacheEntry(
-                    body = fetched,
-                    expiresAtMs = System.currentTimeMillis() + ttlMs,
-                )
-            }
-        }
-        return fetched
+        immediateHit?.let { return it }
+        return deferred?.await()
     }
 
     private suspend fun fetchWithSingleRetry(
@@ -914,19 +1078,13 @@ class NguonCApi(
         maxAttempts: Int = MAX_ATTEMPTS,
     ): String? {
         val isExternalApi = !url.startsWith(apiBaseUrl, ignoreCase = true)
-        val headers = buildMap {
-            put("Accept", "application/json")
-            put("User-Agent", USER_AGENT)
-            if (!isExternalApi) {
-                put("Referer", "$siteUrl/")
-            }
-        }
+        val headers = if (isExternalApi) externalApiHeaders else nguonCHeaders
 
         var attempt = 0
         while (attempt < maxAttempts) {
             attempt++
             try {
-                val result = performGet(url, headers, timeoutSec)
+                val result = performGet(url, headers, timeoutSec, allowDiskCache = isExternalApi)
                 when (result.code) {
                     200 -> {
                         val text = result.body.trim()
@@ -956,6 +1114,7 @@ class NguonCApi(
         url: String,
         headers: Map<String, String>,
         timeoutSec: Long,
+        allowDiskCache: Boolean = false,
     ): HttpResult {
         val custom = httpFetcher
         if (custom != null) {
@@ -964,6 +1123,8 @@ class NguonCApi(
         val response = app.get(
             url = url,
             headers = headers,
+            cacheTime = if (allowDiskCache) 30 else 0,
+            cacheUnit = TimeUnit.MINUTES,
             timeout = timeoutSec,
         )
         return HttpResult(code = response.code, body = response.text)
@@ -972,14 +1133,16 @@ class NguonCApi(
     companion object {
         const val DEFAULT_SITE_URL = "https://phim.nguonc.com"
         const val DEFAULT_API_BASE_URL = "https://phim.nguonc.com/api"
-        const val USER_AGENT =
+        val USER_AGENT: String = CLOUDSTREAM_USER_AGENT.ifBlank {
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        }
 
         private const val REQUEST_TIMEOUT_SECONDS = 15L
         private const val EXTERNAL_META_TIMEOUT_SECONDS = 6L
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 450L
         private const val MAX_CACHE_ENTRIES = 300
+        private const val MAX_EXTERNAL_META_CACHE_ENTRIES = 96
         private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
         private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L

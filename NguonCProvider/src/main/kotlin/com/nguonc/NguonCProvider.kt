@@ -9,16 +9,18 @@ import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.nguonc.NguonCParser.mapDistinctSearchResponses
 import com.nguonc.NguonCParser.toLoadResponse
-import com.nguonc.NguonCParser.toSearchResponse
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.Locale
 
 /**
  * Direct Cloudstream Provider for Nguồn C (https://phim.nguonc.com).
@@ -75,9 +77,11 @@ class NguonCProvider(
     ): HomePageResponse {
         val safePage = page.coerceAtLeast(1)
         val response = api.getFilmsByEndpointPath(request.data, safePage)
-        val mapped = response?.items.orEmpty()
-            .distinctBy { it.slug }
-            .mapNotNull { toSearchResponse(it, fromSearch = false, catalogPath = request.data) }
+        val mapped = mapDistinctSearchResponses(
+            items = response?.items,
+            fromSearch = false,
+            catalogPath = request.data,
+        )
 
         val hasNext = NguonCParser.hasNextPage(
             paginate = response?.paginate,
@@ -101,17 +105,19 @@ class NguonCProvider(
 
     override suspend fun search(query: String): List<SearchResponse> {
         val response = api.searchFilms(query, page = 1) ?: return emptyList()
-        return response.items.orEmpty()
-            .distinctBy { it.slug }
-            .mapNotNull { toSearchResponse(it, fromSearch = true) }
+        return mapDistinctSearchResponses(
+            items = response.items,
+            fromSearch = true,
+        )
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
         val safePage = page.coerceAtLeast(1)
         val response = api.searchFilms(query, page = safePage)
-        val mapped = response?.items.orEmpty()
-            .distinctBy { it.slug }
-            .mapNotNull { toSearchResponse(it, fromSearch = true) }
+        val mapped = mapDistinctSearchResponses(
+            items = response?.items,
+            fromSearch = true,
+        )
 
         val hasNext = NguonCParser.hasNextPage(
             paginate = response?.paginate,
@@ -123,9 +129,9 @@ class NguonCProvider(
 
     override suspend fun load(url: String): LoadResponse? {
         val detail = api.getFilmDetail(url)?.movie ?: return null
-        val isSeries = NguonCParser.detectIsSeries(detail)
-        val externalMeta = api.fetchExternalMeta(detail, isSeries)
-        return toLoadResponse(detail, externalMeta)
+        val preparsed = NguonCParser.preparseDetail(detail)
+        val externalMeta = api.fetchExternalMeta(detail, preparsed.isSeries, preparsed)
+        return toLoadResponse(detail, externalMeta, preparsed)
     }
 
     override suspend fun loadLinks(
@@ -135,8 +141,40 @@ class NguonCProvider(
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val payload = NguonCParser.parseLinkPayload(data) ?: return false
-        val orderedSources = NguonCParser.sortServerSourcesByPriority(payload.sources)
+        val orderedSources = deduplicateSourcesPreservingPriority(
+            NguonCParser.sortServerSourcesByPriority(payload.sources)
+        )
         if (orderedSources.isEmpty()) return false
+
+        // Fast path for single-source payloads (standard per-server Episode tabs & single-server Movies):
+        // avoids spawning extra child coroutines while still guarding against duplicate emissions.
+        if (orderedSources.size == 1) {
+            val emittedSubUrls = HashSet<String>()
+            val emittedLinkUrls = HashSet<String>()
+            return try {
+                resolver.resolveSourceAndEmit(
+                    providerName = name,
+                    movieSlug = payload.movieSlug,
+                    qualityHint = payload.quality,
+                    source = orderedSources[0],
+                    subtitleCallback = { sub ->
+                        if (sub.url.isNotBlank() && emittedSubUrls.add(sub.url)) {
+                            subtitleCallback(sub)
+                        }
+                    },
+                    callback = { link ->
+                        if (link.url.isNotBlank() && emittedLinkUrls.add(link.url)) {
+                            callback(link)
+                        }
+                    },
+                ) && emittedLinkUrls.isNotEmpty()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                logError(e)
+                false
+            }
+        }
 
         data class SourceResolution(
             val succeeded: Boolean,
@@ -144,42 +182,71 @@ class NguonCProvider(
             val links: List<ExtractorLink>,
         )
 
-        // Resolve all servers concurrently, then emit in deterministic priority order:
-        // Lồng tiếng -> Thuyết minh -> Phụ đề (Vietsub) -> other servers.
-        // Each server runs isolated so one broken mirror never breaks playback on healthy mirrors.
-        val resolutions = coroutineScope {
-            orderedSources.map { source ->
-                async {
-                    val localSubs = mutableListOf<SubtitleFile>()
-                    val localLinks = mutableListOf<ExtractorLink>()
-                    val ok = try {
-                        resolver.resolveSourceAndEmit(
-                            providerName = name,
-                            movieSlug = payload.movieSlug,
-                            qualityHint = payload.quality,
-                            source = source,
-                            subtitleCallback = { synchronized(localSubs) { localSubs.add(it) } },
-                            callback = { synchronized(localLinks) { localLinks.add(it) } },
-                        )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                        false
-                    }
-                    SourceResolution(ok && localLinks.isNotEmpty(), localSubs, localLinks)
+        // Resolve multiple servers concurrently with bounded concurrency using Cloudstream's non-blocking `amap`,
+        // then emit in deterministic priority order: Lồng tiếng -> Thuyết minh -> Phụ đề -> other servers.
+        val concurrencyGate = Semaphore(MAX_CONCURRENT_LINK_RESOLUTIONS)
+        val resolutions = orderedSources.amap { source ->
+            concurrencyGate.withPermit {
+                val localSubs = ArrayList<SubtitleFile>(2)
+                val localLinks = ArrayList<ExtractorLink>(2)
+                val ok = try {
+                    resolver.resolveSourceAndEmit(
+                        providerName = name,
+                        movieSlug = payload.movieSlug,
+                        qualityHint = payload.quality,
+                        source = source,
+                        subtitleCallback = { synchronized(localSubs) { localSubs.add(it) } },
+                        callback = { synchronized(localLinks) { localLinks.add(it) } },
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    logError(e)
+                    false
                 }
-            }.awaitAll()
+                SourceResolution(ok && localLinks.isNotEmpty(), localSubs, localLinks)
+            }
         }
 
         var emittedAny = false
+        val emittedSubUrls = HashSet<String>()
+        val emittedLinkUrls = HashSet<String>()
         for (res in resolutions) {
             if (res.succeeded) {
-                emittedAny = true
-                res.subtitles.forEach(subtitleCallback)
-                res.links.forEach(callback)
+                for (sub in res.subtitles) {
+                    if (sub.url.isNotBlank() && emittedSubUrls.add(sub.url)) {
+                        subtitleCallback(sub)
+                    }
+                }
+                for (link in res.links) {
+                    if (link.url.isNotBlank() && emittedLinkUrls.add(link.url)) {
+                        emittedAny = true
+                        callback(link)
+                    }
+                }
             }
         }
 
         return emittedAny
+    }
+
+    private fun deduplicateSourcesPreservingPriority(sources: List<NguonCServerSource>): List<NguonCServerSource> {
+        if (sources.size <= 1) return sources
+        val seenKeys = HashSet<String>(sources.size * 2)
+        val unique = ArrayList<NguonCServerSource>(sources.size)
+        for (src in sources) {
+            val embedNorm = src.embed?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val m3u8Norm = src.m3u8?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (embedNorm.isEmpty() && m3u8Norm.isEmpty()) continue
+            val key = "$embedNorm|$m3u8Norm"
+            if (seenKeys.add(key)) {
+                unique.add(src)
+            }
+        }
+        return unique
+    }
+
+    companion object {
+        private const val MAX_CONCURRENT_LINK_RESOLUTIONS = 4
     }
 }
