@@ -169,10 +169,9 @@ class KKPhimIntegrationTest {
     }
 
     @Test
-    fun `test live KKPhim search pagination original title display and multi-source poster proxy coexistence`() = runBlocking {
+    fun `test live KKPhim search pagination original title display and poster proxy`() = runBlocking {
         val sharedApi = createLiveEnrichmentApi()
         val kkProvider = createLiveKKPhimProvider(sharedApi)
-        val nguonCProvider = NguonCProvider(api = sharedApi)
 
         val s1 = kkProvider.search("conan", 1)
         assertTrue("KKPhim search 'conan' page 1 must have results", s1.items.isNotEmpty())
@@ -192,30 +191,21 @@ class KKPhimIntegrationTest {
             lightyearHits.any { it.name.contains("Lightyear", ignoreCase = true) },
         )
 
-        // Verify simultaneous /poster rendering for BOTH KKPhim AND Nguồn C without cache/adapter collision
+        // Verify /poster rendering for KKPhim (src=kkphim)
         val kkPosterUrl = s1.items.first().posterUrl!!
-        val ncHome = nguonCProvider.getMainPage(1, MainPageRequest("Phim bộ", "films/danh-sach/phim-bo", false))
-        val ncPosterUrl = ncHome.items.first().list.first().posterUrl!!
-
-        assertFalse("NguonC poster URL must keep legacy no-src format", ncPosterUrl.contains("src="))
         assertTrue("KKPhim poster URL must tag src=kkphim", kkPosterUrl.contains("src=kkphim"))
 
-        val (kkBytes, ncBytes) = listOf(kkPosterUrl, ncPosterUrl).map { pUrl ->
-            async(kotlinx.coroutines.Dispatchers.IO) {
-                okHttpClient.newCall(Request.Builder().url(pUrl).get().build()).execute().use { resp ->
-                    assertEquals("Poster proxy HTTP 200 for $pUrl", 200, resp.code)
-                    val badges = resp.header("X-NguonC-Badges").orEmpty()
-                        .split('|')
-                        .filter { it.isNotBlank() }
-                        .map { URLDecoder.decode(it, "UTF-8") }
-                    assertTrue("Rendered poster must carry valid audio/episode badges ($pUrl -> $badges)", badges.isNotEmpty())
-                    resp.body.bytes()
-                }
-            }
-        }.awaitAll()
+        val kkBytes = okHttpClient.newCall(Request.Builder().url(kkPosterUrl).get().build()).execute().use { resp ->
+            assertEquals("Poster proxy HTTP 200 for $kkPosterUrl", 200, resp.code)
+            val badges = resp.header("X-NguonC-Badges").orEmpty()
+                .split('|')
+                .filter { it.isNotBlank() }
+                .map { URLDecoder.decode(it, "UTF-8") }
+            assertTrue("Rendered poster must carry valid audio/episode badges ($kkPosterUrl -> $badges)", badges.isNotEmpty())
+            resp.body.bytes()
+        }
 
         assertTrue("KKPhim badged poster PNG must be > 1KB", kkBytes.size > 1024)
-        assertTrue("NguonC badged poster PNG must be > 1KB", ncBytes.size > 1024)
     }
 
     @Test

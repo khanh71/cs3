@@ -1,10 +1,34 @@
 [
     {
-        "iconUrl": "https://img.nguonc.com/images/img-6f4dad12be11077f1fd5ff0bc0c4f8d72b9708c882e65dc1bdbad6bac79e1455.png",
-        "fileHash": "sha256-871e18efe5db6544afd52faa0c4f86e27be576f6ca5bc97400dc48273ef62af9",
+        "iconUrl": "https://kkphim1.com/uploads/favicon-Kgmpf3nB.png",
+        "fileHash": "sha256-6fd1e3b18b728764da4b5ffba34eda8fc244b7fb367caabb66c925ef81597938",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/khanh71/cs3",
-        "fileSize": 287198,
+        "fileSize": 280343,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "KKPhim Extension"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime",
+            "AnimeMovie",
+            "AsianDrama"
+        ],
+        "version": 1,
+        "internalName": "KKPhimProvider",
+        "description": "Xem phim Vietsub, Thuy\u1ebft minh, L\u1ed3ng ti\u1ebfng ch\u1ea5t l\u01b0\u1ee3ng cao t\u1eeb KKPhim (kkphim1.com)",
+        "url": "https://raw.githubusercontent.com/khanh71/cs3/builds/KKPhimProvider.cs3",
+        "name": "KKPhimProvider"
+    },
+    {
+        "iconUrl": "https://img.nguonc.com/images/img-6f4dad12be11077f1fd5ff0bc0c4f8d72b9708c882e65dc1bdbad6bac79e1455.png",
+        "fileHash": "sha256-2d06e9e6f898b09204cf3bf0bfe5658a25264de6ba1c9681c59da77e0d372d5a",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/khanh71/cs3",
+        "fileSize": 238656,
         "status": 1,
         "language": "vi",
         "authors": [
@@ -17,9 +41,9 @@
             "AnimeMovie",
             "AsianDrama"
         ],
-        "version": 12,
+        "version": 11,
         "internalName": "NguonCProvider",
-        "description": "Xem phim Vietsub, Thuy\u1ebft minh, L\u1ed3ng ti\u1ebfng ch\u1ea5t l\u01b0\u1ee3ng cao t\u1eeb Ngu\u1ed3n C & KKPhim",
+        "description": "Xem phim Vietsub, Thuy\u1ebft minh, L\u1ed3ng ti\u1ebfng ch\u1ea5t l\u01b0\u1ee3ng cao t\u1eeb Ngu\u1ed3n C (phim.nguonc.com)",
         "url": "https://raw.githubusercontent.com/khanh71/cs3/builds/NguonCProvider.cs3",
         "name": "NguonCProvider"
     }

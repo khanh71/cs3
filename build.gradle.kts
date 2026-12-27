@@ -45,6 +45,12 @@ subprojects {
     android {
         namespace = "com.nguonc"
 
+        sourceSets {
+            getByName("main") {
+                java.srcDir(rootProject.file("shared/src/main/kotlin"))
+            }
+        }
+
         defaultConfig {
             minSdk = 21
             compileSdkVersion(35)

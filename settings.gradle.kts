@@ -9,4 +9,4 @@ pluginManagement {
 
 rootProject.name = "CloudstreamNguonC"
 
-include("NguonCProvider")
+include("NguonCProvider", "KKPhimProvider")
