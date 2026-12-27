@@ -1777,6 +1777,7 @@ object NguonCParser {
         val searchQuality = parseSearchQuality(item.quality, item.currentEpisode)
         val isSeries = isSeriesFromListItem(item, catalogPath)
 
+        val sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(this.mainUrl)
         val badgedPosterUrl = verticalPoster?.let { rawUrl ->
             LocalHlsProxy.buildPosterUrl(
                 slug = slug,
@@ -1785,6 +1786,7 @@ object NguonCParser {
                 fallbackCurrentEpisode = item.currentEpisode,
                 isSeriesHint = isSeries,
                 catalogPath = catalogPath,
+                sourceId = sourceId,
             )
         }
 

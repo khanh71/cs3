@@ -572,12 +572,21 @@ class NguonCProviderTest {
             NguonCParser.computePosterBadgesFromListItem("Vietsub", "Trailer", isSeries = true).map { it.displayText },
         )
 
-        // 5. Top-right safe viewport & crisp HD upscaling math
+        // 5. Top-right safe viewport & crisp HD upscaling math (including tall 9:16 posters like 338x600 / 369x600)
         val safeBox = LocalHlsProxy.computeTopRightSafeViewport(336, 504)
         assertTrue("Left/Right centerCrop inset must be > 8px on 336x504 poster (got ${safeBox.left})", safeBox.left > 8f)
         assertEquals(336f - safeBox.left, safeBox.right, 0.01f)
-        assertEquals(0f, safeBox.top, 0.01f)
-        assertEquals(504f, safeBox.bottom, 0.01f)
+        assertTrue("Top/Bottom centerCrop inset must protect 2:3 poster on 0.69 card (got ${safeBox.top})", safeBox.top > 0f)
+        assertEquals(504f - safeBox.top, safeBox.bottom, 0.01f)
+
+        val tallSafeBox = LocalHlsProxy.computeTopRightSafeViewport(720, 1278)
+        // On a 0.67 centerCrop card, 720x1278 crops (1278 - 720/0.67)/2 = 101.7px from top
+        val actualCardCropY = (1278f - 720f / 0.67f) * 0.5f
+        val tallMetrics = LocalHlsProxy.computeBadgeLayoutMetrics(720, 1278)
+        assertTrue(
+            "Tall poster safeBox.top (${tallSafeBox.top}) + marginTop (${tallMetrics.marginTop}) must stay well below 0.67 card crop ($actualCardCropY)",
+            tallSafeBox.top + tallMetrics.marginTop >= actualCardCropY + 20f,
+        )
 
         assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(300, 450))
         assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(336, 504))
@@ -637,7 +646,7 @@ class NguonCProviderTest {
             isSeriesHint = true,
             catalogPath = "films/danh-sach/phim-bo",
         )
-        assertTrue("Poster URL must include cache-busting v9 version param", proxyPosterUrl.contains("v=v9&"))
+        assertTrue("Poster URL must include cache-busting v10 version param", proxyPosterUrl.contains("v=v10&"))
         okHttpClient.newCall(Request.Builder().url(proxyPosterUrl).get().build()).execute().use { resp ->
             assertEquals(200, resp.code)
             val bodyBytes = resp.body.bytes()

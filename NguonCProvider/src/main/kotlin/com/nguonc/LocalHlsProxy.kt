@@ -7,16 +7,8 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import com.lagradost.cloudstream3.app
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Semaphore as CoroutineSemaphore
-import kotlinx.coroutines.withTimeoutOrNull
+import com.nguonc.adapter.FilmSourceAdapter
+import com.nguonc.hls.HlsAdFilter
 import okhttp3.Call
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
@@ -73,8 +65,8 @@ object LocalHlsProxy {
     private const val MAX_STORED_PLAYLISTS = 64
     private const val STREAM_BUFFER_BYTES = 32 * 1024
     private const val POSTER_CACHE_TTL_MS = 5 * 60 * 1000L
-    private const val MAX_CACHED_POSTERS = 24
-    private const val POSTER_DETAIL_TIMEOUT_MS = 6_000L
+    private const val MAX_CACHED_POSTERS = 36
+    private const val POSTER_INFLIGHT_WAIT_MS = 10_000L
     private const val PROXY_MAX_WORKER_THREADS = 24
     private const val PROXY_QUEUE_CAPACITY = 256
     // Minimum render width so 1.5x vector badge pills & glyphs are drawn at native FHD/Retina sharpness
@@ -89,9 +81,12 @@ object LocalHlsProxy {
     private const val BASE_SHADOW_OFFSET = 2.5f
     private const val MIN_CRISP_POSTER_WIDTH = 720
     private const val MAX_CRISP_POSTER_WIDTH = 1080
-    // Cloudstream vertical poster CardView display aspect ratio (~110dp x 174dp = 0.632)
+    // Cloudstream vertical poster CardView display aspect ratio range:
+    // - Narrowest card (~110dp x 174dp = 0.632) drives horizontal centerCrop safety (cropX)
+    // - Widest card (~2:3 to 0.690 in 3-col grids) drives vertical centerCrop safety (cropY)
     private const val CLOUDSTREAM_CARD_ASPECT = 0.632f
-    private const val POSTER_RENDER_VERSION = "v9"
+    private const val CLOUDSTREAM_CARD_MAX_ASPECT = 0.690f
+    private const val POSTER_RENDER_VERSION = "v10"
     private val PREFERRED_PORTS = intArrayOf(43829, 43830, 43831, 43832)
 
     private data class CachedPoster(
@@ -108,6 +103,8 @@ object LocalHlsProxy {
 
     @Volatile
     private var boundApi: NguonCApi = NguonCApi()
+    private val registeredAdapters = ConcurrentHashMap<String, FilmSourceAdapter>()
+    private val sourceIdByMainUrl = ConcurrentHashMap<String, String>()
 
     private val posterCacheLock = Any()
     private val posterCache = object : LinkedHashMap<String, CachedPoster>(32, 0.75f, true) {
@@ -116,24 +113,10 @@ object LocalHlsProxy {
         }
     }
     private val inFlightPosters = ConcurrentHashMap<String, InFlightPosterJob>()
-    private val detailFetchSemaphore = CoroutineSemaphore(6)
     // Caps simultaneous 720x1080 ARGB_8888 Bitmap allocations so rapid scrolling never spikes heap > ~12 MB
     private val bitmapRenderSemaphore = Semaphore(4)
     private val boldSansTypeface: Typeface? by lazy {
         runCatching { Typeface.create("sans-serif", Typeface.BOLD) }.getOrNull()
-    }
-
-    @Volatile
-    private var proxyIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    private fun ensureProxyIoScope(): CoroutineScope {
-        val current = proxyIoScope
-        if (current.isActive) return current
-        synchronized(this) {
-            val recheck = proxyIoScope
-            if (recheck.isActive) return recheck
-            return CoroutineScope(SupervisorJob() + Dispatchers.IO).also { proxyIoScope = it }
-        }
     }
 
     fun bindApi(api: NguonCApi) {
@@ -141,6 +124,30 @@ object LocalHlsProxy {
         synchronized(posterCacheLock) {
             posterCache.clear()
         }
+    }
+
+    fun registerAdapter(adapter: FilmSourceAdapter) {
+        val id = adapter.sourceId.trim().lowercase(Locale.ROOT)
+        if (id.isEmpty()) return
+        registeredAdapters[id] = adapter
+        val cleanMainUrl = adapter.siteUrl.trim().trimEnd('/').lowercase(Locale.ROOT)
+        if (cleanMainUrl.isNotEmpty()) {
+            sourceIdByMainUrl[cleanMainUrl] = id
+        }
+    }
+
+    fun unregisterAdapter(sourceId: String) {
+        val id = sourceId.trim().lowercase(Locale.ROOT)
+        val removed = registeredAdapters.remove(id)
+        if (removed != null) {
+            val cleanMainUrl = removed.siteUrl.trim().trimEnd('/').lowercase(Locale.ROOT)
+            sourceIdByMainUrl.remove(cleanMainUrl, id)
+        }
+    }
+
+    fun resolveSourceIdForMainUrl(mainUrl: String?): String? {
+        val clean = mainUrl?.trim()?.trimEnd('/')?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        return sourceIdByMainUrl[clean]
     }
 
     fun start(): Int = runCatching { ensureStarted() }.getOrDefault(-1)
@@ -154,7 +161,6 @@ object LocalHlsProxy {
             runCatching { serverSocket?.close() }
             serverSocket = null
             port = -1
-            runCatching { proxyIoScope.cancel() }
             runCatching { cachedProxyClient?.dispatcher?.cancelAll() }
         }
         playlists.clear()
@@ -177,6 +183,8 @@ object LocalHlsProxy {
         val origin: String,
         val userAgent: String,
         val videoHash: String,
+        val adFilterEnabled: Boolean = false,
+        val proxyDisguisedSegmentsOnly: Boolean = false,
         @Volatile var lastAccessedAtMs: Long = System.currentTimeMillis(),
     ) {
         fun touch() {
@@ -350,6 +358,7 @@ object LocalHlsProxy {
         fallbackCurrentEpisode: String? = null,
         isSeriesHint: Boolean = false,
         catalogPath: String? = null,
+        sourceId: String? = null,
     ): String {
         if (!rawPosterUrl.startsWith("http://", ignoreCase = true) &&
             !rawPosterUrl.startsWith("https://", ignoreCase = true)
@@ -374,6 +383,9 @@ object LocalHlsProxy {
         if (!catalogPath.isNullOrBlank()) {
             sb.append("&c=").append(URLEncoder.encode(catalogPath, "UTF-8"))
         }
+        if (!sourceId.isNullOrBlank()) {
+            sb.append("&src=").append(URLEncoder.encode(sourceId, "UTF-8"))
+        }
         return sb.toString()
     }
 
@@ -383,9 +395,17 @@ object LocalHlsProxy {
         referer: String,
         userAgent: String,
         videoHash: String = "",
+        adFilterEnabled: Boolean = false,
+        proxyDisguisedSegmentsOnly: Boolean = false,
     ): String {
         val localPort = ensureStarted()
         cleanupExpired()
+
+        val filteredM3u8 = if (adFilterEnabled) {
+            HlsAdFilter.filterAds(rawM3u8, basePlaylistUrl)
+        } else {
+            rawM3u8
+        }
 
         val id = java.util.UUID.randomUUID().toString().replace("-", "")
         val baseHttpUrl = basePlaylistUrl.toHttpUrlOrNull()
@@ -398,7 +418,7 @@ object LocalHlsProxy {
         val segments = ArrayList<String>(256)
         var expectVariantStream = false
 
-        val rewritten = rawM3u8.lineSequence().joinToString("\n") { line ->
+        val rewritten = filteredM3u8.lineSequence().joinToString("\n") { line ->
             val trimmed = line.trim()
             when {
                 trimmed.isEmpty() -> line
@@ -434,6 +454,8 @@ object LocalHlsProxy {
                     if (isVariant) {
                         val encUrl = URLEncoder.encode(absUrl, "UTF-8")
                         "http://127.0.0.1:$localPort/sub.m3u8?id=$id&u=$encUrl"
+                    } else if (proxyDisguisedSegmentsOnly && !isDisguisedImageSegmentPath(absUrl)) {
+                        absUrl
                     } else {
                         val segIdx = segments.size
                         segments.add(absUrl)
@@ -450,6 +472,8 @@ object LocalHlsProxy {
             origin = origin,
             userAgent = effectiveUa,
             videoHash = videoHash,
+            adFilterEnabled = adFilterEnabled,
+            proxyDisguisedSegmentsOnly = proxyDisguisedSegmentsOnly,
         )
         return "http://127.0.0.1:$localPort/pl.m3u8?id=$id"
     }
@@ -465,6 +489,17 @@ object LocalHlsProxy {
     private fun isM3u8Path(url: String): Boolean {
         val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
         return clean.endsWith(".m3u8")
+    }
+
+    private fun isDisguisedImageSegmentPath(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+        return clean.endsWith(".png") ||
+            clean.endsWith(".jpg") ||
+            clean.endsWith(".jpeg") ||
+            clean.endsWith(".webp") ||
+            clean.endsWith(".gif") ||
+            clean.endsWith(".bmp") ||
+            clean.endsWith(".ico")
     }
 
     private fun cleanupExpired() {
@@ -703,6 +738,8 @@ object LocalHlsProxy {
                 referer = referer,
                 userAgent = ua,
                 videoHash = videoHash,
+                adFilterEnabled = parent?.adFilterEnabled ?: false,
+                proxyDisguisedSegmentsOnly = parent?.proxyDisguisedSegmentsOnly ?: false,
             )
             val childId = parseQuery(childProxyUrl.substringAfter('?', ""))["id"].orEmpty()
             if (childId.isNotEmpty()) {
@@ -888,7 +925,17 @@ object LocalHlsProxy {
         val fallbackLang = params["l"]
         val fallbackEp = params["e"]
         val catalogPath = params["c"]
-        val cacheKey = "$slug|$targetUrl|${catalogPath.orEmpty()}"
+        val explicitSourceId = params["src"]?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        val targetAdapter: FilmSourceAdapter? = if (explicitSourceId != null) {
+            registeredAdapters[explicitSourceId]
+        } else {
+            null
+        }
+        val cacheKey = if (explicitSourceId != null) {
+            "$explicitSourceId|$slug|$targetUrl|${catalogPath.orEmpty()}"
+        } else {
+            "$slug|$targetUrl|${catalogPath.orEmpty()}"
+        }
 
         val now = System.currentTimeMillis()
         synchronized(posterCacheLock) {
@@ -907,7 +954,7 @@ object LocalHlsProxy {
         val ourJob = InFlightPosterJob()
         val existingJob = inFlightPosters.putIfAbsent(cacheKey, ourJob)
         if (existingJob != null) {
-            runCatching { existingJob.latch.await(POSTER_DETAIL_TIMEOUT_MS + 4_000L, TimeUnit.MILLISECONDS) }
+            runCatching { existingJob.latch.await(POSTER_INFLIGHT_WAIT_MS, TimeUnit.MILLISECONDS) }
             val shared = existingJob.result
             if (shared != null) {
                 writePosterResponse(output, shared.bytes, shared.contentType, shared.badgeHeader, headOnly)
@@ -916,28 +963,23 @@ object LocalHlsProxy {
         }
 
         try {
-            val api = boundApi
-            val immediateCachedMovie = if (slug.isNotBlank()) api.getCachedFilmDetail(slug)?.movie else null
-            // Launch coroutine detail lookup on Dispatchers.IO ONLY when not already in memory cache
-            // (zero nested tasks submitted to LocalHlsProxy.executor -> zero thread-pool starvation/deadlock)
-            val badgesDeferred: Deferred<List<NguonCParser.PosterBadge>>? = if (immediateCachedMovie == null && slug.isNotBlank()) {
-                ensureProxyIoScope().async {
-                    resolvePosterBadgesSuspend(
-                        api = api,
-                        slug = slug,
-                        catalogPath = catalogPath,
-                        fallbackLang = fallbackLang,
-                        fallbackEp = fallbackEp,
-                        isSeriesHint = isSeriesHint,
-                    )
-                }
+            // Resolve badges in 0ms without N+1 /api/film/{slug} HTTP calls:
+            // - Use full detail badges if film detail is already cached in memory
+            // - Otherwise compute immediately from list-level language + current_episode
+            val immediateCachedMovie = when {
+                slug.isBlank() -> null
+                targetAdapter != null -> targetAdapter.getCachedFilmDetail(slug)?.movie
+                else -> boundApi.getCachedFilmDetail(slug)?.movie
+            }
+            val badges = if (immediateCachedMovie != null) {
+                NguonCParser.computePosterBadgesFromDetail(immediateCachedMovie, catalogPath)
             } else {
-                null
+                NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
             }
 
-            val upstreamImage = fetchUpstreamImageBytes(targetUrl)
+            val posterReferer = "${(targetAdapter?.siteUrl ?: NguonCApi.DEFAULT_SITE_URL).trimEnd('/')}/"
+            val upstreamImage = fetchUpstreamImageBytes(targetUrl, posterReferer)
             if (upstreamImage == null) {
-                badgesDeferred?.cancel()
                 writeSimpleResponse(
                     output = output,
                     code = 502,
@@ -947,18 +989,6 @@ object LocalHlsProxy {
                     headOnly = headOnly,
                 )
                 return
-            }
-
-            val badges = when {
-                immediateCachedMovie != null ->
-                    NguonCParser.computePosterBadgesFromDetail(immediateCachedMovie, catalogPath)
-                badgesDeferred != null -> runBlocking {
-                    withTimeoutOrNull(POSTER_DETAIL_TIMEOUT_MS + 250L) {
-                        badgesDeferred.await()
-                    }
-                } ?: NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
-                else ->
-                    NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
             }
 
             val badgeHeader = badges.joinToString("|") { URLEncoder.encode(it.displayText, "UTF-8") }
@@ -990,42 +1020,17 @@ object LocalHlsProxy {
         }
     }
 
-    private suspend fun resolvePosterBadgesSuspend(
-        api: NguonCApi,
-        slug: String,
-        catalogPath: String?,
-        fallbackLang: String?,
-        fallbackEp: String?,
-        isSeriesHint: Boolean,
-    ): List<NguonCParser.PosterBadge> {
-        api.getCachedFilmDetail(slug)?.movie?.let { cachedMovie ->
-            return NguonCParser.computePosterBadgesFromDetail(cachedMovie, catalogPath)
-        }
-
-        val detail = withTimeoutOrNull(POSTER_DETAIL_TIMEOUT_MS) {
-            detailFetchSemaphore.acquire()
-            try {
-                api.getFilmDetail(slug)?.movie
-            } finally {
-                detailFetchSemaphore.release()
-            }
-        }
-
-        return if (detail != null) {
-            NguonCParser.computePosterBadgesFromDetail(detail, catalogPath)
-        } else {
-            NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
-        }
-    }
-
-    private fun fetchUpstreamImageBytes(targetUrl: String): Pair<ByteArray, String>? {
+    private fun fetchUpstreamImageBytes(
+        targetUrl: String,
+        refererUrl: String = "${NguonCApi.DEFAULT_SITE_URL}/",
+    ): Pair<ByteArray, String>? {
         var attempt = 0
         while (attempt < 2) {
             attempt++
             val req = Request.Builder()
                 .url(targetUrl)
                 .header("User-Agent", NguonCApi.USER_AGENT)
-                .header("Referer", "${NguonCApi.DEFAULT_SITE_URL}/")
+                .header("Referer", refererUrl)
                 .get()
                 .build()
             try {
@@ -1065,19 +1070,23 @@ object LocalHlsProxy {
         bitmapWidth: Int,
         bitmapHeight: Int,
         targetCardAspect: Float = CLOUDSTREAM_CARD_ASPECT,
+        maxCardAspect: Float = CLOUDSTREAM_CARD_MAX_ASPECT,
     ): SafeViewport {
         val w = bitmapWidth.toFloat().coerceAtLeast(1f)
         val h = bitmapHeight.toFloat().coerceAtLeast(1f)
         val imgAspect = w / h
 
-        // Compensate for ImageView centerCrop so badges never get clipped at left/right/top/bottom
-        val cropX = if (imgAspect > targetCardAspect) {
-            ((w - h * targetCardAspect) * 0.5f).coerceAtLeast(0f)
+        // Compensate for ImageView centerCrop across both narrow (0.632) and wider 3-col (0.690) cards
+        // so tall posters (e.g. 9:16 / 338x600) never get top-clipped and wide posters never get right-clipped.
+        val minAspect = minOf(targetCardAspect, maxCardAspect)
+        val maxAspect = maxOf(targetCardAspect, maxCardAspect)
+        val cropX = if (imgAspect > minAspect) {
+            ((w - h * minAspect) * 0.5f).coerceAtLeast(0f)
         } else {
             0f
         }
-        val cropY = if (imgAspect < targetCardAspect) {
-            ((h - w / targetCardAspect) * 0.5f).coerceAtLeast(0f)
+        val cropY = if (imgAspect < maxAspect) {
+            ((h - w / maxAspect) * 0.5f).coerceAtLeast(0f)
         } else {
             0f
         }
@@ -1139,8 +1148,8 @@ object LocalHlsProxy {
         val badgeScale = viewportScale * badgeSizeMultiplier
 
         // Inset from visible top-right corner so CardView's rounded corner never clips the top pill
-        val marginRight = kotlin.math.round(16f * viewportScale).coerceAtLeast(8f)
-        val marginTop = kotlin.math.round(16f * viewportScale).coerceAtLeast(8f)
+        val marginRight = kotlin.math.round(22f * viewportScale).coerceAtLeast(10f)
+        val marginTop = kotlin.math.round(20f * viewportScale).coerceAtLeast(10f)
         val gapY = kotlin.math.round(BASE_GAP_Y * badgeScale).coerceAtLeast(6f)
         val padX = kotlin.math.round(BASE_PAD_X * badgeScale).coerceAtLeast(12f)
         val pillHeight = kotlin.math.round(BASE_PILL_HEIGHT * badgeScale).coerceAtLeast(36f)
@@ -1296,19 +1305,19 @@ object LocalHlsProxy {
                 if (currentY + layout.pillHeight > safeBox.top + visibleHeight * 0.85f) break
             }
 
-            // Encode as lossless PNG so colored pills & white glyphs have zero JPEG 4:2:0 chroma blur or ringing
-            val out = ByteArrayOutputStream(128 * 1024)
-            if (workBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
-                val pngBytes = out.toByteArray()
-                if (pngBytes.isNotEmpty()) {
-                    return pngBytes to "image/png"
+            // Encode as JPEG 92 (hardware/SIMD accelerated: ~15-20x faster & ~15x smaller than lossless PNG)
+            val out = ByteArrayOutputStream(96 * 1024)
+            if (workBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                val jpegBytes = out.toByteArray()
+                if (jpegBytes.isNotEmpty()) {
+                    return jpegBytes to "image/jpeg"
                 }
             }
             out.reset()
-            if (!workBitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)) {
+            if (!workBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                 return null
             }
-            out.toByteArray().takeIf { it.isNotEmpty() }?.let { it to "image/jpeg" }
+            out.toByteArray().takeIf { it.isNotEmpty() }?.let { it to "image/png" }
         } catch (_: Throwable) {
             null
         } finally {
