@@ -234,6 +234,8 @@ data class TmdbContentRatingEntry(
 data class TmdbSeasonSummary(
     @JsonProperty("season_number") val seasonNumber: Int? = null,
     @JsonProperty("episode_count") val episodeCount: Int? = null,
+    @JsonProperty("name") val name: String? = null,
+    @JsonProperty("air_date") val airDate: String? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -322,4 +324,17 @@ data class CinemetaResponse(
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class CinemetaMeta(
     @JsonProperty("imdbRating") val imdbRating: String? = null,
+    @JsonProperty("videos") val videos: List<CinemetaVideoItem>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class CinemetaVideoItem(
+    @JsonProperty("season") val season: Int? = null,
+    @JsonProperty("episode") val episode: Int? = null,
+    @JsonProperty("number") val number: Int? = null,
+    @JsonProperty("name") val name: String? = null,
+    @JsonProperty("title") val title: String? = null,
+    @JsonProperty("thumbnail") val thumbnail: String? = null,
+    @JsonProperty("overview") val overview: String? = null,
+    @JsonProperty("released") val released: String? = null,
 )

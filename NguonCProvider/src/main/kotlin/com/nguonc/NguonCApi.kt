@@ -300,7 +300,12 @@ class NguonCApi(
         val tmdbScore = mediaVi?.voteAverage?.takeIf {
             it in 0.1..10.0 && (mediaVi.voteCount ?: 0) > 0
         }
-        val finalScore = tmdbScore ?: fetchCinemetaImdbScore(imdbId, isSeries)
+        val cinemetaMeta: CinemetaMeta? = if (imdbId != null && (tmdbScore == null || (isSeries && resolvedType != "tv"))) {
+            fetchCinemetaMeta(imdbId, isSeries)
+        } else {
+            null
+        }
+        val finalScore = tmdbScore ?: extractCinemetaImdbScore(cinemetaMeta)
 
         val genres = NguonCParser.extractCategories(detail.category)
             .entries
@@ -316,10 +321,20 @@ class NguonCApi(
             }
         }
 
-        val episodesByNumber: Map<Int, NguonCParser.EpisodeMeta> = if (resolvedType == "tv" && resolvedId != null && mediaVi != null) {
-            fetchTvSeasonEpisodesMeta(detail, resolvedId, mediaVi)
+        val tmdbEpisodesByNumber: Map<Int, NguonCParser.EpisodeMeta> = if (resolvedType == "tv" && resolvedId != null && mediaVi != null) {
+            fetchTvSeasonEpisodesMeta(detail, resolvedId, mediaVi, expectedYear)
         } else {
             emptyMap()
+        }
+        val episodesByNumber: Map<Int, NguonCParser.EpisodeMeta> = if (
+            isSeries &&
+            imdbId != null &&
+            (tmdbEpisodesByNumber.isEmpty() || tmdbEpisodesByNumber.values.none { !it.name.isNullOrBlank() })
+        ) {
+            val cm = cinemetaMeta ?: fetchCinemetaMeta(imdbId, isSeries = true)
+            mergeCinemetaEpisodesFallback(detail, tmdbEpisodesByNumber, cm)
+        } else {
+            tmdbEpisodesByNumber
         }
 
         val tmdbDurationMinutes: Int? = when (resolvedType) {
@@ -363,52 +378,72 @@ class NguonCApi(
         detail: NguonCMovieDetail,
         tmdbId: Int,
         mediaVi: TmdbMediaResponse,
+        expectedYear: Int?,
     ): Map<Int, NguonCParser.EpisodeMeta> {
-        val positiveSeasons = mediaVi.seasons.orEmpty()
-            .mapNotNull { it.seasonNumber?.takeIf { s -> s > 0 } }
-            .sorted()
+        val positiveSeasonSummaries = mediaVi.seasons.orEmpty()
+            .filter { (it.seasonNumber ?: 0) > 0 }
+            .sortedBy { it.seasonNumber }
+        val positiveSeasons = positiveSeasonSummaries
+            .mapNotNull { it.seasonNumber }
             .distinct()
-        val inferredSeason = NguonCParser.inferTargetSeasonNumber(detail)
-        val targetSeason = when {
-            positiveSeasons.isEmpty() -> inferredSeason
-            inferredSeason in positiveSeasons -> inferredSeason
-            1 in positiveSeasons -> 1
-            else -> positiveSeasons.first()
-        }
+        val targetSeason = resolveTargetTmdbSeason(
+            detail = detail,
+            mediaVi = mediaVi,
+            positiveSeasonSummaries = positiveSeasonSummaries,
+            positiveSeasons = positiveSeasons,
+            expectedYear = expectedYear,
+        )
 
-        val result = LinkedHashMap<Int, NguonCParser.EpisodeMeta>()
-        val primarySeason = fetchTmdbSeason(tmdbId, targetSeason, "vi-VN") ?: return emptyMap()
-        var highestEpInPrimary = 0
-        for (ep in primarySeason.episodes.orEmpty()) {
-            val epNum = ep.episodeNumber?.takeIf { it > 0 } ?: continue
-            if (epNum > highestEpInPrimary) highestEpInPrimary = epNum
-            result[epNum] = mapTmdbEpisodeItem(ep)
-        }
-
-        // Handle continuous numbering across TMDB seasons (e.g. Nguồn C lists Ep 1..24 continuously while TMDB split S1=1..12, S2=1..12)
-        val maxNguonCEp = detail.episodes.orEmpty()
+        val nguonCEpNums = detail.episodes.orEmpty()
             .flatMap { it.items.orEmpty() }
             .mapNotNull { item ->
                 NguonCParser.normalizeEpisodeSpec(
                     item.name?.trim().orEmpty(),
                     item.slug?.trim().orEmpty(),
-                ).episodeNumber
+                ).episodeNumber?.takeIf { it > 0 }
             }
-            .maxOrNull() ?: 0
+        val minNguonCEp = nguonCEpNums.minOrNull() ?: 1
+        val maxNguonCEp = nguonCEpNums.maxOrNull() ?: 0
 
+        val primaryLoaded = fetchTmdbSeasonWithLanguageFallback(tmdbId, targetSeason) ?: return emptyMap()
+        val arcStartEp = detectContinuousSeasonArcStartEpisode(
+            detail = detail,
+            targetSeason = targetSeason,
+            expectedYear = expectedYear,
+            minNguonCEp = minNguonCEp,
+            maxNguonCEp = maxNguonCEp,
+            rawViEpisodes = primaryLoaded.rawViEpisodes,
+        )
+
+        val result = LinkedHashMap<Int, NguonCParser.EpisodeMeta>()
+        if (arcStartEp > 1) {
+            for ((epNum, meta) in primaryLoaded.mappedByEpNum) {
+                if (epNum >= arcStartEp) {
+                    result[epNum - arcStartEp + 1] = meta
+                }
+            }
+            return result
+        }
+
+        var highestEpInPrimary = 0
+        for ((epNum, meta) in primaryLoaded.mappedByEpNum) {
+            if (epNum > highestEpInPrimary) highestEpInPrimary = epNum
+            result[epNum] = meta
+        }
+
+        // Handle continuous numbering across TMDB seasons (e.g. Nguồn C lists Ep 1..24 continuously while TMDB split S1=1..12, S2=1..12)
         if (targetSeason == 1 && highestEpInPrimary > 0 && maxNguonCEp > highestEpInPrimary) {
             var offset = highestEpInPrimary
             val nextSeasons = positiveSeasons.filter { it > 1 }.take(2)
             for (nextSeasonNum in nextSeasons) {
                 if (offset >= maxNguonCEp) break
-                val nextSeason = fetchTmdbSeason(tmdbId, nextSeasonNum, "vi-VN") ?: break
+                val nextLoaded = fetchTmdbSeasonWithLanguageFallback(tmdbId, nextSeasonNum) ?: break
                 var maxInThis = 0
-                for (ep in nextSeason.episodes.orEmpty()) {
-                    val epNum = ep.episodeNumber?.takeIf { it > 0 } ?: continue
+                for ((epNum, meta) in nextLoaded.mappedByEpNum) {
                     if (epNum > maxInThis) maxInThis = epNum
                     val continuousNum = offset + epNum
                     if (!result.containsKey(continuousNum)) {
-                        result[continuousNum] = mapTmdbEpisodeItem(ep)
+                        result[continuousNum] = meta
                     }
                 }
                 if (maxInThis <= 0) break
@@ -419,24 +454,207 @@ class NguonCApi(
         return result
     }
 
-    private fun mapTmdbEpisodeItem(ep: TmdbEpisodeItem): NguonCParser.EpisodeMeta {
-        val stillUrl = ep.stillPath?.trim()?.takeIf { it.isNotBlank() }?.let { path ->
+    private fun resolveTargetTmdbSeason(
+        detail: NguonCMovieDetail,
+        mediaVi: TmdbMediaResponse,
+        positiveSeasonSummaries: List<TmdbSeasonSummary>,
+        positiveSeasons: List<Int>,
+        expectedYear: Int?,
+    ): Int {
+        val inferredSeason = NguonCParser.inferTargetSeasonNumber(detail)
+        if (positiveSeasons.isEmpty()) return inferredSeason
+        if (NguonCParser.hasExplicitSeasonMarker(detail)) {
+            return when {
+                inferredSeason in positiveSeasons -> inferredSeason
+                1 in positiveSeasons -> 1
+                else -> positiveSeasons.first()
+            }
+        }
+
+        // When title uses an arc subtitle without "Phần N"/"Season N", match multi-season shows by arc name or release year
+        if (positiveSeasonSummaries.size > 1 && expectedYear != null) {
+            val s1Summary = positiveSeasonSummaries.firstOrNull { it.seasonNumber == 1 }
+            val s1Year = NguonCParser.parseYear(s1Summary?.airDate) ?: NguonCParser.parseYear(mediaVi.firstAirDate)
+            if (s1Year != null && expectedYear - s1Year >= 2) {
+                val foldedTitles = listOfNotNull(detail.name, detail.originalName)
+                    .map { NguonCParser.foldVietnameseAscii(it) }
+                    .filter { it.isNotEmpty() }
+                val byNameAndYear = positiveSeasonSummaries.firstOrNull { s ->
+                    val sn = s.seasonNumber ?: 0
+                    val foldedSeasonName = NguonCParser.foldVietnameseAscii(s.name)
+                    sn > 1 &&
+                        foldedSeasonName.length >= 4 &&
+                        !foldedSeasonName.startsWith("season ") &&
+                        !foldedSeasonName.startsWith("mua ") &&
+                        !foldedSeasonName.startsWith("phan ") &&
+                        foldedTitles.any { t -> t.contains(foldedSeasonName) }
+                }
+                if (byNameAndYear?.seasonNumber != null) return byNameAndYear.seasonNumber
+
+                val byExactYear = positiveSeasonSummaries.filter { s ->
+                    (s.seasonNumber ?: 0) > 1 && NguonCParser.parseYear(s.airDate) == expectedYear
+                }
+                if (byExactYear.size == 1 && byExactYear.first().seasonNumber != null) {
+                    return byExactYear.first().seasonNumber!!
+                }
+            }
+        }
+
+        return when {
+            inferredSeason in positiveSeasons -> inferredSeason
+            1 in positiveSeasons -> 1
+            else -> positiveSeasons.first()
+        }
+    }
+
+    private fun detectContinuousSeasonArcStartEpisode(
+        detail: NguonCMovieDetail,
+        targetSeason: Int,
+        expectedYear: Int?,
+        minNguonCEp: Int,
+        maxNguonCEp: Int,
+        rawViEpisodes: List<TmdbEpisodeItem>,
+    ): Int {
+        if (targetSeason != 1 || expectedYear == null || NguonCParser.hasExplicitSeasonMarker(detail)) return 1
+        val declaredTotal = NguonCParser.parsePositiveInt(detail.totalEpisodes) ?: maxNguonCEp
+        val arcSpan = maxOf(maxNguonCEp, declaredTotal)
+        if (minNguonCEp != 1 || arcSpan !in 1..30 || rawViEpisodes.size < arcSpan + 10) return 1
+
+        val ordered = rawViEpisodes
+            .filter { (it.episodeNumber ?: 0) > 0 }
+            .sortedBy { it.episodeNumber }
+        if (ordered.size < arcSpan + 10) return 1
+
+        val ep1Year = NguonCParser.parseYear(ordered.first().airDate) ?: return 1
+        if (expectedYear - ep1Year < 2) return 1
+
+        val minBreakMs = 60L * 24L * 60L * 60L * 1000L
+        for (idx in 1 until ordered.size) {
+            val prev = ordered[idx - 1]
+            val curr = ordered[idx]
+            val currEpNum = curr.episodeNumber ?: continue
+            val currYear = NguonCParser.parseYear(curr.airDate) ?: continue
+            if (currYear != expectedYear) continue
+            val prevMs = NguonCParser.parseIsoDateToEpochMs(prev.airDate)
+            val currMs = NguonCParser.parseIsoDateToEpochMs(curr.airDate)
+            val hasSeasonBreak = prevMs != null && currMs != null && (currMs - prevMs) >= minBreakMs
+            val remainingCount = ordered.size - idx
+            if (hasSeasonBreak && remainingCount >= maxNguonCEp.coerceAtLeast(1)) {
+                return currEpNum
+            }
+        }
+        return 1
+    }
+
+    private data class LoadedTmdbSeason(
+        val rawViEpisodes: List<TmdbEpisodeItem>,
+        val mappedByEpNum: LinkedHashMap<Int, NguonCParser.EpisodeMeta>,
+    )
+
+    private suspend fun fetchTmdbSeasonWithLanguageFallback(
+        tmdbId: Int,
+        seasonNumber: Int,
+    ): LoadedTmdbSeason? {
+        val viSeason = fetchTmdbSeason(tmdbId, seasonNumber, "vi-VN") ?: return null
+        val viEpisodes = viSeason.episodes.orEmpty()
+
+        val needsEnglishTitles = viEpisodes.any { ep ->
+            val epNum = ep.episodeNumber?.takeIf { it > 0 } ?: return@any false
+            val cleanVi = NguonCParser.normalizeExternalEpisodeTitle(ep.name, epNum)
+            cleanVi == null || NguonCParser.needsLatinScriptFallback(cleanVi)
+        }
+        val enByEpNum: Map<Int, TmdbEpisodeItem> = if (needsEnglishTitles) {
+            fetchTmdbSeason(tmdbId, seasonNumber, "en-US")
+                ?.episodes
+                .orEmpty()
+                .mapNotNull { ep -> ep.episodeNumber?.takeIf { it > 0 }?.let { it to ep } }
+                .toMap()
+        } else {
+            emptyMap()
+        }
+
+        val mapped = LinkedHashMap<Int, NguonCParser.EpisodeMeta>()
+        for (epVi in viEpisodes) {
+            val epNum = epVi.episodeNumber?.takeIf { it > 0 } ?: continue
+            val epEn = enByEpNum[epNum]
+            mapped[epNum] = mapTmdbEpisodeItem(epVi, epEn)
+        }
+        return LoadedTmdbSeason(rawViEpisodes = viEpisodes, mappedByEpNum = mapped)
+    }
+
+    private fun mapTmdbEpisodeItem(
+        epVi: TmdbEpisodeItem,
+        epEn: TmdbEpisodeItem? = null,
+    ): NguonCParser.EpisodeMeta {
+        val epNum = epVi.episodeNumber?.takeIf { it > 0 }
+        val cleanViTitle = NguonCParser.normalizeExternalEpisodeTitle(epVi.name, epNum)
+        val cleanEnTitle = NguonCParser.normalizeExternalEpisodeTitle(epEn?.name, epNum)
+        val resolvedTitle = when {
+            cleanViTitle != null && !NguonCParser.needsLatinScriptFallback(cleanViTitle) -> cleanViTitle
+            cleanEnTitle != null && !NguonCParser.needsLatinScriptFallback(cleanEnTitle) -> cleanEnTitle
+            else -> null
+        }
+
+        val stillPath = epVi.stillPath?.trim()?.takeIf { it.isNotBlank() }
+            ?: epEn?.stillPath?.trim()?.takeIf { it.isNotBlank() }
+        val stillUrl = stillPath?.let { path ->
             if (path.startsWith("http", ignoreCase = true)) {
                 path
             } else {
                 "$TMDB_EPISODE_STILL_BASE_URL/${path.trimStart('/')}"
             }
         }
-        val epScore = ep.voteAverage?.takeIf {
-            it in 0.1..10.0 && (ep.voteCount ?: 0) > 0
+        val epScore = epVi.voteAverage?.takeIf {
+            it in 0.1..10.0 && (epVi.voteCount ?: 0) > 0
         }
         return NguonCParser.EpisodeMeta(
+            name = resolvedTitle,
             posterUrl = stillUrl,
-            description = NguonCParser.cleanHtmlDescription(ep.overview),
+            description = NguonCParser.cleanHtmlDescription(epVi.overview),
             scoreOutOf10 = epScore,
-            airDateEpochMs = NguonCParser.parseIsoDateToEpochMs(ep.airDate),
-            runTimeMinutes = ep.runtime?.takeIf { it in 1..300 },
+            airDateEpochMs = NguonCParser.parseIsoDateToEpochMs(epVi.airDate),
+            runTimeMinutes = epVi.runtime?.takeIf { it in 1..300 }
+                ?: epEn?.runtime?.takeIf { it in 1..300 },
         )
+    }
+
+    private fun mergeCinemetaEpisodesFallback(
+        detail: NguonCMovieDetail,
+        baseEpisodes: Map<Int, NguonCParser.EpisodeMeta>,
+        cinemetaMeta: CinemetaMeta?,
+    ): Map<Int, NguonCParser.EpisodeMeta> {
+        val videos = cinemetaMeta?.videos?.takeIf { it.isNotEmpty() } ?: return baseEpisodes
+        val targetSeason = NguonCParser.inferTargetSeasonNumber(detail)
+        val seasonVideos = videos.filter { (it.season ?: 1) == targetSeason }
+            .ifEmpty { videos.filter { (it.season ?: 0) > 0 } }
+        if (seasonVideos.isEmpty()) return baseEpisodes
+
+        val merged = LinkedHashMap<Int, NguonCParser.EpisodeMeta>(baseEpisodes)
+        for (v in seasonVideos) {
+            val epNum = (v.episode ?: v.number)?.takeIf { it > 0 } ?: continue
+            val rawTitle = v.name?.trim()?.takeIf { it.isNotBlank() }
+                ?: v.title?.trim()?.takeIf { it.isNotBlank() }
+            val cleanTitle = NguonCParser.normalizeExternalEpisodeTitle(rawTitle, epNum)
+                ?.takeIf { !NguonCParser.needsLatinScriptFallback(it) }
+            val thumb = v.thumbnail?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
+            val airMs = NguonCParser.parseIsoDateToEpochMs(v.released)
+            val existing = merged[epNum]
+            if (existing == null) {
+                merged[epNum] = NguonCParser.EpisodeMeta(
+                    name = cleanTitle,
+                    posterUrl = thumb,
+                    description = NguonCParser.cleanHtmlDescription(v.overview),
+                    airDateEpochMs = airMs,
+                )
+            } else if (existing.name.isNullOrBlank() && cleanTitle != null) {
+                merged[epNum] = existing.copy(
+                    name = cleanTitle,
+                    posterUrl = existing.posterUrl ?: thumb,
+                    airDateEpochMs = existing.airDateEpochMs ?: airMs,
+                )
+            }
+        }
+        return merged
     }
 
     private suspend fun fetchTmdbSeason(
@@ -590,17 +808,20 @@ class NguonCApi(
         return TmdbMediaResponse(id = tmdbId, credits = credits)
     }
 
-    private suspend fun fetchCinemetaImdbScore(
+    private suspend fun fetchCinemetaMeta(
         imdbId: String?,
         isSeries: Boolean,
-    ): Double? {
+    ): CinemetaMeta? {
         if (imdbId.isNullOrBlank()) return null
         val typePath = if (isSeries) "series" else "movie"
         val url = "$CINEMETA_BASE_URL/meta/$typePath/$imdbId.json"
         val body = getJsonCached(url, EXTERNAL_META_CACHE_TTL_MS, EXTERNAL_META_TIMEOUT_SECONDS, maxAttempts = 1)
             ?: return null
-        val parsed = runCatching { NguonCParser.mapper.readValue<CinemetaResponse>(body) }.getOrNull()
-        return parsed?.meta?.imdbRating?.trim()?.toDoubleOrNull()?.takeIf { it in 0.1..10.0 }
+        return runCatching { NguonCParser.mapper.readValue<CinemetaResponse>(body) }.getOrNull()?.meta
+    }
+
+    private fun extractCinemetaImdbScore(meta: CinemetaMeta?): Double? {
+        return meta?.imdbRating?.trim()?.toDoubleOrNull()?.takeIf { it in 0.1..10.0 }
     }
 
     private fun isPlausibleTmdbMatch(

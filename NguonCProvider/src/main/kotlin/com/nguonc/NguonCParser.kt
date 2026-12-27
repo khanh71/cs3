@@ -73,6 +73,41 @@ object NguonCParser {
         Regex("""^(?:(?:tập|tap|ep|episode)\.?\s*#?\s*)?0*(\d+)\s*[-–:]?\s*(?:phần|phan|part)\s*0*(\d+)$""", RegexOption.IGNORE_CASE)
     private val TITLED_EPISODE_REGEX =
         Regex("""^(?:tập|tap|ep|episode)\.?\s*#?\s*0*(\d+)\s*[:\-–]\s*(.+)$""", RegexOption.IGNORE_CASE)
+    private val SPLIT_PART_DISPLAY_REGEX =
+        Regex("""^Phần\s+(?:\d+|[A-D])$""", RegexOption.IGNORE_CASE)
+    private val EXTERNAL_EP_LEADING_LABEL_REGEX =
+        Regex("""^(?:tập|tap|ep|eps|episode|épisode|chương|chuong|chapter|capítulo|capitulo|folge|episodio|bölüm|bolum|серия|эпизод)\.?\s*#?\s*0*(\d+)\s*[:\-–—.]+\s*(.+)$""", RegexOption.IGNORE_CASE)
+    private val EXTERNAL_EP_LEADING_NUM_DOT_REGEX =
+        Regex("""^#?\s*0*(\d+)\s*[:.]\s*(.+)$""")
+    private val EXTERNAL_GENERIC_BARE_NUM_REGEX =
+        Regex("""^(?:#|no\.?\s*)?0*\d+(?:\.\d+)?$""", RegexOption.IGNORE_CASE)
+    private val EXTERNAL_GENERIC_SXXEXX_REGEX =
+        Regex("""^(?:s0*\d+\s*e0*\d+|0*\d+x0*\d+)$""", RegexOption.IGNORE_CASE)
+    private val EXTERNAL_GENERIC_LATIN_EP_REGEX =
+        Regex("""^(?:(?:season|s|phần|phan|mùa|mua)\s*0*\d+\s*[:,\-–—/]?\s*)?(?:tập|tap|ep|eps|episode|épisode|chương|chuong|chapter|capítulo|capitulo|folge|episodio|bölüm|bolum|серия|эпизод|e)\.?\s*(?:thứ\s*|thu\s*)?#?\s*0*\d+(?:\.\d+)?(?:\s*(?:[-–:(/\[]*\s*(?:end|cuối|cuoi|tập\s*cuối|tap\s*cuoi|final)\s*[\])]*))?$""", RegexOption.IGNORE_CASE)
+    private val EXTERNAL_GENERIC_CJK_EP_REGEX =
+        Regex("""^第\s*[0-9０-９一二三四五六七八九十百千万零〇两]+\s*[集話话回幕章]$""")
+    private val EXTERNAL_GENERIC_KATAKANA_EP_REGEX =
+        Regex("""^エピソード\s*#?\s*[0-9０-９]+$""")
+    private val EXTERNAL_GENERIC_KOREAN_EP_REGEX =
+        Regex("""^(?:제\s*)?[0-9０-９]+\s*[화회부]$""")
+    private val EXTERNAL_GENERIC_THAI_EP_REGEX =
+        Regex("""^ตอน(?:ที่)?\s*[0-9]+$""")
+    private val EXTERNAL_PLACEHOLDER_TITLES = setOf(
+        "tba",
+        "tbd",
+        "n/a",
+        "na",
+        "null",
+        "none",
+        "undefined",
+        "unknown",
+        "untitled",
+        "dang cap nhat",
+        "chua cap nhat",
+        "?",
+        "-",
+    )
     private val NON_GENRE_TAGS = setOf(
         "phim le",
         "phim bo",
@@ -161,6 +196,7 @@ object NguonCParser {
     }
 
     data class EpisodeMeta(
+        val name: String? = null,
         val posterUrl: String? = null,
         val description: String? = null,
         val scoreOutOf10: Double? = null,
@@ -410,6 +446,19 @@ object NguonCParser {
     }
 
     /**
+     * Returns true when Nguồn C metadata explicitly specifies a season number (`tmdb.season`,
+     * title `"Phần 2"` / `"Mùa 2"` / `"Season 2"`, or slug `"-phan-2"`).
+     */
+    fun hasExplicitSeasonMarker(detail: NguonCMovieDetail): Boolean {
+        if (detail.tmdb?.season?.takeIf { it > 0 } != null) return true
+        for (candidate in listOfNotNull(detail.name, detail.originalName)) {
+            if (TITLE_SEASON_REGEX.containsMatchIn(candidate)) return true
+        }
+        if (detail.slug?.let { SLUG_SEASON_REGEX.containsMatchIn(it) } == true) return true
+        return false
+    }
+
+    /**
      * Infers target TMDB season number when `detail.tmdb.season` is absent (e.g. "Phần 2", "Mùa 2", "-phan-2").
      */
     fun inferTargetSeasonNumber(detail: NguonCMovieDetail): Int {
@@ -425,6 +474,85 @@ object NguonCParser {
             }
         }
         return 1
+    }
+
+    /**
+     * Cleans and validates an episode title from external metadata (TMDB / Cinemeta):
+     * - Strips redundant leading `"Tập N:"` / `"Episode N -"` / `"N."` prefixes so Cloudstream's
+     *   native `"${episode}. ${name}"` formatter never renders `"1. Tập 1: ..."` duplication.
+     * - Rejects generic placeholder episode names (`"Tập 1"`, `"Episode 1"`, `"Ep. 01"`, `"S01E01"`,
+     *   `"第1集"`, `"第1話"`, `"제1화"`, `"TBA"`, etc.) so untitled episodes cleanly fall back to
+     *   Cloudstream's default `"Tập 1"`, `"Tập 2"`, ...
+     */
+    fun normalizeExternalEpisodeTitle(
+        rawTitle: String?,
+        episodeNumber: Int? = null,
+    ): String? {
+        var cleaned = Normalizer.normalize(rawTitle?.trim().orEmpty(), Normalizer.Form.NFC)
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
+        if (cleaned.isEmpty()) return null
+
+        EXTERNAL_EP_LEADING_LABEL_REGEX.matchEntire(cleaned)?.let { m ->
+            val prefixEp = m.groupValues[1].toIntOrNull()
+            val remainder = m.groupValues[2].trim()
+            if (remainder.isNotEmpty() && (episodeNumber == null || prefixEp == null || prefixEp == episodeNumber)) {
+                cleaned = remainder
+            }
+        }
+
+        if (episodeNumber != null) {
+            EXTERNAL_EP_LEADING_NUM_DOT_REGEX.matchEntire(cleaned)?.let { m ->
+                val prefixEp = m.groupValues[1].toIntOrNull()
+                val remainder = m.groupValues[2].trim()
+                if (prefixEp == episodeNumber && remainder.isNotEmpty()) {
+                    cleaned = remainder
+                }
+            }
+        }
+
+        val folded = foldVietnameseAscii(cleaned)
+        if (folded.isEmpty() || folded in EXTERNAL_PLACEHOLDER_TITLES) return null
+
+        if (EXTERNAL_GENERIC_BARE_NUM_REGEX.matches(cleaned) ||
+            EXTERNAL_GENERIC_SXXEXX_REGEX.matches(folded) ||
+            EXTERNAL_GENERIC_LATIN_EP_REGEX.matches(cleaned) ||
+            EXTERNAL_GENERIC_LATIN_EP_REGEX.matches(folded) ||
+            EXTERNAL_GENERIC_CJK_EP_REGEX.matches(cleaned) ||
+            EXTERNAL_GENERIC_KATAKANA_EP_REGEX.matches(cleaned) ||
+            EXTERNAL_GENERIC_KOREAN_EP_REGEX.matches(cleaned) ||
+            EXTERNAL_GENERIC_THAI_EP_REGEX.matches(cleaned)
+        ) {
+            return null
+        }
+
+        return cleaned
+    }
+
+    /**
+     * Resolves the final `Episode.name` passed to Cloudstream:
+     * - Standard numbered episodes (`spec.cloudstreamName == null`, which render default `"Tập 1"`, `"Tập 2"`, ...)
+     *   are replaced by the external episode title when available (rendering `"1. <Tên tập>"`).
+     * - Split-part episodes (`"Phần 1"`, `"Phần A"`) append the part suffix to the external title
+     *   (`"<Tên tập> (Phần 1)"`) so multi-part episodes stay distinguishable.
+     * - Non-standard specials (`"OVA 1"`, `"Tập 12.5"`, `"Trailer"`, `"Full"`) keep their canonical label.
+     */
+    fun resolveEpisodeDisplayName(
+        spec: NormalizedEpisodeSpec,
+        externalEpisodeName: String?,
+        isSeries: Boolean,
+    ): String? {
+        val cleanExternal = if (isSeries) {
+            normalizeExternalEpisodeTitle(externalEpisodeName, spec.episodeNumber)
+        } else {
+            null
+        }
+        val baseName = spec.cloudstreamName
+        return when {
+            baseName == null -> cleanExternal
+            cleanExternal != null && SPLIT_PART_DISPLAY_REGEX.matches(baseName) -> "$cleanExternal ($baseName)"
+            else -> baseName
+        }
     }
 
     /**
@@ -1086,7 +1214,17 @@ object NguonCParser {
             val subtitle = m.groupValues[2].trim()
             val subtitleFolded = foldVietnameseAscii(subtitle)
             if (epNum != null) {
-                if (subtitleFolded == "end" || subtitleFolded == "cuoi" || subtitleFolded == "tap cuoi" || subtitleFolded == "final") {
+                val cleanedSubtitle = if (
+                    subtitleFolded == "end" ||
+                    subtitleFolded == "cuoi" ||
+                    subtitleFolded == "tap cuoi" ||
+                    subtitleFolded == "final"
+                ) {
+                    null
+                } else {
+                    normalizeExternalEpisodeTitle(subtitle, epNum)
+                }
+                if (cleanedSubtitle == null) {
                     return NormalizedEpisodeSpec(
                         episodeNumber = epNum,
                         cloudstreamName = null,
@@ -1096,8 +1234,8 @@ object NguonCParser {
                 }
                 return NormalizedEpisodeSpec(
                     episodeNumber = epNum,
-                    cloudstreamName = subtitle,
-                    canonicalLabel = "Tập $epNum: $subtitle",
+                    cloudstreamName = cleanedSubtitle,
+                    canonicalLabel = "Tập $epNum: $cleanedSubtitle",
                     sortWeight = epNum.toDouble(),
                 )
             }
@@ -1679,7 +1817,11 @@ object NguonCParser {
                     url = payloadJson,
                     fix = false,
                     initializer = {
-                        this.name = epEntry.spec.cloudstreamName
+                        this.name = resolveEpisodeDisplayName(
+                            spec = epEntry.spec,
+                            externalEpisodeName = epMeta?.name,
+                            isSeries = isSeries,
+                        )
                         this.episode = epEntry.spec.episodeNumber
                         this.season = section.seasonNumber
                         this.posterUrl = epMeta?.posterUrl ?: fallbackEpisodePoster

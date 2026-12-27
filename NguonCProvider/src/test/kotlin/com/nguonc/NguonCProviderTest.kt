@@ -579,10 +579,22 @@ class NguonCProviderTest {
         assertEquals(0f, safeBox.top, 0.01f)
         assertEquals(504f, safeBox.bottom, 0.01f)
 
-        assertEquals(600 to 900, LocalHlsProxy.computeCrispCanvasDimensions(300, 450))
-        assertEquals(600 to 900, LocalHlsProxy.computeCrispCanvasDimensions(336, 504))
+        assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(300, 450))
+        assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(336, 504))
         assertEquals(720 to 1080, LocalHlsProxy.computeCrispCanvasDimensions(720, 1080))
-        assertEquals(900 to 1350, LocalHlsProxy.computeCrispCanvasDimensions(1200, 1800))
+        assertEquals(1080 to 1620, LocalHlsProxy.computeCrispCanvasDimensions(1200, 1800))
+
+        // Verify 1.5x badge scaling metrics while preserving crisp layout bounds
+        assertEquals(1.5f, LocalHlsProxy.BADGE_SIZE_SCALE, 0.001f)
+        val baseMetrics = LocalHlsProxy.computeBadgeLayoutMetrics(720, 1080, badgeSizeMultiplier = 1.0f)
+        val scaledMetrics = LocalHlsProxy.computeBadgeLayoutMetrics(720, 1080)
+        assertEquals(baseMetrics.baseTextSize * 1.5f, scaledMetrics.baseTextSize, 0.05f)
+        assertEquals(kotlin.math.round(baseMetrics.pillHeight * 1.5f), scaledMetrics.pillHeight, 1.5f)
+        assertEquals(kotlin.math.round(baseMetrics.padX * 1.5f), scaledMetrics.padX, 1.5f)
+        assertTrue(
+            "3 stacked 1.5x badges must fit cleanly in the upper half of a 720x1080 poster",
+            scaledMetrics.marginTop + scaledMetrics.pillHeight * 3f + scaledMetrics.gapY * 2f < 1080f * 0.45f,
+        )
 
         // 6. Gap + SP episode max calculation
         val gapDetail = NguonCMovieDetail(
@@ -625,6 +637,7 @@ class NguonCProviderTest {
             isSeriesHint = true,
             catalogPath = "films/danh-sach/phim-bo",
         )
+        assertTrue("Poster URL must include cache-busting v9 version param", proxyPosterUrl.contains("v=v9&"))
         okHttpClient.newCall(Request.Builder().url(proxyPosterUrl).get().build()).execute().use { resp ->
             assertEquals(200, resp.code)
             val bodyBytes = resp.body.bytes()
@@ -1153,7 +1166,46 @@ class NguonCProviderTest {
             NguonCParser.resolveNormalizedDurationMinutes("540 phút", 45, isSeries = true),
         )
 
-        // 3. Live per-episode metadata verification on Đám Cưới Đom Đóm (https://phim.nguonc.com/phim/dam-cuoi-dom-dom)
+        // 3. External episode title normalization & fallback rules
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("Tập 1", 1))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("Tập 01 (Cuối)", 1))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("Episode 1", 1))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("Ep. 02", 2))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("Season 1 Episode 3", 3))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("S01E04", 4))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("第1集", 1))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("第12話", 12))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("제1화", 1))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("Capítulo 1", 1))
+        assertNull(NguonCParser.normalizeExternalEpisodeTitle("TBA", 1))
+        assertEquals("Màn báo hiếu bất đắc dĩ", NguonCParser.normalizeExternalEpisodeTitle("Màn báo hiếu bất đắc dĩ", 1))
+        assertEquals("Khởi Đầu Mới", NguonCParser.normalizeExternalEpisodeTitle("Tập 01: Khởi Đầu Mới", 1))
+        assertEquals("Pilot", NguonCParser.normalizeExternalEpisodeTitle("Episode 1 - Pilot", 1))
+        assertEquals("Khởi đầu", NguonCParser.normalizeExternalEpisodeTitle("1. Khởi đầu", 1))
+        assertEquals("24 Giờ Sinh Tử", NguonCParser.normalizeExternalEpisodeTitle("24 Giờ Sinh Tử", 3))
+        assertEquals("1 Năm Sau", NguonCParser.normalizeExternalEpisodeTitle("1 Năm Sau", 1))
+
+        val defaultSpec = NguonCParser.normalizeEpisodeSpec("01", "tap-01")
+        assertEquals(
+            "Màn báo hiếu bất đắc dĩ",
+            NguonCParser.resolveEpisodeDisplayName(defaultSpec, "Màn báo hiếu bất đắc dĩ", isSeries = true),
+        )
+        assertNull(
+            "Untitled external 'Episode 1' must leave Episode.name null so Cloudstream renders default 'Tập 1'",
+            NguonCParser.resolveEpisodeDisplayName(defaultSpec, "Episode 1", isSeries = true),
+        )
+        val splitPartSpec = NguonCParser.normalizeEpisodeSpec("Tập 05 Phần 2", "tap-5-phan-2")
+        assertEquals(
+            "Cuộc Chiến Cuối (Phần 2)",
+            NguonCParser.resolveEpisodeDisplayName(splitPartSpec, "Cuộc Chiến Cuối", isSeries = true),
+        )
+        val fracSpec = NguonCParser.normalizeEpisodeSpec("12.5", "tap-12-5")
+        assertEquals(
+            "Tập 12.5",
+            NguonCParser.resolveEpisodeDisplayName(fracSpec, "Tên Tập 12", isSeries = true),
+        )
+
+        // 4. Live per-episode metadata & Vietnamese episode titles on Đám Cưới Đom Đóm
         val damCuoi = provider.load("https://phim.nguonc.com/phim/dam-cuoi-dom-dom") as TvSeriesLoadResponse
         assertEquals("T18", damCuoi.contentRating)
         assertEquals(23, damCuoi.duration)
@@ -1162,6 +1214,8 @@ class NguonCProviderTest {
 
         val ep1 = damCuoi.episodes.first()
         assertEquals(1, ep1.episode)
+        assertEquals("Màn báo hiếu bất đắc dĩ", ep1.name)
+        assertEquals("Đảo Thiên Nữ", damCuoi.episodes[1].name)
         assertNotNull("Episode 1 must have 16:9 TMDB still thumbnail", ep1.posterUrl)
         assertTrue(
             "Episode 1 thumbnail must come from TMDB w500 still_path (got ${ep1.posterUrl})",
@@ -1178,7 +1232,7 @@ class NguonCProviderTest {
         assertEquals(NguonCParser.parseIsoDateToEpochMs("2026-10-09"), ep1.date)
         assertEquals(23, ep1.runTime)
 
-        // 4. Live multi-server episode metadata propagation (Tân Liêu Trai: Thuyết Minh + Phụ Đề both get thumbnails, airDate, score)
+        // 5. Live multi-server episode metadata + en-US title fallback (Tân Liêu Trai: vi-VN 'Episode 1' -> en-US "The Beauty's Head (1)")
         val tanLieuTrai = provider.load("https://phim.nguonc.com/phim/tan-lieu-trai") as TvSeriesLoadResponse
         val tltSeasonNames = tanLieuTrai.seasonNames!!.mapNotNull { it.name }
         assertTrue("Server names must use 'Phụ Đề' instead of 'Vietsub' (got $tltSeasonNames)", tltSeasonNames.contains("Phụ Đề"))
@@ -1186,10 +1240,24 @@ class NguonCProviderTest {
         val ep1AcrossServers = tanLieuTrai.episodes.filter { it.episode == 1 }
         assertTrue(ep1AcrossServers.size >= 2)
         for (serverEp1 in ep1AcrossServers) {
+            assertEquals("The Beauty's Head (1)", serverEp1.name)
             assertNotNull("Every server tab's Episode 1 must have thumbnail", serverEp1.posterUrl)
             assertTrue(serverEp1.posterUrl!!.startsWith("https://image.tmdb.org/t/p/w500/"))
             assertNotNull("Every server tab's Episode 1 must have air date", serverEp1.date)
             assertNotNull("Every server tab's Episode 1 must have episode rating", serverEp1.score)
         }
+
+        // 6. Live untitled-episode series check (Sân Nhà Có Em: external only has generic 'Episode N' -> keeps null for default 'Tập N')
+        val sanNha = provider.load("https://phim.nguonc.com/phim/san-nha-co-em") as TvSeriesLoadResponse
+        assertTrue(
+            "Series with only generic 'Episode N' externally must keep Episode.name == null for default 'Tập N'",
+            sanNha.episodes.filter { it.episode != null }.all { it.name == null },
+        )
+
+        // 7. Live continuous-season arc offset check (Tokyo Revengers: Santen Sensou-hen 2026 -> TMDB S1 Ep 51 'Break Up')
+        val tokyoArc = provider.load("https://phim.nguonc.com/phim/tokyo-revengers-santen-sensou-hen") as TvSeriesLoadResponse
+        val tokyoEp1 = tokyoArc.episodes.first { it.episode == 1 }
+        assertEquals("Break Up", tokyoEp1.name)
+        assertEquals(NguonCParser.parseIsoDateToEpochMs("2026-10-03"), tokyoEp1.date)
     }
 }

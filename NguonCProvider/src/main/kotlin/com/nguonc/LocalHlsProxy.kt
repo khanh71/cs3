@@ -63,13 +63,21 @@ object LocalHlsProxy {
     private const val POSTER_CACHE_TTL_MS = 5 * 60 * 1000L
     private const val MAX_CACHED_POSTERS = 36
     private const val POSTER_DETAIL_TIMEOUT_MS = 6_000L
-    // Minimum render width so vector badge text is drawn at native Retina/FHD sharpness
-    // (eliminates upscaling blur on 180px-336px source thumbnails)
-    private const val MIN_CRISP_POSTER_WIDTH = 600
-    private const val MAX_CRISP_POSTER_WIDTH = 900
+    // Minimum render width so 1.5x vector badge pills & glyphs are drawn at native FHD/Retina sharpness
+    // (eliminates upscaling blur on 180px-336px source thumbnails even on 1440p phones & 4K TVs)
+    internal const val BADGE_SIZE_SCALE = 1.5f
+    private const val BASE_PILL_HEIGHT = 52f
+    private const val BASE_TEXT_SIZE = 33f
+    private const val BASE_MIN_TEXT_SIZE = 21f
+    private const val BASE_PAD_X = 20f
+    private const val BASE_GAP_Y = 9f
+    private const val BASE_BORDER_STROKE = 1.6f
+    private const val BASE_SHADOW_OFFSET = 2.5f
+    private const val MIN_CRISP_POSTER_WIDTH = 720
+    private const val MAX_CRISP_POSTER_WIDTH = 1080
     // Cloudstream vertical poster CardView display aspect ratio (~110dp x 174dp = 0.632)
     private const val CLOUDSTREAM_CARD_ASPECT = 0.632f
-    private const val POSTER_RENDER_VERSION = "v8"
+    private const val POSTER_RENDER_VERSION = "v9"
     private val PREFERRED_PORTS = intArrayOf(43829, 43830, 43831, 43832)
 
     private data class CachedPoster(
@@ -951,6 +959,66 @@ object LocalHlsProxy {
         }
     }
 
+    internal data class BadgeLayoutMetrics(
+        val safeBox: SafeViewport,
+        val scale: Float,
+        val badgeScale: Float,
+        val marginRight: Float,
+        val marginTop: Float,
+        val gapY: Float,
+        val padX: Float,
+        val pillHeight: Float,
+        val cornerRadius: Float,
+        val maxPillWidth: Float,
+        val baseTextSize: Float,
+        val minTextSize: Float,
+        val borderStrokeWidth: Float,
+        val shadowOffset: Float,
+    )
+
+    internal fun computeBadgeLayoutMetrics(
+        targetWidth: Int,
+        targetHeight: Int,
+        badgeSizeMultiplier: Float = BADGE_SIZE_SCALE,
+    ): BadgeLayoutMetrics {
+        val safeBox = computeTopRightSafeViewport(targetWidth, targetHeight)
+        val visibleWidth = safeBox.width.coerceAtLeast(120f)
+        // Reference visible card width = 568px (corresponding to a 600x900 2:3 poster inside 0.632 card)
+        val viewportScale = (visibleWidth / 568f).coerceIn(0.6f, 2.5f)
+        val badgeScale = viewportScale * badgeSizeMultiplier
+
+        // Inset from visible top-right corner so CardView's rounded corner never clips the top pill
+        val marginRight = kotlin.math.round(16f * viewportScale).coerceAtLeast(8f)
+        val marginTop = kotlin.math.round(16f * viewportScale).coerceAtLeast(8f)
+        val gapY = kotlin.math.round(BASE_GAP_Y * badgeScale).coerceAtLeast(6f)
+        val padX = kotlin.math.round(BASE_PAD_X * badgeScale).coerceAtLeast(12f)
+        val pillHeight = kotlin.math.round(BASE_PILL_HEIGHT * badgeScale).coerceAtLeast(36f)
+        val cornerRadius = pillHeight * 0.5f
+        // Wide horizontal budget so 1.5x badges (e.g. "Thuyết minh 120") keep their full 1.5x font size
+        val maxPillWidth = ((visibleWidth - marginRight * 2f) * 0.94f).coerceAtLeast(pillHeight)
+        val baseTextSize = BASE_TEXT_SIZE * badgeScale
+        val minTextSize = BASE_MIN_TEXT_SIZE * badgeScale
+        val borderStrokeWidth = (BASE_BORDER_STROKE * badgeScale).coerceAtLeast(1.5f)
+        val shadowOffset = kotlin.math.round(BASE_SHADOW_OFFSET * badgeScale).coerceAtLeast(1.5f)
+
+        return BadgeLayoutMetrics(
+            safeBox = safeBox,
+            scale = viewportScale,
+            badgeScale = badgeScale,
+            marginRight = marginRight,
+            marginTop = marginTop,
+            gapY = gapY,
+            padX = padX,
+            pillHeight = pillHeight,
+            cornerRadius = cornerRadius,
+            maxPillWidth = maxPillWidth,
+            baseTextSize = baseTextSize,
+            minTextSize = minTextSize,
+            borderStrokeWidth = borderStrokeWidth,
+            shadowOffset = shadowOffset,
+        )
+    }
+
     private fun renderBadgesOntoPoster(
         sourceBytes: ByteArray,
         badges: List<NguonCParser.PosterBadge>,
@@ -968,8 +1036,8 @@ object LocalHlsProxy {
             val srcH = decoded.height
             if (srcW <= 0 || srcH <= 0) return null
 
-            // Upscale low-resolution thumbnails (e.g. 200x300 or 336x504) to at least 600px width BEFORE
-            // drawing vector pills and typography so badge edges and text render at native screen sharpness.
+            // Upscale low-resolution thumbnails (e.g. 200x300 or 336x504) to at least 720px FHD vertical width
+            // BEFORE drawing 1.5x vector pills and typography so badge edges and glyphs stay razor-sharp.
             val (targetW, targetH) = computeCrispCanvasDimensions(srcW, srcH)
             val created = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
             @Suppress("SENSELESS_COMPARISON")
@@ -985,35 +1053,18 @@ object LocalHlsProxy {
                 bitmapPaint,
             )
 
-            val safeBox = computeTopRightSafeViewport(targetW, targetH)
-            val visibleWidth = safeBox.width.coerceAtLeast(120f)
+            val layout = computeBadgeLayoutMetrics(targetW, targetH)
+            val safeBox = layout.safeBox
             val visibleHeight = safeBox.height.coerceAtLeast(180f)
-
-            // Reference visible card width = 568px (corresponding to a 600x900 2:3 poster inside 0.632 card)
-            val scale = (visibleWidth / 568f).coerceIn(0.6f, 2.5f)
-
-            // Inset from visible top-right corner so CardView's rounded corner never clips the top pill
-            val marginRight = kotlin.math.round(16f * scale)
-            val marginTop = kotlin.math.round(16f * scale)
-            val rightAnchorX = kotlin.math.round(safeBox.right - marginRight)
-            var currentY = kotlin.math.round(safeBox.top + marginTop)
-
-            val gapY = kotlin.math.round(9f * scale)
-            val padX = kotlin.math.round(20f * scale)
-            val pillHeight = kotlin.math.round(52f * scale).coerceAtLeast(24f)
-            val cornerRadius = pillHeight * 0.5f
-            val maxPillWidth = (visibleWidth - marginRight * 2f) * 0.88f
-            // Prominent, clear font size (~5.8% of visible card width -> ~16px on a 274px phone poster card,
-            // matching Cloudstream's native badge legibility)
-            val baseTextSize = 33f * scale
+            val rightAnchorX = kotlin.math.round(safeBox.right - layout.marginRight)
+            var currentY = kotlin.math.round(safeBox.top + layout.marginTop)
 
             val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = 0xFFFFFFFF.toInt()
                 typeface = Typeface.create("sans-serif", Typeface.BOLD)
-                isLinearText = true
                 hinting = Paint.HINTING_ON
-                textSize = baseTextSize
-                setShadowLayer(2.2f * scale, 0f, 1.2f * scale, 0x88000000.toInt())
+                textSize = layout.baseTextSize
+                setShadowLayer(2.2f * layout.badgeScale, 0f, 1.2f * layout.badgeScale, 0x88000000.toInt())
             }
             val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
@@ -1024,31 +1075,40 @@ object LocalHlsProxy {
             }
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = (1.6f * scale).coerceAtLeast(1f)
+                strokeWidth = layout.borderStrokeWidth
                 color = 0x58FFFFFF
             }
+            val borderHalfInset = layout.borderStrokeWidth * 0.5f
 
             for (badge in badges) {
                 val label = badge.displayText
                 if (label.isBlank()) continue
 
-                textPaint.textSize = baseTextSize
+                textPaint.textSize = layout.baseTextSize
                 var textWidth = textPaint.measureText(label)
-                val maxTextWidth = (maxPillWidth - padX * 2f).coerceAtLeast(56f * scale)
+                val maxTextWidth = (layout.maxPillWidth - layout.padX * 2f).coerceAtLeast(56f * layout.badgeScale)
                 if (textWidth > maxTextWidth && textWidth > 0f) {
-                    textPaint.textSize = (baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(21f * scale)
+                    textPaint.textSize = (layout.baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(layout.minTextSize)
                     textWidth = textPaint.measureText(label)
                 }
 
-                val pillWidth = kotlin.math.ceil((textWidth + padX * 2f).toDouble()).toFloat().coerceAtMost(maxPillWidth)
-                val leftX = kotlin.math.round(rightAnchorX - pillWidth).coerceAtLeast(safeBox.left + marginRight)
+                val pillWidth = kotlin.math.ceil((textWidth + layout.padX * 2f).toDouble()).toFloat()
+                    .coerceAtMost(layout.maxPillWidth)
+                val leftX = kotlin.math.round(rightAnchorX - pillWidth).coerceAtLeast(safeBox.left + layout.marginRight)
                 val topY = currentY
-                val bottomY = topY + pillHeight
+                val bottomY = topY + layout.pillHeight
                 val centerY = (topY + bottomY) * 0.5f
                 val centerX = (leftX + rightAnchorX) * 0.5f
                 val rect = RectF(leftX, topY, rightAnchorX, bottomY)
-                val shadowOffset = kotlin.math.round(2.5f * scale).coerceAtLeast(1f)
-                val shadowRect = RectF(leftX, topY + shadowOffset, rightAnchorX, bottomY + shadowOffset)
+                // Inset border by half stroke width so outer edge has zero translucent halo bleed
+                val borderRect = RectF(
+                    leftX + borderHalfInset,
+                    topY + borderHalfInset,
+                    rightAnchorX - borderHalfInset,
+                    bottomY - borderHalfInset,
+                )
+                val borderRadius = (layout.cornerRadius - borderHalfInset).coerceAtLeast(0f)
+                val shadowRect = RectF(leftX, topY + layout.shadowOffset, rightAnchorX, bottomY + layout.shadowOffset)
 
                 // High-contrast, near-opaque colors so white text stays crisp over bright/busy poster art
                 bgPaint.color = when (badge.kind) {
@@ -1059,17 +1119,17 @@ object LocalHlsProxy {
                     NguonCParser.AudioServerKind.OTHER -> 0xF618181B.toInt()
                 }
 
-                canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
-                canvas.drawRoundRect(rect, cornerRadius, cornerRadius, bgPaint)
-                canvas.drawRoundRect(rect, cornerRadius, cornerRadius, borderPaint)
+                canvas.drawRoundRect(shadowRect, layout.cornerRadius, layout.cornerRadius, shadowPaint)
+                canvas.drawRoundRect(rect, layout.cornerRadius, layout.cornerRadius, bgPaint)
+                canvas.drawRoundRect(borderRect, borderRadius, borderRadius, borderPaint)
 
                 val fm = textPaint.fontMetrics
                 val baseline = kotlin.math.round(centerY - (fm.ascent + fm.descent) * 0.5f)
                 val textX = kotlin.math.round(centerX - textWidth * 0.5f)
                 canvas.drawText(label, textX, baseline, textPaint)
 
-                currentY = bottomY + gapY
-                if (currentY + pillHeight > safeBox.top + visibleHeight * 0.85f) break
+                currentY = bottomY + layout.gapY
+                if (currentY + layout.pillHeight > safeBox.top + visibleHeight * 0.85f) break
             }
 
             // Encode as lossless PNG so colored pills & white glyphs have zero JPEG 4:2:0 chroma blur or ringing
