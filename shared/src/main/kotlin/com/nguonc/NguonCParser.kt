@@ -2007,9 +2007,10 @@ object NguonCParser {
 
         val movieType = if (isAnime) TvType.AnimeMovie else TvType.Movie
 
-        // Single-server (or upcoming 0-server) Movie: render clean Play button with TvType.Movie ("Phim lẻ")
-        if (!isSeries && serverSeasons.size <= 1) {
-            val movieSources = serverSeasons.firstOrNull()?.episodes?.map { it.source }.orEmpty()
+        // Phim lẻ (single or multi-server): always a MovieLoadResponse carrying ALL server sources,
+        // so loadLinks() emits every server (Lồng tiếng / Thuyết minh / Phụ đề) and the player can switch between them.
+        if (!isSeries) {
+            val movieSources = serverSeasons.flatMap { section -> section.episodes.map { it.source } }
             val payloadData: Any = if (movieSources.isEmpty()) {
                 ""
             } else {
