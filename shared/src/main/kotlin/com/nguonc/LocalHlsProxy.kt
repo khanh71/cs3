@@ -65,9 +65,12 @@ object LocalHlsProxy {
     private const val MAX_STORED_PLAYLISTS = 64
     private const val STREAM_BUFFER_BYTES = 32 * 1024
     private const val POSTER_CACHE_TTL_MS = 30 * 60 * 1000L
-    private const val MAX_CACHED_POSTERS = 320
-    // Byte budget keeps a full Home (8 rows x 24 posters) cached without risking heap pressure
-    private const val MAX_POSTER_CACHE_BYTES = 40L * 1024 * 1024
+    private const val MAX_CACHED_POSTERS = 160
+    // 16 MB in-memory LRU keeps hot pages instant without competing with Cloudstream's Glide/ExoPlayer heap;
+    // Cache-Control: max-age=1800 lets Glide's disk cache persist rendered posters across sessions.
+    private const val MAX_POSTER_CACHE_BYTES = 16L * 1024 * 1024
+    private const val MAX_BADGE_SPRITES = 24
+    private const val POSTER_CACHE_MAX_AGE_SECONDS = 1800
     private const val POSTER_INFLIGHT_WAIT_MS = 10_000L
     private const val PROXY_MAX_WORKER_THREADS = 24
     private const val PROXY_QUEUE_CAPACITY = 256
@@ -88,7 +91,7 @@ object LocalHlsProxy {
     // - Widest card (~2:3 to 0.690 in 3-col grids) drives vertical centerCrop safety (cropY)
     private const val CLOUDSTREAM_CARD_ASPECT = 0.632f
     private const val CLOUDSTREAM_CARD_MAX_ASPECT = 0.690f
-    private const val POSTER_RENDER_VERSION = "v12"
+    private const val POSTER_RENDER_VERSION = "v14"
     private val PREFERRED_PORTS = intArrayOf(43829, 43830, 43831, 43832)
 
     private data class CachedPoster(
@@ -128,6 +131,19 @@ object LocalHlsProxy {
             it.remove()
         }
     }
+    private data class BadgeSpriteKey(
+        val targetWidth: Int,
+        val targetHeight: Int,
+        val kindOrdinal: Int,
+    )
+
+    private val spriteCacheLock = Any()
+    private val badgeSpriteCache = object : LinkedHashMap<BadgeSpriteKey, Bitmap>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BadgeSpriteKey, Bitmap>?): Boolean {
+            return size > MAX_BADGE_SPRITES
+        }
+    }
+
     private val inFlightPosters = ConcurrentHashMap<String, InFlightPosterJob>()
     // Caps simultaneous 720x1080 ARGB_8888 Bitmap allocations so rapid scrolling never spikes heap > ~12 MB
     private val bitmapRenderSemaphore = Semaphore(4)
@@ -182,6 +198,9 @@ object LocalHlsProxy {
         playlists.clear()
         subPlaylistIds.clear()
         inFlightPosters.clear()
+        synchronized(spriteCacheLock) {
+            badgeSpriteCache.clear()
+        }
         synchronized(posterCacheLock) {
             posterCache.clear(); posterCacheBytes = 0L
         }
@@ -218,9 +237,22 @@ object LocalHlsProxy {
     private val subPlaylistIds = ConcurrentHashMap<String, String>()
     private val threadCounter = AtomicInteger(1)
 
+    private class ClientTask(val socket: Socket) : Runnable {
+        override fun run() {
+            try {
+                handleClient(socket)
+            } catch (_: Throwable) {
+                // Expected when ExoPlayer aborts in-flight segments during seek
+            } finally {
+                runCatching { socket.close() }
+            }
+        }
+    }
+
     /**
      * Bounded worker pool (scales 0..24 threads on demand and shrinks back to 0 when idle)
      * so rapid RecyclerView scrolling or HLS seeking can never trigger unbounded thread OOM.
+     * Closes rejected sockets explicitly instead of leaking file descriptors under saturation.
      */
     private val executor: ThreadPoolExecutor = ThreadPoolExecutor(
         PROXY_MAX_WORKER_THREADS,
@@ -242,7 +274,11 @@ object LocalHlsProxy {
                 uncaughtExceptionHandler = silentUncaughtHandler
             }
         },
-        ThreadPoolExecutor.DiscardOldestPolicy(),
+        { r, _ ->
+            if (r is ClientTask) {
+                runCatching { r.socket.close() }
+            }
+        },
     ).apply {
         allowCoreThreadTimeOut(true)
     }
@@ -322,15 +358,7 @@ object LocalHlsProxy {
                                 continue
                             }
                             try {
-                                executor.execute {
-                                    try {
-                                        handleClient(client)
-                                    } catch (_: Throwable) {
-                                        // Expected when ExoPlayer aborts in-flight segments during seek
-                                    } finally {
-                                        runCatching { client.close() }
-                                    }
-                                }
+                                executor.execute(ClientTask(client))
                             } catch (_: Throwable) {
                                 runCatching { client.close() }
                             }
@@ -368,13 +396,11 @@ object LocalHlsProxy {
     }
 
     fun buildPosterUrl(
-        slug: String,
         rawPosterUrl: String,
-        fallbackLanguage: String? = null,
-        fallbackCurrentEpisode: String? = null,
-        isSeriesHint: Boolean = false,
-        catalogPath: String? = null,
+        language: String? = null,
+        currentEpisode: String? = null,
         sourceId: String? = null,
+        badgeMask: Int? = null,
     ): String {
         if (!rawPosterUrl.startsWith("http://", ignoreCase = true) &&
             !rawPosterUrl.startsWith("https://", ignoreCase = true)
@@ -384,21 +410,12 @@ object LocalHlsProxy {
         val localPort = runCatching { ensureStarted() }.getOrDefault(-1)
         if (localPort <= 0) return rawPosterUrl
 
-        val sb = StringBuilder(256)
+        val resolvedMask = badgeMask ?: NguonCParser.computePosterBadgeMask(language, currentEpisode)
+        val sb = StringBuilder(192)
             .append("http://127.0.0.1:").append(localPort).append("/poster")
             .append("?v=").append(POSTER_RENDER_VERSION)
-            .append("&s=").append(URLEncoder.encode(slug, "UTF-8"))
             .append("&u=").append(URLEncoder.encode(rawPosterUrl, "UTF-8"))
-            .append("&m=").append(if (isSeriesHint) "0" else "1")
-        if (!fallbackLanguage.isNullOrBlank()) {
-            sb.append("&l=").append(URLEncoder.encode(fallbackLanguage, "UTF-8"))
-        }
-        if (!fallbackCurrentEpisode.isNullOrBlank()) {
-            sb.append("&e=").append(URLEncoder.encode(fallbackCurrentEpisode, "UTF-8"))
-        }
-        if (!catalogPath.isNullOrBlank()) {
-            sb.append("&c=").append(URLEncoder.encode(catalogPath, "UTF-8"))
-        }
+            .append("&b=").append(NguonCParser.normalizeBadgeMask(resolvedMask))
         if (!sourceId.isNullOrBlank()) {
             sb.append("&src=").append(URLEncoder.encode(sourceId, "UTF-8"))
         }
@@ -921,7 +938,6 @@ object LocalHlsProxy {
         headOnly: Boolean,
     ) {
         val params = parseQuery(query)
-        val slug = params["s"].orEmpty().trim()
         val targetUrl = params["u"].orEmpty().trim()
         if (!targetUrl.startsWith("http://", ignoreCase = true) &&
             !targetUrl.startsWith("https://", ignoreCase = true)
@@ -937,21 +953,20 @@ object LocalHlsProxy {
             return
         }
 
-        val isSeriesHint = params["m"] != "1"
-        val fallbackLang = params["l"]
-        val fallbackEp = params["e"]
-        val catalogPath = params["c"]
+        val rawMaskParam = params["b"]?.toIntOrNull()
+        val badgeMask = if (rawMaskParam != null) {
+            NguonCParser.normalizeBadgeMask(rawMaskParam)
+        } else {
+            NguonCParser.computePosterBadgeMask(params["l"], params["e"])
+        }
         val explicitSourceId = params["src"]?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         val targetAdapter: FilmSourceAdapter? = if (explicitSourceId != null) {
             registeredAdapters[explicitSourceId]
         } else {
             null
         }
-        val cacheKey = if (explicitSourceId != null) {
-            "$explicitSourceId|$slug|$targetUrl|${catalogPath.orEmpty()}"
-        } else {
-            "$slug|$targetUrl|${catalogPath.orEmpty()}"
-        }
+        // Canonical key by badgeMask deduplicates identical image+badge renders even across episode/label variants
+        val cacheKey = "${explicitSourceId.orEmpty()}|$targetUrl|$badgeMask"
 
         val now = System.currentTimeMillis()
         synchronized(posterCacheLock) {
@@ -979,19 +994,9 @@ object LocalHlsProxy {
         }
 
         try {
-            // Resolve badges in 0ms without N+1 /api/film/{slug} HTTP calls:
-            // - Use full detail badges if film detail is already cached in memory
-            // - Otherwise compute immediately from list-level language + current_episode
-            val immediateCachedMovie = when {
-                slug.isBlank() -> null
-                targetAdapter != null -> targetAdapter.getCachedFilmDetail(slug)?.movie
-                else -> boundApi.getCachedFilmDetail(slug)?.movie
-            }
-            val badges = if (immediateCachedMovie != null) {
-                NguonCParser.computePosterBadgesFromDetail(immediateCachedMovie, catalogPath)
-            } else {
-                NguonCParser.computePosterBadgesFromListItem(fallbackLang, fallbackEp, isSeriesHint)
-            }
+            // Compute badges directly from canonical bitmask (O(1) array lookup, zero detail requests)
+            val badges = NguonCParser.badgesFromMask(badgeMask)
+            val badgeHeader = NguonCParser.badgeHeaderFromMask(badgeMask)
 
             val posterReferer = "${(targetAdapter?.siteUrl ?: NguonCApi.DEFAULT_SITE_URL).trimEnd('/')}/"
             val upstreamImage = fetchUpstreamImageBytes(targetUrl, posterReferer)
@@ -1007,7 +1012,6 @@ object LocalHlsProxy {
                 return
             }
 
-            val badgeHeader = badges.joinToString("|") { URLEncoder.encode(it.displayText, "UTF-8") }
             val (finalBytes, finalContentType) = if (badges.isEmpty()) {
                 upstreamImage.first to upstreamImage.second
             } else {
@@ -1195,6 +1199,113 @@ object LocalHlsProxy {
         )
     }
 
+    internal fun computeSampleSizeForMaxWidth(
+        srcWidth: Int,
+        maxWidth: Int = MAX_CRISP_POSTER_WIDTH,
+    ): Int {
+        var sampleSize = 1
+        if (srcWidth > maxWidth && maxWidth > 0) {
+            while ((srcWidth / (sampleSize * 2)) >= maxWidth) {
+                sampleSize *= 2
+            }
+        }
+        return sampleSize
+    }
+
+    /**
+     * Renders a badge pill vector (drop shadow, near-opaque background, inset border, bold white text with blur shadow)
+     * ONCE per `(targetWidth, targetHeight, kind)` at exact 1:1 target pixels and caches it as a reusable sprite.
+     * Subsequent posters simply blit the cached sprite with zero Paint/RectF/text-measurement/shadow-blur overhead.
+     */
+    private fun getOrRenderBadgeSprite(
+        targetWidth: Int,
+        targetHeight: Int,
+        layout: BadgeLayoutMetrics,
+        badge: NguonCParser.PosterBadge,
+    ): Bitmap? {
+        val key = BadgeSpriteKey(targetWidth, targetHeight, badge.kind.ordinal)
+        synchronized(spriteCacheLock) {
+            badgeSpriteCache[key]?.let { return it }
+        }
+
+        val label = badge.displayText
+        if (label.isBlank()) return null
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = 0xFFFFFFFF.toInt()
+            boldSansTypeface?.let { typeface = it }
+            hinting = Paint.HINTING_ON
+            textSize = layout.baseTextSize
+            setShadowLayer(2.2f * layout.badgeScale, 0f, 1.2f * layout.badgeScale, 0x88000000.toInt())
+        }
+        var textWidth = textPaint.measureText(label)
+        val maxTextWidth = (layout.maxPillWidth - layout.padX * 2f).coerceAtLeast(56f * layout.badgeScale)
+        if (textWidth > maxTextWidth && textWidth > 0f) {
+            textPaint.textSize = (layout.baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(layout.minTextSize)
+            textWidth = textPaint.measureText(label)
+        }
+
+        val pillWidth = kotlin.math.ceil((textWidth + layout.padX * 2f).toDouble()).toFloat()
+            .coerceAtMost(layout.maxPillWidth)
+        val spriteW = kotlin.math.ceil(pillWidth.toDouble()).toInt().coerceAtLeast(1)
+        val spriteH = kotlin.math.ceil((layout.pillHeight + layout.shadowOffset).toDouble()).toInt().coerceAtLeast(1)
+
+        val sprite = Bitmap.createBitmap(spriteW, spriteH, Bitmap.Config.ARGB_8888)
+        @Suppress("SENSELESS_COMPARISON")
+        if (sprite == null) return null // Guard against JVM unit-test stub returning null
+
+        val canvas = Canvas(sprite)
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0x5C000000
+        }
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            // High-contrast, near-opaque colors so white text stays crisp over bright/busy poster art
+            color = when (badge.kind) {
+                NguonCParser.AudioServerKind.LONG_TIENG -> 0xF6C2410C.toInt()  // Rich Deep Orange
+                NguonCParser.AudioServerKind.THUYET_MINH -> 0xF61D4ED8.toInt() // Crisp Royal Blue
+                NguonCParser.AudioServerKind.PHU_DE -> 0xF618181B.toInt()      // Solid Charcoal Black
+                NguonCParser.AudioServerKind.TRAILER -> 0xF6BE123C.toInt()     // Vivid Crimson
+                NguonCParser.AudioServerKind.OTHER -> 0xF618181B.toInt()
+            }
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = layout.borderStrokeWidth
+            color = 0x58FFFFFF
+        }
+        val borderHalfInset = layout.borderStrokeWidth * 0.5f
+        val borderRadius = (layout.cornerRadius - borderHalfInset).coerceAtLeast(0f)
+
+        val rect = RectF(0f, 0f, pillWidth, layout.pillHeight)
+        val shadowRect = RectF(0f, layout.shadowOffset, pillWidth, layout.pillHeight + layout.shadowOffset)
+        val borderRect = RectF(
+            borderHalfInset,
+            borderHalfInset,
+            pillWidth - borderHalfInset,
+            layout.pillHeight - borderHalfInset,
+        )
+
+        canvas.drawRoundRect(shadowRect, layout.cornerRadius, layout.cornerRadius, shadowPaint)
+        canvas.drawRoundRect(rect, layout.cornerRadius, layout.cornerRadius, bgPaint)
+        canvas.drawRoundRect(borderRect, borderRadius, borderRadius, borderPaint)
+
+        val fm = textPaint.fontMetrics
+        val baseline = kotlin.math.round(layout.pillHeight * 0.5f - (fm.ascent + fm.descent) * 0.5f)
+        val textX = kotlin.math.round(pillWidth * 0.5f - textWidth * 0.5f)
+        canvas.drawText(label, textX, baseline, textPaint)
+
+        synchronized(spriteCacheLock) {
+            badgeSpriteCache[key]?.let { existing ->
+                runCatching { sprite.recycle() }
+                return existing
+            }
+            badgeSpriteCache[key] = sprite
+        }
+        return sprite
+    }
+
     private fun renderBadgesOntoPoster(
         sourceBytes: ByteArray,
         badges: List<NguonCParser.PosterBadge>,
@@ -1207,117 +1318,60 @@ object LocalHlsProxy {
             permitAcquired = bitmapRenderSemaphore.tryAcquire(20, TimeUnit.SECONDS)
             if (!permitAcquired) return null
 
+            // 1. Lightweight header-only pass to determine dimensions & safe inSampleSize for oversized (>2x) posters
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, boundsOpts)
+            val rawW = boundsOpts.outWidth
+            val rawH = boundsOpts.outHeight
+            if (rawW <= 0 || rawH <= 0) return null
+
+            val sampleSize = computeSampleSizeForMaxWidth(rawW, MAX_CRISP_POSTER_WIDTH)
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inScaled = false
+                inMutable = true
+                inSampleSize = sampleSize
             }
             decoded = BitmapFactory.decodeByteArray(sourceBytes, 0, sourceBytes.size, opts) ?: return null
             val srcW = decoded.width
             val srcH = decoded.height
             if (srcW <= 0 || srcH <= 0) return null
 
-            // Upscale low-resolution thumbnails (e.g. 200x300 or 336x504) to at least 720px FHD vertical width
-            // BEFORE drawing 1.5x vector pills and typography so badge edges and glyphs stay razor-sharp.
+            // 2. Keep decoded bitmap in-place when already inside crisp [720, 1080] width & mutable (saves 50% peak RAM).
+            //    Otherwise upscale/downscale cleanly with bilinear filtering before blitting 1:1 badge sprites.
             val (targetW, targetH) = computeCrispCanvasDimensions(srcW, srcH)
-            val created = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            @Suppress("SENSELESS_COMPARISON")
-            if (created == null) return null // Guard against JVM unit-test stub returning null
-            workBitmap = created
-            val canvas = Canvas(workBitmap)
-
-            val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
-            canvas.drawBitmap(
-                decoded,
-                null,
-                RectF(0f, 0f, targetW.toFloat(), targetH.toFloat()),
-                bitmapPaint,
-            )
-            // Free source bitmap immediately before drawing vector overlays & encoding PNG (halves peak Bitmap memory)
-            if (decoded !== workBitmap) {
+            if (decoded.isMutable && srcW == targetW && srcH == targetH) {
+                workBitmap = decoded
+            } else {
+                val created = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                @Suppress("SENSELESS_COMPARISON")
+                if (created == null) return null // Guard against JVM unit-test stub returning null
+                workBitmap = created
+                val scaleCanvas = Canvas(workBitmap)
+                val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                scaleCanvas.drawBitmap(
+                    decoded,
+                    null,
+                    RectF(0f, 0f, targetW.toFloat(), targetH.toFloat()),
+                    bitmapPaint,
+                )
                 runCatching { decoded.recycle() }
                 decoded = null
             }
 
+            val canvas = Canvas(workBitmap)
             val layout = computeBadgeLayoutMetrics(targetW, targetH)
             val safeBox = layout.safeBox
             val visibleHeight = safeBox.height.coerceAtLeast(180f)
             val rightAnchorX = kotlin.math.round(safeBox.right - layout.marginRight)
             var currentY = kotlin.math.round(safeBox.top + layout.marginTop)
 
-            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-                color = 0xFFFFFFFF.toInt()
-                boldSansTypeface?.let { typeface = it }
-                hinting = Paint.HINTING_ON
-                textSize = layout.baseTextSize
-                setShadowLayer(2.2f * layout.badgeScale, 0f, 1.2f * layout.badgeScale, 0x88000000.toInt())
-            }
-            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = 0x5C000000
-            }
-            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-            }
-            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = layout.borderStrokeWidth
-                color = 0x58FFFFFF
-            }
-            val borderHalfInset = layout.borderStrokeWidth * 0.5f
-            val borderRadius = (layout.cornerRadius - borderHalfInset).coerceAtLeast(0f)
-
-            val rect = RectF()
-            val borderRect = RectF()
-            val shadowRect = RectF()
-
             for (badge in badges) {
-                val label = badge.displayText
-                if (label.isBlank()) continue
+                val sprite = getOrRenderBadgeSprite(targetW, targetH, layout, badge) ?: continue
+                val leftX = kotlin.math.round(rightAnchorX - sprite.width).coerceAtLeast(safeBox.left + layout.marginRight)
+                canvas.drawBitmap(sprite, leftX, currentY, null)
 
-                textPaint.textSize = layout.baseTextSize
-                var textWidth = textPaint.measureText(label)
-                val maxTextWidth = (layout.maxPillWidth - layout.padX * 2f).coerceAtLeast(56f * layout.badgeScale)
-                if (textWidth > maxTextWidth && textWidth > 0f) {
-                    textPaint.textSize = (layout.baseTextSize * (maxTextWidth / textWidth)).coerceAtLeast(layout.minTextSize)
-                    textWidth = textPaint.measureText(label)
-                }
-
-                val pillWidth = kotlin.math.ceil((textWidth + layout.padX * 2f).toDouble()).toFloat()
-                    .coerceAtMost(layout.maxPillWidth)
-                val leftX = kotlin.math.round(rightAnchorX - pillWidth).coerceAtLeast(safeBox.left + layout.marginRight)
-                val topY = currentY
-                val bottomY = topY + layout.pillHeight
-                val centerY = (topY + bottomY) * 0.5f
-                val centerX = (leftX + rightAnchorX) * 0.5f
-                rect.set(leftX, topY, rightAnchorX, bottomY)
-                // Inset border by half stroke width so outer edge has zero translucent halo bleed
-                borderRect.set(
-                    leftX + borderHalfInset,
-                    topY + borderHalfInset,
-                    rightAnchorX - borderHalfInset,
-                    bottomY - borderHalfInset,
-                )
-                shadowRect.set(leftX, topY + layout.shadowOffset, rightAnchorX, bottomY + layout.shadowOffset)
-
-                // High-contrast, near-opaque colors so white text stays crisp over bright/busy poster art
-                bgPaint.color = when (badge.kind) {
-                    NguonCParser.AudioServerKind.LONG_TIENG -> 0xF6C2410C.toInt()  // Rich Deep Orange
-                    NguonCParser.AudioServerKind.THUYET_MINH -> 0xF61D4ED8.toInt() // Crisp Royal Blue
-                    NguonCParser.AudioServerKind.PHU_DE -> 0xF618181B.toInt()      // Solid Charcoal Black
-                    NguonCParser.AudioServerKind.TRAILER -> 0xF6BE123C.toInt()     // Vivid Crimson
-                    NguonCParser.AudioServerKind.OTHER -> 0xF618181B.toInt()
-                }
-
-                canvas.drawRoundRect(shadowRect, layout.cornerRadius, layout.cornerRadius, shadowPaint)
-                canvas.drawRoundRect(rect, layout.cornerRadius, layout.cornerRadius, bgPaint)
-                canvas.drawRoundRect(borderRect, borderRadius, borderRadius, borderPaint)
-
-                val fm = textPaint.fontMetrics
-                val baseline = kotlin.math.round(centerY - (fm.ascent + fm.descent) * 0.5f)
-                val textX = kotlin.math.round(centerX - textWidth * 0.5f)
-                canvas.drawText(label, textX, baseline, textPaint)
-
-                currentY = bottomY + layout.gapY
+                currentY += layout.pillHeight + layout.gapY
                 if (currentY + layout.pillHeight > safeBox.top + visibleHeight * 0.85f) break
             }
 
@@ -1360,7 +1414,7 @@ object LocalHlsProxy {
             .append("HTTP/1.1 200 OK\r\n")
             .append("Content-Type: ").append(contentType).append("\r\n")
             .append("Content-Length: ").append(body.size).append("\r\n")
-            .append("Cache-Control: public, max-age=300\r\n")
+            .append("Cache-Control: public, max-age=").append(POSTER_CACHE_MAX_AGE_SECONDS).append("\r\n")
         if (badgeHeader.isNotEmpty()) {
             sb.append("X-NguonC-Badges: ").append(badgeHeader).append("\r\n")
         }

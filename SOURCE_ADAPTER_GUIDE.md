@@ -13,7 +13,7 @@ Tài liệu này hướng dẫn chi tiết cách tách **Source Adapter** và t�
   - Chịu trách nhiệm duy nhất: giao tiếp HTTP với API/HTML của nguồn đích, parse JSON/HTML đặc thù của nguồn đó, và chuyển đổi (normalize) sang **Shared Models** (`NguonCListResponse`, `NguonCMovieDetail`, `NguonCEpisodeServer`, hoặc interface chuẩn hóa tương đương).
   - Nếu nguồn mới dùng hệ thống embed/CDN khác StreamC, adapter cung cấp thêm **Link Resolver** riêng (hoặc ủy quyền `loadExtractor()`).
 - **Shared Core (Dùng chung — Không đổi):**
-  - `NguonCParser`: chuẩn hóa tên tập, tên server, thời lượng, độ tuổi, phân loại `TvType`, `toSearchResponse()`, `toLoadResponse()`, `computePosterBadgesFromDetail()`.
+  - `NguonCParser`: chuẩn hóa tên tập, tên server, thời lượng, độ tuổi, phân loại `TvType`, `toSearchResponse()`, `toLoadResponse()`, `computePosterBadgesFromListItem()`.
   - `ExternalMeta` (TMDB + Cinemeta enrichment): dùng chung cho mọi nguồn miễn là model chi tiết có `name`, `originalName`, `year`, `tmdb`, `imdb`.
   - `LocalHlsProxy`: render poster badge `/poster` và rewrite/stream HLS `/pl.m3u8`, `/seg/...`.
   - `NguonCProvider` (hoặc Base Provider dùng chung): điều phối `getMainPage`, `search`, `load`, `loadLinks`.
@@ -66,7 +66,7 @@ interface SourceStreamResolver {
 
 ### 3. Quy tắc Giao tiếp giữa Adapter & Shared Logic
 - **Adapter → Shared Logic:** Adapter luôn trả `posterUrl` là ảnh ngang (backdrop 16:9) và `thumbUrl` là ảnh dọc (poster 2:3) theo quy ước của `NguonCParser.resolveVerticalPoster()` / `resolveHorizontalBackdrop()`. Nếu nguồn mới có chiều ảnh ngược lại với Nguồn C, adapter **tự hoán đổi khi map sang `NguonCFilmItem` / `NguonCMovieDetail`** thay vì sửa `NguonCParser`.
-- **Shared Logic → Adapter:** `NguonCProvider` chỉ gọi `adapter.getFilmsByCatalog(...)`, `adapter.searchFilms(...)`, `adapter.getFilmDetail(...)`. `LocalHlsProxy /poster` chỉ gọi `adapter.getCachedFilmDetail(slug)` và `adapter.getFilmDetail(slug)`.
+- **Shared Logic → Adapter:** `NguonCProvider` / `AdapterBackedProvider` gọi `adapter.getFilmsByCatalog(...)`, `adapter.searchFilms(...)`, `adapter.getFilmDetail(...)`. `LocalHlsProxy /poster` **không** gọi `adapter.getFilmDetail(...)` hay `adapter.getCachedFilmDetail(...)` — badge được tính trực tiếp từ `language` và `currentEpisode` truyền vào URL từ kết quả danh sách phim.
 - **Không truyền kiểu dữ liệu lạ ra ngoài Adapter:** Mọi dị biệt kiểu (như `year` dạng String/Int, `category` dạng Array/Object) phải được xử lý ngay bên trong Adapter.
 
 ### 4. Cách Triển khai, Đăng ký & Quản lý Nhiều Nguồn
@@ -114,7 +114,7 @@ Bảng dưới đây đối chiếu chính xác các field thực tế trong `Ng
 
 | Dữ liệu nguồn mới | Shared Model (`NguonCModels`) | Quy tắc chuẩn hóa & Xử lý |
 |---|---|---|
-| Slug / ID định danh phim | `NguonCFilmItem.slug` / `NguonCMovieDetail.slug` | Bắt buộc có, duy nhất, không chứa `/`. Dùng làm URL `/phim/$slug` và key cache `/poster`. |
+| Slug / ID định danh phim | `NguonCFilmItem.slug` / `NguonCMovieDetail.slug` | Bắt buộc có, duy nhất, không chứa `/`. Dùng làm URL `/phim/$slug`. |
 | Tên phim (Tiếng Việt) | `name` | Trim khoảng trắng. Khi search (`fromSearch = true`), tự động ghép `($originalName)` nếu khác nhau. |
 | Tên gốc (Tiếng Anh/Romaji) | `originalName` | Dùng cho search display, detail title (`"$name - $originalName"`), và fallback tìm TMDB khi thiếu ID. |
 | Ảnh Poster dọc (tỷ lệ ~2:3) | `thumbUrl` / `thumbUrlWebp` | **Quan trọng:** `NguonCParser.resolveVerticalPoster()` ưu tiên `thumbUrl` làm `posterUrl` dọc (để vẽ badge). Nếu nguồn mới đặt ảnh dọc ở trường `poster`, phải map vào `thumbUrl`. |
@@ -124,7 +124,7 @@ Bảng dưới đây đối chiếu chính xác các field thực tế trong `Ng
 | Năm phát hành | `year: Any?` | Chấp nhận `Int` hoặc `String`; `NguonCParser.parseYear()` lọc hợp lệ `1900..2100`. |
 | Thời lượng | `time: String?` | Hỗ trợ `"113 phút"`, `"45 phút/tập"`, `"1h30p"`, `"01:58:00"`, hoặc số phút. |
 | Chất lượng | `quality: String?` | Chỉ `CAM`/`HDCAM`/`CamRip` hiện badge `SearchQuality`; các giá trị `HD`/`FHD`/`4K` bị ẩn badge trên poster. |
-| Ngôn ngữ / Bản âm | `language: String?` | Dùng làm fallback badge trên `/poster` khi chưa tải được detail (VD: `"Vietsub"`, `"Thuyết minh"`, `"Lồng tiếng"`). |
+| Ngôn ngữ / Bản âm | `language: String?` | Nguồn dữ liệu chính để vẽ badge tên máy chủ trên `/poster` (`"Lồng tiếng"`, `"Thuyết minh"`, `"Phụ đề"`; không kèm số tập, không gọi API chi tiết). |
 | Trạng thái tập | `currentEpisode` & `totalEpisodes` | VD `"Hoàn tất (12/12)"`, `"Tập 5"`, `"FULL"`, `"Trailer"`. Dùng để tính `ShowStatus` và phân biệt Phim lẻ/Bộ. |
 | ID đối chiếu ngoài | `tmdb` (`id`, `type`, `season`), `imdb` (`id`) | Giúp `NguonCApi.fetchExternalMeta()` lấy chính xác avatar diễn viên, điểm, độ tuổi và tên tập. |
 | Danh sách Server & Tập | `episodes: List<NguonCEpisodeServer>` | Mỗi server có `serverName` (chuẩn hóa thành `Lồng Tiếng` / `Thuyết Minh` / `Phụ Đề`) và `items: List<NguonCEpisodeItem>` (`name`, `slug`, `embed`, `m3u8`). |
@@ -138,7 +138,7 @@ Khi tích hợp nguồn phim mới, **tuyệt đối giữ nguyên** các thành
 
 1. **Shared UI Mapping (`NguonCParser.kt`):**
    - `toSearchResponse()`, `mapDistinctSearchResponses()`, `toLoadResponse()`.
-   - `computePosterBadgesFromDetail()`, `computePosterBadgesFromListItem()`.
+   - `computePosterBadgesFromListItem()`.
    - `parseSearchQuality()` (chỉ hiện badge CAM, ẩn HD/FHD/4K).
    - `buildServerSeasons()`, `normalizeEpisodeSpec()`, `normalizeServerDisplayName()`, `classifyServerKind()`.
    - `parseDurationMinutes()`, `normalizeAgeRatingLabel()` (`P`, `K`, `T13`, `T16`, `T18`).
@@ -205,7 +205,7 @@ class SampleSourceAdapter(
     }
 
     override fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
-        // Trả về từ LRU+TTL cache (5 phút) để LocalHlsProxy /poster dùng đồng bộ
+        // Trả về từ LRU+TTL cache (5 phút) nếu đã tải chi tiết phim trước đó
         return null
     }
 }

@@ -88,7 +88,7 @@ class KKPhimAdapter(
     )
 
     private class CacheEntry(
-        val body: String,
+        @Volatile var body: String?,
         val expiresAtMs: Long,
         @Volatile var parsed: Any? = null,
     )
@@ -188,15 +188,17 @@ class KKPhimAdapter(
 
     suspend fun getGenres(): List<KKPhimTaxonomyItem> {
         val entry = getJsonEntryCached("$apiBaseUrl/the-loai", TAXONOMY_CACHE_TTL_MS) ?: return emptyList()
+        val body = entry.body ?: return emptyList()
         return runCatching {
-            NguonCParser.mapper.readValue<KKPhimTaxonomyEnvelope>(entry.body).data?.items.orEmpty()
+            NguonCParser.mapper.readValue<KKPhimTaxonomyEnvelope>(body).data?.items.orEmpty()
         }.getOrDefault(emptyList())
     }
 
     suspend fun getCountries(): List<KKPhimTaxonomyItem> {
         val entry = getJsonEntryCached("$apiBaseUrl/quoc-gia", TAXONOMY_CACHE_TTL_MS) ?: return emptyList()
+        val body = entry.body ?: return emptyList()
         return runCatching {
-            NguonCParser.mapper.readValue<KKPhimTaxonomyEnvelope>(entry.body).data?.items.orEmpty()
+            NguonCParser.mapper.readValue<KKPhimTaxonomyEnvelope>(body).data?.items.orEmpty()
         }.getOrDefault(emptyList())
     }
 
@@ -310,13 +312,27 @@ class KKPhimAdapter(
     private fun parseCachedList(entry: CacheEntry?): NguonCListResponse? {
         if (entry == null) return null
         (entry.parsed as? NguonCListResponse)?.let { return it }
-        return parseListJson(entry.body, imageCdnUrl)?.also { entry.parsed = it }
+        synchronized(entry) {
+            (entry.parsed as? NguonCListResponse)?.let { return it }
+            val raw = entry.body ?: return null
+            return parseListJson(raw, imageCdnUrl)?.also {
+                entry.parsed = it
+                entry.body = null // Release raw JSON string once parsed to cut heap usage
+            }
+        }
     }
 
     private fun parseCachedDetail(entry: CacheEntry?): NguonCDetailResponse? {
         if (entry == null) return null
         (entry.parsed as? NguonCDetailResponse)?.let { return it }
-        return parseDetailJson(entry.body, imageCdnUrl)?.also { entry.parsed = it }
+        synchronized(entry) {
+            (entry.parsed as? NguonCDetailResponse)?.let { return it }
+            val raw = entry.body ?: return null
+            return parseDetailJson(raw, imageCdnUrl)?.also {
+                entry.parsed = it
+                entry.body = null // Release raw JSON string once parsed to cut heap usage
+            }
+        }
     }
 
     private suspend fun getJsonEntryCached(
@@ -393,8 +409,8 @@ class KKPhimAdapter(
                 val result = performGet(url, requestHeaders, timeoutSec)
                 when (result.code) {
                     200 -> {
-                        val text = result.body.trim()
-                        return text.takeIf { it.startsWith("{") || it.startsWith("[") }
+                        val raw = result.body
+                        return raw.takeIf { isLikelyJsonBody(it) }
                     }
                     400, 401, 403, 404, 422, 429 -> return null
                     500, 502, 503, 504 -> {
@@ -440,13 +456,23 @@ class KKPhimAdapter(
         private const val REQUEST_TIMEOUT_SECONDS = 15L
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 450L
-        private const val MAX_CACHE_ENTRIES = 300
+        private const val MAX_CACHE_ENTRIES = 128
         private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
         private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L
         private const val TAXONOMY_CACHE_TTL_MS = 30 * 60 * 1000L
 
         private val WHITESPACE_REGEX = Regex("""\s+""")
+
+        private fun isLikelyJsonBody(body: String): Boolean {
+            for (i in 0 until body.length) {
+                val c = body[i]
+                if (!c.isWhitespace()) {
+                    return c == '{' || c == '['
+                }
+            }
+            return false
+        }
         private val LOCATION_PREFIX_SERVER_REGEX = Regex(
             """^#?\s*([^()\[\]]+?)\s*\(\s*((?:vietsub|viet\s*sub|phụ\s*đề|phu\s*de|thuyết\s*minh|thuyet\s*minh|lồng\s*tiếng|long\s*tieng)[^()]*)\s*\)$""",
             RegexOption.IGNORE_CASE,

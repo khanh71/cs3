@@ -66,8 +66,9 @@ Tài liệu này mô tả toàn bộ chức năng, giao diện hiển thị, hà
 - Phân loại phim lẻ 1 server (`MovieLoadResponse`) vs phim lẻ đa server / phim bộ (`TvSeriesLoadResponse` với các tab `SeasonData` tương ứng từng server âm thanh).
 
 ### 2.5. Poster Badge Động (`LocalHlsProxy /poster`)
-- Mỗi `SearchResponse` trên trang chủ / tìm kiếm có `posterUrl` được trỏ qua loopback proxy `http://127.0.0.1:<port>/poster?...`.
-- Proxy tải ảnh poster gốc, tra cứu số tập thực tế & danh sách server âm thanh từ `api.getCachedFilmDetail(slug)` hoặc gọi `api.getFilmDetail(slug)` (giới hạn `Semaphore(6)`, timeout 6s; fallback sang dữ liệu list nếu timeout), sau đó vẽ các pill badge sắc nét lên góc trên-phải của poster (PNG lossless).
+- Mỗi `SearchResponse` trên trang chủ / tìm kiếm có `posterUrl` được trỏ qua loopback proxy `http://127.0.0.1:<port>/poster?v=v14&u=...&b=<mask>&src=...`.
+- Proxy tính badge từ **bitmask 4-bit** (`Lồng tiếng` = 1, `Thuyết minh` = 2, `Phụ đề` = 4, `Trailer` = 8) được sinh trực tiếp từ dữ liệu danh sách phim (`language`, `currentEpisode`) trong `toSearchResponse()` — không đọc cache chi tiết, không gọi API chi tiết phim, không lặp lại Unicode/regex parsing bên proxy.
+- Ảnh badge pill được render vector **1 lần duy nhất** cho mỗi kích thước `(targetW, targetH, kind)` và lưu trong `badgeSpriteCache` (tối đa 24 sprite); các poster sau chỉ blit 1:1 sprite lên bitmap gốc (ưu tiên `inMutable` trực tiếp khi ảnh đã nằm trong `[720, 1080]`, và dùng `inSampleSize` an toàn cho ảnh quá lớn `> 2×`), xuất JPEG 92 (fallback PNG).
 
 ### 2.6. Luồng phát Video & Giải mã (`loadLinks` & `Playback`)
 - `hasDownloadSupport = true`.
@@ -93,7 +94,7 @@ Tài liệu này mô tả toàn bộ chức năng, giao diện hiển thị, hà
 | Thành phần UI | Cloudstream tự render | Extension quyết định qua code |
 |---|---|---|
 | Layout Trang chủ & Tìm kiếm | Lưới/hàng ngang các CardView, thanh tìm kiếm, nút "Xem thêm" / scroll load-more | Danh sách `HomePageList` (8 hàng, `isHorizontalImages = false`), `hasNext`, `posterUrl` (đã vẽ badge qua `/poster`), `name`, `year`, `quality` |
-| Poster Badge | Không có badge âm thanh/số tập mặc định; chỉ tự vẽ `SearchQuality` góc trên-trái nếu `quality != null` | Tự vẽ pill badge góc trên-phải lên bitmap poster qua `LocalHlsProxy /poster`; ép `quality = null` cho phim HD/FHD/4K/WebDL (chỉ giữ `Cam`/`HdCam`/`CamRip`) |
+| Poster Badge | Không có badge âm thanh mặc định; chỉ tự vẽ `SearchQuality` góc trên-trái nếu `quality != null` | Tự vẽ pill badge tên máy chủ góc trên-phải lên bitmap poster qua `LocalHlsProxy /poster`; ép `quality = null` cho phim HD/FHD/4K/WebDL (chỉ giữ `Cam`/`HdCam`/`CamRip`) |
 | Trang chi tiết phim | Khung poster, backdrop, nút Play/Resume, danh sách tag, mô tả, hàng diễn viên tròn, tab Season, danh sách Tập | Chọn `MovieLoadResponse` hay `TvSeriesLoadResponse`, `TvType`, `title`, `posterUrl`, `backgroundPosterUrl`, `score`, `contentRating`, `duration`, `tags`, `actors` (đưa người có ảnh lên đầu), `seasonNames` (tên server), `Episode` |
 | Trình phát Video | ExoPlayer / Media3 UI, chọn nguồn phát (`ExtractorLink`), chọn phụ đề (`SubtitleFile`), tua/seek | Danh sách `ExtractorLink` (tên `Nguồn C - <Server>`, URL loopback HLS `.m3u8`, headers/referer, quality), danh sách `SubtitleFile` |
 
@@ -106,8 +107,8 @@ Tài liệu này mô tả toàn bộ chức năng, giao diện hiển thị, hà
   3. `Phụ đề` — Màu đen than (`0xF618181B`)
   4. `Trailer` — Màu đỏ thẫm (`0xF6BE123C`) — chỉ hiển thị khi chưa có tập phát được hoặc trạng thái trailer/sắp chiếu.
 - **Text trên badge:**
-  - Phim lẻ: chỉ tên loại âm thanh (`"Lồng tiếng"`, `"Thuyết minh"`, `"Phụ đề"`).
-  - Phim bộ: kèm số tập lớn nhất hiện có trên server đó (`"Thuyết minh 12"`, `"Phụ đề 24"`).
+  - Luôn chỉ hiển thị tên máy chủ (không kèm số tập): `"Lồng tiếng"`, `"Thuyết minh"`, `"Phụ đề"`, hoặc `"Trailer"`.
+  - Dữ liệu lấy trực tiếp từ danh sách phim (`language`, `currentEpisode`), không gọi API chi tiết.
 
 ### 3.3. Đặc tả Trang Chi Tiết & Danh Sách Tập
 - **Tiêu đề (`formatDetailTitle`):** Nếu có cả `name` và `original_name` và khác nhau (không phân biệt hoa thường) → `"$primary - $original"`. Ngược lại chỉ hiển thị 1 tên.
@@ -147,7 +148,7 @@ Tài liệu này mô tả toàn bộ chức năng, giao diện hiển thị, hà
 
 ### 4.4. Model Trung gian Trong `NguonCParser.kt`
 - `AudioServerKind`: enum `LONG_TIENG(0)`, `THUYET_MINH(1)`, `PHU_DE(2)`, `TRAILER(3)`, `OTHER(4)`.
-- `PosterBadge(kind, label, episodeCount)` → `displayText`.
+- `PosterBadge(kind, label)` → `displayText` (trả về `label`, không kèm số tập).
 - `EpisodeMeta(name, posterUrl, description, scoreOutOf10, airDateEpochMs, runTimeMinutes)`.
 - `ExternalMeta(actors, scoreOutOf10, contentRating, durationMinutes, backdropUrl, episodesByNumber, movieEpisodeMeta)`.
 - `NormalizedEpisodeSpec(episodeNumber, cloudstreamName, canonicalLabel, sortWeight)`.
@@ -166,7 +167,7 @@ Tài liệu này mô tả toàn bộ chức năng, giao diện hiển thị, hà
 3. **Luồng Chi tiết Phim (`load`):**
    `NguonCProvider.load(url)` → `NguonCApi.getFilmDetail(url)` (cache 5 phút) → `NguonCParser.preparseDetail(detail)` → `NguonCApi.fetchExternalMeta(detail, isSeries, preparsed)` (cache 30 phút; chạy song song TMDB credits `en-US`, TMDB season episodes, Cinemeta) → `NguonCParser.toLoadResponse(detail, externalMeta, preparsed)`.
 4. **Luồng Vẽ Poster (`LocalHlsProxy /poster`):**
-   Glide/Coil của Cloudstream gọi `GET http://127.0.0.1:<port>/poster?...` → kiểm tra `posterCache` (5 phút, tối đa 24 ảnh) → coalesce qua `inFlightPosters` → tải ảnh gốc (`fetchUpstreamImageBytes`) song song với tra cứu `getCachedFilmDetail` hoặc `getFilmDetail` (Semaphore 6, timeout 6s) → tính `PosterBadge` → `renderBadgesOntoPoster` (Bitmap `ARGB_8888`, Semaphore 4, vẽ pill vector + text, xuất PNG) → trả HTTP 200.
+   Glide/Coil của Cloudstream gọi `GET http://127.0.0.1:<port>/poster?v=v14&u=...&b=<mask>&src=...` → kiểm tra `posterCache` (30 phút, tối đa 160 ảnh / 16 MB; header `Cache-Control: public, max-age=1800` tận dụng disk cache của Glide) theo key chuẩn hóa `src|targetUrl|badgeMask` → coalesce qua `inFlightPosters` → tra `badgesFromMask(mask)` & `badgeHeaderFromMask(mask)` O(1) → tải ảnh gốc (`fetchUpstreamImageBytes`) → `renderBadgesOntoPoster` (bounds pass + `inSampleSize` an toàn + `inMutable` tại chỗ khi không cần resize + blit sprite từ `badgeSpriteCache` + `Semaphore(4)`, xuất JPEG 92 / fallback PNG) → trả HTTP 200 kèm header `X-NguonC-Badges`.
 5. **Luồng Lấy Link Phát (`loadLinks`):**
    `NguonCProvider.loadLinks(data, ...)` → `NguonCParser.parseLinkPayload(data)` → sắp xếp ưu tiên & khử trùng lặp → chạy `NguonCResolver.resolveSourceAndEmit()` (1 source chạy thẳng, nhiều source chạy `amap` + `Semaphore(4)`) → `NguonCResolver.resolveStreamCEmbed()` → `LocalHlsProxy.registerPlaylist()` → emit `SubtitleFile` & `ExtractorLink` (`M3U8` trỏ về `http://127.0.0.1:<port>/pl.m3u8?id=...`).
 6. **Luồng Phát HLS (`LocalHlsProxy /pl.m3u8` & `/seg/...`):**
@@ -254,7 +255,7 @@ Package gốc: `com.nguonc` (tại `NguonCProvider/src/main/kotlin/com/nguonc/`)
 - **Cô lập lỗi đa server (`loadLinks`):** Nếu 1 server lỗi (VD HTTP 404), các server còn lại trong `amap` vẫn emit link bình thường.
 - **Fallback dữ liệu thiếu:**
   - TMDB/Cinemeta lỗi → vẫn hiển thị đầy đủ dữ liệu từ Nguồn C, fallback diễn viên từ chuỗi `detail.casts`.
-  - `/poster` gọi detail bị timeout 6s → fallback tính badge từ `language` và `current_episode` của list item.
+  - `/poster` không gọi API chi tiết; tính badge trực tiếp từ `language` và `current_episode` của list item (nếu `current_episode` rỗng, là trailer/sắp chiếu/tập `0`, hoặc không có dấu hiệu phát được khi thiếu `language` → hiển thị `"Trailer"`).
   - Phim chưa có tập → đặt `comingSoon = true`.
   - Phát hiện Arc liên tục trên TMDB (`detectContinuousSeasonArcStartEpisode` & `resolveTargetTmdbSeason`): tự động khớp đúng season/offset tập khi Nguồn C đánh số tập khác TMDB.
 
@@ -266,7 +267,7 @@ Package gốc: `com.nguonc` (tại `NguonCProvider/src/main/kotlin/com/nguonc/`)
 |---|---|---|
 | **Network & API Client** | `NguonCApi` (8 endpoint, headers, siteUrl/apiBaseUrl) | Cơ chế LRU+TTL cache, in-flight dedup (`inFlightRequests`), `fetchWithSingleRetry`, `fetchExternalMeta` (TMDB + Cinemeta) |
 | **DTO & Models** | `NguonCListResponse`, `NguonCFilmItem`, `NguonCMovieDetail`, `NguonCEpisodeServer`, `StreamC*` | `NguonCLinkPayload`, `NguonCServerSource`, `Tmdb*`, `Cinemeta*`, `PosterBadge`, `EpisodeMeta`, `ExternalMeta`, `ServerSeasonSection` |
-| **Parser & UI Mapping** | `extractSlug`, `extractCategories`, `resolveVerticalPoster`/`Backdrop` (quy tắc đảo trường của Nguồn C) | `parseYear`, `parseDurationMinutes`, `normalizeAgeRatingLabel`, `normalizeEpisodeSpec`, `normalizeServerDisplayName`, `classifyServerKind`, `computePosterBadgesFromDetail`, `toSearchResponse`, `toLoadResponse`, `hasNextPage` |
+| **Parser & UI Mapping** | `extractSlug`, `extractCategories`, `resolveVerticalPoster`/`Backdrop` (quy tắc đảo trường của Nguồn C) | `parseYear`, `parseDurationMinutes`, `normalizeAgeRatingLabel`, `normalizeEpisodeSpec`, `normalizeServerDisplayName`, `classifyServerKind`, `computePosterBadgesFromListItem`, `toSearchResponse`, `toLoadResponse`, `hasNextPage` |
 | **Playback & Proxy** | `NguonCResolver` (logic StreamC bootstrap & `aesgcm-v1` / `#ENC-AESGCM`) | `NguonCProvider.loadLinks` (orchestration ưu tiên server + `amap` + dedup), `LocalHlsProxy` (HLS `.ts` rewrite, `Range/206`, `/poster` badge renderer) |
 
 ---
@@ -283,7 +284,7 @@ Package gốc: `com.nguonc` (tại `NguonCProvider/src/main/kotlin/com/nguonc/`)
 
 ## 13. Checklist Kiểm tra Tính Tương đồng Sau Tích hợp
 
-- [ ] Trang chủ hiển thị đủ danh mục, ảnh poster dọc không bị méo/cắt, badge âm thanh + số tập hiển thị đúng góc trên-phải.
+- [ ] Trang chủ hiển thị đủ danh mục, ảnh poster dọc không bị méo/cắt, badge tên máy chủ (`Lồng tiếng`, `Thuyết minh`, `Phụ đề`, `Trailer`) hiển thị đúng góc trên-phải (không kèm số tập, không gọi API chi tiết).
 - [ ] Chỉ phim CAM/HDCAM/CamRip mới có `SearchQuality` góc trên-trái; phim HD/FHD không có.
 - [ ] Cuộn trang chủ và tìm kiếm phân trang (`hasNext`) hoạt động mượt, không lặp item giữa các trang.
 - [ ] Tìm kiếm hiển thị `"Tên Việt (Tên Gốc)"` khi có tên gốc khác biệt.

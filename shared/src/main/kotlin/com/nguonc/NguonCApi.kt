@@ -45,7 +45,7 @@ class NguonCApi(
     )
 
     private class CacheEntry(
-        val body: String,
+        @Volatile var body: String?,
         val expiresAtMs: Long,
         @Volatile var parsed: Any? = null,
     )
@@ -100,13 +100,27 @@ class NguonCApi(
     private fun parseCachedList(entry: CacheEntry?): NguonCListResponse? {
         if (entry == null) return null
         (entry.parsed as? NguonCListResponse)?.let { return it }
-        return NguonCParser.parseListResponse(entry.body)?.also { entry.parsed = it }
+        synchronized(entry) {
+            (entry.parsed as? NguonCListResponse)?.let { return it }
+            val raw = entry.body ?: return null
+            return NguonCParser.parseListResponse(raw)?.also {
+                entry.parsed = it
+                entry.body = null // Release raw JSON string once parsed to cut heap usage
+            }
+        }
     }
 
     private fun parseCachedDetail(entry: CacheEntry?): NguonCDetailResponse? {
         if (entry == null) return null
         (entry.parsed as? NguonCDetailResponse)?.let { return it }
-        return NguonCParser.parseDetailResponse(entry.body)?.also { entry.parsed = it }
+        synchronized(entry) {
+            (entry.parsed as? NguonCDetailResponse)?.let { return it }
+            val raw = entry.body ?: return null
+            return NguonCParser.parseDetailResponse(raw)?.also {
+                entry.parsed = it
+                entry.body = null // Release raw JSON string once parsed to cut heap usage
+            }
+        }
     }
 
     private fun encodePathSegment(segment: String): String {
@@ -1097,8 +1111,8 @@ class NguonCApi(
                 val result = performGet(url, headers, timeoutSec, allowDiskCache = isExternalApi)
                 when (result.code) {
                     200 -> {
-                        val text = result.body.trim()
-                        return text.takeIf { it.startsWith("{") || it.startsWith("[") }
+                        val raw = result.body
+                        return raw.takeIf { isLikelyJsonBody(it) }
                     }
                     // Client errors (404 missing movie/filter, 422 invalid param) or rate limit 429: do not hammer
                     400, 401, 403, 404, 422, 429 -> return null
@@ -1151,8 +1165,8 @@ class NguonCApi(
         private const val EXTERNAL_META_TIMEOUT_SECONDS = 6L
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 450L
-        private const val MAX_CACHE_ENTRIES = 300
-        private const val MAX_EXTERNAL_META_CACHE_ENTRIES = 96
+        private const val MAX_CACHE_ENTRIES = 128
+        private const val MAX_EXTERNAL_META_CACHE_ENTRIES = 64
         private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
         private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L
@@ -1168,5 +1182,15 @@ class NguonCApi(
 
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private val IMDB_ID_REGEX = Regex("""^tt\d+$""", RegexOption.IGNORE_CASE)
+
+        private fun isLikelyJsonBody(body: String): Boolean {
+            for (i in 0 until body.length) {
+                val c = body[i]
+                if (!c.isWhitespace()) {
+                    return c == '{' || c == '['
+                }
+            }
+            return false
+        }
     }
 }

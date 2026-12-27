@@ -201,7 +201,11 @@ class KKPhimIntegrationTest {
                 .split('|')
                 .filter { it.isNotBlank() }
                 .map { URLDecoder.decode(it, "UTF-8") }
-            assertTrue("Rendered poster must carry valid audio/episode badges ($kkPosterUrl -> $badges)", badges.isNotEmpty())
+            assertTrue("Rendered poster must carry valid server badges ($kkPosterUrl -> $badges)", badges.isNotEmpty())
+            assertTrue(
+                "Rendered KKPhim badges must contain only server names without episode numbers ($badges)",
+                badges.all { it in setOf("Lồng tiếng", "Thuyết minh", "Phụ đề", "Trailer") },
+            )
             resp.body.bytes()
         }
 

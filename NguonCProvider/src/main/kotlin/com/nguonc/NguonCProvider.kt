@@ -88,7 +88,8 @@ class NguonCProvider(
             requestedPage = safePage,
             itemCount = mapped.size,
         )
-        if (hasNext) api.prefetchCatalogPage(request.data, safePage + 1)
+        // Avoid doubling initial Home requests (8 catalogs x 2 pages = 16); prefetch only once user scrolls deeper.
+        if (hasNext && safePage >= 2) api.prefetchCatalogPage(request.data, safePage + 1)
 
         return newHomePageResponse(
             list = HomePageList(
@@ -125,7 +126,7 @@ class NguonCProvider(
             requestedPage = safePage,
             itemCount = mapped.size,
         )
-        if (hasNext) api.prefetchSearchPage(query, safePage + 1)
+        if (hasNext && safePage >= 2) api.prefetchSearchPage(query, safePage + 1)
         return newSearchResponseList(mapped, hasNext)
     }
 

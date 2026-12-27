@@ -448,7 +448,7 @@ class NguonCProviderTest {
     }
 
     @Test
-    fun `test poster badges CAM-only quality per-server episode counts movie servers and priority order`() = runBlocking {
+    fun `test poster badges CAM-only quality server-only labels priority order and list-only proxy`() = runBlocking {
         // 1. Quality badge: hidden unless CAM
         assertNull(NguonCParser.parseSearchQuality("HD", "FULL"))
         assertNull(NguonCParser.parseSearchQuality("FHD", "Tập 12"))
@@ -459,140 +459,78 @@ class NguonCProviderTest {
         assertEquals(SearchQuality.HdCam, NguonCParser.parseSearchQuality("HDTC", null))
         assertEquals(SearchQuality.CamRip, NguonCParser.parseSearchQuality("CAMRIP", null))
 
-        // 2. Series: multiple sources of same server type (e.g. Lồng Tiếng FPTPlay + VieON) collapse into 1 badge
-        // showing the max episode number across those sources, keeping all 3 canonical labels (Lồng tiếng -> Thuyết minh -> Phụ đề)
-        val seriesDetail = NguonCMovieDetail(
-            name = "Phim Bộ Đa Nguồn",
-            slug = "phim-bo-da-nguon",
-            totalEpisodes = 30,
-            currentEpisode = "Tập 25",
-            episodes = listOf(
-                NguonCEpisodeServer(
-                    serverName = "Vietsub #1",
-                    items = (1..25).map {
-                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed1.streamc.xyz/embed.php?hash=vs$it")
-                    } + NguonCEpisodeItem(name = "Trailer", slug = "trailer", embed = "https://embed1.streamc.xyz/embed.php?hash=tr")
-                ),
-                NguonCEpisodeServer(
-                    serverName = "Vietsub #2",
-                    items = (1..20).map {
-                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed2.streamc.xyz/embed.php?hash=vsb$it")
-                    }
-                ),
-                NguonCEpisodeServer(
-                    serverName = "Thuyết minh #1",
-                    items = (1..18).map {
-                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed3.streamc.xyz/embed.php?hash=tm$it")
-                    }
-                ),
-                NguonCEpisodeServer(
-                    serverName = "Lồng Tiếng (FPTPlay)",
-                    items = (1..12).map {
-                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed4.streamc.xyz/embed.php?hash=ltf$it")
-                    }
-                ),
-                NguonCEpisodeServer(
-                    serverName = "Lồng Tiếng (VieON)",
-                    items = (1..16).map {
-                        NguonCEpisodeItem(name = "$it", slug = "tap-$it", embed = "https://embed5.streamc.xyz/embed.php?hash=ltv$it")
-                    }
-                ),
-            ),
-        )
-        val seriesBadges = NguonCParser.computePosterBadgesFromDetail(seriesDetail, "films/danh-sach/phim-bo")
-        assertEquals(
-            listOf("Lồng tiếng 16", "Thuyết minh 18", "Phụ đề 25"),
-            seriesBadges.map { it.displayText },
-        )
-
-        // 3. Movie (Phim lẻ): show all 3 available server types without episode counts, ordered Lồng tiếng -> Thuyết minh -> Phụ đề
-        val movieDetail = NguonCMovieDetail(
-            name = "Phim Lẻ Đa Server",
-            slug = "phim-le-da-server",
-            totalEpisodes = 1,
-            currentEpisode = "FULL",
-            episodes = listOf(
-                NguonCEpisodeServer(
-                    serverName = "Vietsub #1",
-                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed1.streamc.xyz/embed.php?hash=m1"))
-                ),
-                NguonCEpisodeServer(
-                    serverName = "Thuyết minh #1",
-                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed2.streamc.xyz/embed.php?hash=m2"))
-                ),
-                NguonCEpisodeServer(
-                    serverName = "Lồng Tiếng (FPTPlay)",
-                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed3.streamc.xyz/embed.php?hash=m3"))
-                ),
-                NguonCEpisodeServer(
-                    serverName = "Lồng Tiếng (VieON)",
-                    items = listOf(NguonCEpisodeItem(name = "FULL", slug = "full", embed = "https://embed4.streamc.xyz/embed.php?hash=m4"))
-                ),
-            ),
-        )
-        val movieBadges = NguonCParser.computePosterBadgesFromDetail(movieDetail, "films/danh-sach/phim-le")
+        // 2. Server-only badges (no episode numbers), ordered Lồng tiếng -> Thuyết minh -> Phụ đề
         assertEquals(
             listOf("Lồng tiếng", "Thuyết minh", "Phụ đề"),
-            movieBadges.map { it.displayText },
+            NguonCParser.computePosterBadgesFromListItem("Vietsub + Thuyết minh + Lồng tiếng", "Tập 25").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Thuyết minh", "Phụ đề"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub + Thuyết minh", "FULL").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Trailer").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Phụ đề"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 07").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Phụ đề"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 01").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Phụ đề"),
+            NguonCParser.computePosterBadgesFromListItem(null, "Tập 07").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem(null, "Đang cập nhật").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 0").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 0/12").map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 00").map { it.displayText },
         )
 
-        // 4. Trailer badge when film has no playable sources (empty servers or trailer-only items)
-        val emptyUpcomingDetail = NguonCMovieDetail(
-            name = "Phim Sắp Chiếu",
-            slug = "phim-sap-chieu",
-            totalEpisodes = 16,
-            currentEpisode = "Trailer",
-            episodes = emptyList(),
+        // 2b. Bitmask canonicalization & precomputed header table (zero-alloc hot path)
+        assertEquals(
+            NguonCParser.computePosterBadgeMask("Vietsub", "Tập 1"),
+            NguonCParser.computePosterBadgeMask("Phụ đề", "Tập 12"),
         )
         assertEquals(
-            listOf("Trailer"),
-            NguonCParser.computePosterBadgesFromDetail(emptyUpcomingDetail, "films/danh-sach/phim-bo").map { it.displayText },
+            NguonCParser.BADGE_MASK_TRAILER,
+            NguonCParser.computePosterBadgeMask("Vietsub", "Tập 0"),
+        )
+        val allThreeMask = NguonCParser.computePosterBadgeMask("Vietsub + Thuyết minh + Lồng tiếng", "Tập 25")
+        assertEquals(7, allThreeMask)
+        assertEquals(
+            listOf("Lồng tiếng", "Thuyết minh", "Phụ đề"),
+            NguonCParser.badgesFromMask(allThreeMask).map { it.displayText },
+        )
+        assertEquals(
+            listOf("Lồng tiếng", "Thuyết minh", "Phụ đề"),
+            NguonCParser.badgeHeaderFromMask(allThreeMask).split('|').map { java.net.URLDecoder.decode(it, "UTF-8") },
         )
 
-        val trailerOnlyDetail = NguonCMovieDetail(
-            name = "Phim Chỉ Có Trailer",
-            slug = "phim-chi-co-trailer",
-            totalEpisodes = 1,
-            currentEpisode = "Trailer",
-            episodes = listOf(
-                NguonCEpisodeServer(
-                    serverName = "Vietsub #1",
-                    items = listOf(
-                        NguonCEpisodeItem(name = "Trailer", slug = "tap-trailer", embed = "https://embed1.streamc.xyz/embed.php?hash=tr1")
-                    ),
-                )
-            ),
-        )
-        assertEquals(
-            listOf("Trailer"),
-            NguonCParser.computePosterBadgesFromDetail(trailerOnlyDetail, "films/danh-sach/phim-le").map { it.displayText },
-        )
-        assertEquals(
-            listOf("Trailer"),
-            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Trailer", isSeries = true).map { it.displayText },
-        )
-        assertEquals(
-            listOf("Phụ đề 7"),
-            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 07", isSeries = true).map { it.displayText },
-        )
-        assertEquals(
-            listOf("Phụ đề 1"),
-            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 01", isSeries = true).map { it.displayText },
-        )
-        assertEquals(
-            listOf("Trailer"),
-            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 0", isSeries = true).map { it.displayText },
-        )
-        assertEquals(
-            listOf("Trailer"),
-            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 0/12", isSeries = true).map { it.displayText },
-        )
-        assertEquals(
-            listOf("Trailer"),
-            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 00", isSeries = true).map { it.displayText },
-        )
+        // 2c. Oversized poster inSampleSize must never drop below MAX_CRISP_POSTER_WIDTH (1080)
+        assertEquals(1, LocalHlsProxy.computeSampleSizeForMaxWidth(336))
+        assertEquals(1, LocalHlsProxy.computeSampleSizeForMaxWidth(720))
+        assertEquals(1, LocalHlsProxy.computeSampleSizeForMaxWidth(1080))
+        assertEquals(1, LocalHlsProxy.computeSampleSizeForMaxWidth(2000))
+        assertEquals(2, LocalHlsProxy.computeSampleSizeForMaxWidth(2160))
+        assertEquals(2, LocalHlsProxy.computeSampleSizeForMaxWidth(3000))
+        assertEquals(4, LocalHlsProxy.computeSampleSizeForMaxWidth(4320))
 
-        // 5. Top-right safe viewport & crisp HD upscaling math (including tall 9:16 posters like 338x600 / 369x600)
+        // 3. Top-right safe viewport & crisp HD upscaling math (including tall 9:16 posters like 338x600 / 369x600)
         val safeBox = LocalHlsProxy.computeTopRightSafeViewport(336, 504)
         assertTrue("Left/Right centerCrop inset must be > 8px on 336x504 poster (got ${safeBox.left})", safeBox.left > 8f)
         assertEquals(336f - safeBox.left, safeBox.right, 0.01f)
@@ -625,57 +563,56 @@ class NguonCProviderTest {
             scaledMetrics.marginTop + scaledMetrics.pillHeight * 3f + scaledMetrics.gapY * 2f < 1080f * 0.45f,
         )
 
-        // 6. Gap + SP episode max calculation
-        val gapDetail = NguonCMovieDetail(
-            name = "Gap",
-            slug = "gap",
-            totalEpisodes = 30,
-            currentEpisode = "Tập 28",
-            episodes = listOf(
-                NguonCEpisodeServer(
-                    "Vietsub #1",
-                    listOf(
-                        NguonCEpisodeItem(name = "1", slug = "tap-1", embed = "https://e1.streamc.xyz/embed.php?hash=a"),
-                        NguonCEpisodeItem(name = "28", slug = "tap-28", embed = "https://e1.streamc.xyz/embed.php?hash=b"),
-                        NguonCEpisodeItem(name = "SP 3", slug = "sp-3", embed = "https://e1.streamc.xyz/embed.php?hash=c"),
-                    ),
-                ),
-            ),
+        // 4. Live end-to-end /poster proxy check from list item data only (zero detail API calls)
+        val detailCalls = AtomicInteger(0)
+        val countingApi = NguonCApi(
+            httpFetcher = { url, headers, _ ->
+                if (url.contains("/api/film/")) detailCalls.incrementAndGet()
+                val reqBuilder = Request.Builder().url(url).get()
+                headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+                okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    NguonCApi.HttpResult(resp.code, resp.body.string())
+                }
+            }
         )
-        assertEquals(
-            listOf("Phụ đề 28"),
-            NguonCParser.computePosterBadgesFromDetail(gapDetail, "films/danh-sach/phim-bo").map { it.displayText },
-        )
-
-        // 7. Live end-to-end /poster proxy check
-        val liveProvider = createLiveProvider()
-        val liveDetail = liveProvider.api.getFilmDetail("cau-lac-bo-bao-thu")?.movie
-        assertNotNull("cau-lac-bo-bao-thu must exist on live API", liveDetail)
+        val liveProvider = NguonCProvider(api = countingApi)
+        val listPage = liveProvider.api.getCatalogBySlug("phim-bo", page = 1)
+        val sampleItem = listPage?.items?.firstOrNull { !it.thumbUrl.isNullOrBlank() && !it.language.isNullOrBlank() }
+        assertNotNull("Must find a live phim-bo list item with poster and language", sampleItem)
         val rawThumb = NguonCParser.resolveVerticalPoster(
-            liveDetail!!.thumbUrl,
-            liveDetail.thumbUrlWebp,
-            liveDetail.posterUrl,
-            liveDetail.posterUrlWebp,
+            sampleItem!!.thumbUrl,
+            sampleItem.thumbUrlWebp,
+            sampleItem.posterUrl,
+            sampleItem.posterUrlWebp,
         )
         assertNotNull(rawThumb)
+        val expectedBadges = NguonCParser.computePosterBadgesFromListItem(sampleItem.language, sampleItem.currentEpisode)
+            .map { it.displayText }
+        val expectedMask = NguonCParser.computePosterBadgeMask(sampleItem.language, sampleItem.currentEpisode)
         val proxyPosterUrl = LocalHlsProxy.buildPosterUrl(
-            slug = "cau-lac-bo-bao-thu",
             rawPosterUrl = rawThumb!!,
-            fallbackLanguage = liveDetail.language,
-            fallbackCurrentEpisode = liveDetail.currentEpisode,
-            isSeriesHint = true,
-            catalogPath = "films/danh-sach/phim-bo",
+            language = sampleItem.language,
+            currentEpisode = sampleItem.currentEpisode,
         )
-        assertTrue("Poster URL must include cache-busting v12 version param", proxyPosterUrl.contains("v=v12&"))
+        assertTrue("Poster URL must include cache-busting v14 version param", proxyPosterUrl.contains("v=v14&"))
+        assertTrue("Poster URL must carry compact badge mask param b=$expectedMask", proxyPosterUrl.contains("&b=$expectedMask"))
+        assertFalse("Poster URL must not send slug for detail lookup", proxyPosterUrl.contains("&s="))
+        assertFalse("Poster URL must not send raw language/episode strings when mask is present", proxyPosterUrl.contains("&l=") || proxyPosterUrl.contains("&e="))
         okHttpClient.newCall(Request.Builder().url(proxyPosterUrl).get().build()).execute().use { resp ->
             assertEquals(200, resp.code)
+            assertEquals("public, max-age=1800", resp.header("Cache-Control"))
             val bodyBytes = resp.body.bytes()
             assertTrue("Proxied poster must contain valid image bytes", bodyBytes.size > 1024)
             val rawBadgeHdr = resp.header("X-NguonC-Badges").orEmpty()
             val decodedBadges = rawBadgeHdr.split('|')
                 .filter { it.isNotBlank() }
                 .map { java.net.URLDecoder.decode(it, "UTF-8") }
-            assertEquals(listOf("Thuyết minh 17", "Phụ đề 12"), decodedBadges)
+            assertEquals(expectedBadges, decodedBadges)
+            assertTrue(
+                "Badges must contain only server names without episode numbers (got $decodedBadges)",
+                decodedBadges.all { it in setOf("Lồng tiếng", "Thuyết minh", "Phụ đề", "Trailer") },
+            )
+            assertEquals("Poster proxy must never call /api/film/{slug}", 0, detailCalls.get())
         }
     }
     @Test

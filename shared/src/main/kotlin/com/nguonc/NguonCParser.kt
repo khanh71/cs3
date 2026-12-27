@@ -210,10 +210,9 @@ object NguonCParser {
     data class PosterBadge(
         val kind: AudioServerKind,
         val label: String,
-        val episodeCount: Int? = null,
     ) {
         val displayText: String
-            get() = if (episodeCount != null && episodeCount > 0) "$label $episodeCount" else label
+            get() = label
     }
 
     data class EpisodeMeta(
@@ -739,14 +738,26 @@ object NguonCParser {
      * Standard qualities (HD, FHD, 4K, WebDL, BluRay, SD) return null so no quality badge is shown on the poster.
      */
     fun parseSearchQuality(quality: String?, currentEpisode: String? = null): SearchQuality? {
-        val combined = listOfNotNull(quality, currentEpisode).joinToString(" ").trim()
-        if (combined.isBlank()) return null
+        val hasCandidate = (quality != null && mayContainCamQuality(quality)) ||
+            (currentEpisode != null && mayContainCamQuality(currentEpisode))
+        if (!hasCandidate) return null
+        val combined = when {
+            quality.isNullOrBlank() -> currentEpisode!!.trim()
+            currentEpisode.isNullOrBlank() -> quality.trim()
+            else -> "$quality $currentEpisode".trim()
+        }
         return when {
             HDCAM_REGEX.containsMatchIn(combined) -> SearchQuality.HdCam
             CAMRIP_REGEX.containsMatchIn(combined) -> SearchQuality.CamRip
             CAM_REGEX.containsMatchIn(combined) -> SearchQuality.Cam
             else -> null
         }
+    }
+
+    private fun mayContainCamQuality(text: String): Boolean {
+        return text.contains("cam", ignoreCase = true) ||
+            text.contains("hdtc", ignoreCase = true) ||
+            text.contains("hdts", ignoreCase = true)
     }
 
     fun foldVietnameseAscii(input: String?): String {
@@ -802,28 +813,6 @@ object NguonCParser {
         return nameIsTrailer && slugIsTrailer
     }
 
-    private fun resolveCanonicalAudioBadgeKind(
-        rawServerName: String?,
-        fallbackLanguage: String?,
-    ): AudioServerKind {
-        val direct = classifyServerKind(rawServerName)
-        if (direct == AudioServerKind.LONG_TIENG ||
-            direct == AudioServerKind.THUYET_MINH ||
-            direct == AudioServerKind.PHU_DE
-        ) {
-            return direct
-        }
-        val fromLang = classifyServerKind(fallbackLanguage)
-        return if (fromLang == AudioServerKind.LONG_TIENG ||
-            fromLang == AudioServerKind.THUYET_MINH ||
-            fromLang == AudioServerKind.PHU_DE
-        ) {
-            fromLang
-        } else {
-            AudioServerKind.PHU_DE
-        }
-    }
-
     private fun countDistinctEpisodesFast(
         servers: List<NguonCEpisodeServer>?,
         stopNonTrailerAfter: Int = Int.MAX_VALUE,
@@ -865,94 +854,53 @@ object NguonCParser {
         return allKeys.size to nonTrailerKeys.size
     }
 
-    /**
-     * Computes poster server badges from real `/api/film/{slug}` detail data without constructing
-     * intermediate episode maps or sorting lists.
-     */
-    fun computePosterBadgesFromDetail(
-        detail: NguonCMovieDetail,
-        catalogPath: String? = null,
-    ): List<PosterBadge> {
-        val trailerBadge = listOf(PosterBadge(kind = AudioServerKind.TRAILER, label = AudioServerKind.TRAILER.defaultLabel))
-        val servers = detail.episodes
-        if (servers.isNullOrEmpty()) return trailerBadge
+    private const val BADGE_BIT_LONG_TIENG = 1
+    private const val BADGE_BIT_THUYET_MINH = 2
+    private const val BADGE_BIT_PHU_DE = 4
+    private const val BADGE_BIT_TRAILER = 8
+    const val BADGE_MASK_TRAILER = BADGE_BIT_TRAILER
 
-        val categories = extractCategories(detail.category)
-        val formats = categories.entries
-            .firstOrNull { foldVietnameseAscii(it.key) == "dinh dang" }
-            ?.value.orEmpty()
-        val totalEpisodes = parsePositiveInt(detail.totalEpisodes)
-        val (_, nonTrailerEpisodeCount) = countDistinctEpisodesFast(servers, stopNonTrailerAfter = 1)
-        val isSeries = isSeriesFromCounts(
-            detail = detail,
-            formats = formats,
-            totalEpisodes = totalEpisodes,
-            nonTrailerEpisodeCount = nonTrailerEpisodeCount,
-            catalogPath = catalogPath,
-        )
-
-        val maxEpisodeByKind = LinkedHashMap<AudioServerKind, Int?>()
-        for (server in servers) {
-            val items = server.items ?: continue
-            var hasPlayable = false
-            var serverMaxEp: Int? = null
-
-            for (ep in items) {
-                val hasEmbed = normalizeHttpUrl(ep.embed) != null
-                val hasM3u8 = normalizeHttpUrl(ep.m3u8) != null
-                if ((!hasEmbed && !hasM3u8) || isPureTrailerItem(ep.name, ep.slug)) continue
-
-                hasPlayable = true
-                if (isSeries) {
-                    val n = parseEpisodeNumericValue(
-                        ep.name?.trim().orEmpty(),
-                        ep.slug?.trim().orEmpty(),
-                    )?.toInt()?.takeIf { it > 0 }
-                    if (n != null && (serverMaxEp == null || n > serverMaxEp)) {
-                        serverMaxEp = n
-                    }
+    private val BADGE_LIST_BY_MASK: Array<List<PosterBadge>> = Array(16) { mask ->
+        if (mask == 0 || (mask and BADGE_BIT_TRAILER) != 0) {
+            listOf(PosterBadge(kind = AudioServerKind.TRAILER, label = AudioServerKind.TRAILER.defaultLabel))
+        } else {
+            buildList(3) {
+                if ((mask and BADGE_BIT_LONG_TIENG) != 0) {
+                    add(PosterBadge(kind = AudioServerKind.LONG_TIENG, label = AudioServerKind.LONG_TIENG.defaultLabel))
                 }
-            }
-            if (!hasPlayable) continue
-
-            val canonicalKind = resolveCanonicalAudioBadgeKind(server.serverName, detail.language)
-            if (!isSeries) {
-                if (!maxEpisodeByKind.containsKey(canonicalKind)) {
-                    maxEpisodeByKind[canonicalKind] = null
+                if ((mask and BADGE_BIT_THUYET_MINH) != 0) {
+                    add(PosterBadge(kind = AudioServerKind.THUYET_MINH, label = AudioServerKind.THUYET_MINH.defaultLabel))
                 }
-            } else {
-                val prevMax = maxEpisodeByKind[canonicalKind]
-                if (!maxEpisodeByKind.containsKey(canonicalKind) ||
-                    (serverMaxEp != null && (prevMax == null || serverMaxEp > prevMax))
-                ) {
-                    maxEpisodeByKind[canonicalKind] = serverMaxEp
+                if ((mask and BADGE_BIT_PHU_DE) != 0) {
+                    add(PosterBadge(kind = AudioServerKind.PHU_DE, label = AudioServerKind.PHU_DE.defaultLabel))
                 }
             }
         }
-
-        if (maxEpisodeByKind.isEmpty()) return trailerBadge
-
-        return maxEpisodeByKind.entries
-            .map { (kind, maxEp) ->
-                PosterBadge(
-                    kind = kind,
-                    label = kind.defaultLabel,
-                    episodeCount = if (isSeries) maxEp else null,
-                )
-            }
-            .sortedBy { it.kind.priority }
     }
 
+    private val BADGE_HEADER_BY_MASK: Array<String> = Array(16) { mask ->
+        BADGE_LIST_BY_MASK[mask].joinToString("|") {
+            java.net.URLEncoder.encode(it.displayText, "UTF-8")
+        }
+    }
+
+    fun normalizeBadgeMask(rawMask: Int): Int {
+        val masked = rawMask and 0x0F
+        return if (masked == 0 || (masked and BADGE_BIT_TRAILER) != 0) BADGE_BIT_TRAILER else masked
+    }
+
+    fun badgesFromMask(mask: Int): List<PosterBadge> = BADGE_LIST_BY_MASK[normalizeBadgeMask(mask)]
+
+    fun badgeHeaderFromMask(mask: Int): String = BADGE_HEADER_BY_MASK[normalizeBadgeMask(mask)]
+
     /**
-     * Fallback badge computation from list-level fields (`language`, `current_episode`) used only when
-     * `/api/film/{slug}` cannot be reached within timeout.
+     * Zero-allocation bitmask computation for list-level poster badges (`Lồng tiếng`, `Thuyết minh`, `Phụ đề`, `Trailer`).
+     * Allows `/poster` URLs and caches to share identical canonical keys regardless of raw episode text variations.
      */
-    fun computePosterBadgesFromListItem(
+    fun computePosterBadgeMask(
         language: String?,
         currentEpisode: String?,
-        isSeries: Boolean,
-    ): List<PosterBadge> {
-        val trailerBadge = listOf(PosterBadge(kind = AudioServerKind.TRAILER, label = AudioServerKind.TRAILER.defaultLabel))
+    ): Int {
         val foldedCur = foldVietnameseAscii(currentEpisode)
         if (foldedCur.isEmpty() ||
             foldedCur.contains("trailer") ||
@@ -962,42 +910,40 @@ object NguonCParser {
             foldedCur == "0" ||
             ZERO_EPISODE_CURRENT_REGEX.containsMatchIn(foldedCur)
         ) {
-            return trailerBadge
+            return BADGE_BIT_TRAILER
         }
 
-        val epCount = if (isSeries) extractCurrentEpisodeCount(currentEpisode) else null
         val foldedLang = foldVietnameseAscii(language)
-
-        val detectedKinds = buildList {
+        var mask = 0
+        if (foldedLang.isNotEmpty()) {
             if (foldedLang.contains("long tieng") || foldedLang.contains("longtieng") || DUB_TOKEN_REGEX.containsMatchIn(foldedLang)) {
-                add(AudioServerKind.LONG_TIENG)
+                mask = mask or BADGE_BIT_LONG_TIENG
             }
             if (foldedLang.contains("thuyet minh") || foldedLang.contains("thuyetminh")) {
-                add(AudioServerKind.THUYET_MINH)
+                mask = mask or BADGE_BIT_THUYET_MINH
             }
             if (foldedLang.contains("vietsub") || foldedLang.contains("viet sub") || foldedLang.contains("phu de") ||
                 foldedLang.contains("phude") || SUB_TOKEN_REGEX.containsMatchIn(foldedLang)
             ) {
-                add(AudioServerKind.PHU_DE)
-            }
-        }.sortedBy { it.priority }
-
-        if (detectedKinds.isEmpty()) {
-            return if (!isSeries && !foldedCur.contains("full") || (isSeries && epCount == null && !foldedCur.contains("hoan tat"))) {
-                trailerBadge
-            } else {
-                listOf(PosterBadge(kind = AudioServerKind.PHU_DE, label = AudioServerKind.PHU_DE.defaultLabel, episodeCount = epCount))
+                mask = mask or BADGE_BIT_PHU_DE
             }
         }
 
-        return detectedKinds.map { kind ->
-            PosterBadge(
-                kind = kind,
-                label = kind.defaultLabel,
-                episodeCount = epCount,
-            )
+        if (mask == 0) {
+            val hasPlayableMarker = foldedCur.contains("full") || hasSeriesCurrentEpisodeMarker(currentEpisode)
+            return if (hasPlayableMarker) BADGE_BIT_PHU_DE else BADGE_BIT_TRAILER
         }
+        return mask
     }
+
+    /**
+     * Computes poster server badges strictly from list-level fields (`language`, `current_episode`),
+     * displaying only server names (`Lồng tiếng`, `Thuyết minh`, `Phụ đề`, `Trailer`) without episode counts.
+     */
+    fun computePosterBadgesFromListItem(
+        language: String?,
+        currentEpisode: String?,
+    ): List<PosterBadge> = badgesFromMask(computePosterBadgeMask(language, currentEpisode))
 
     fun parseQualityPixelValue(quality: String?): Int {
         val q = quality?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -1130,13 +1076,21 @@ object NguonCParser {
         item: NguonCFilmItem,
         catalogPath: String? = null,
     ): Boolean {
-        val totalEps = parsePositiveInt(item.totalEpisodes)
         val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
         val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
             catalogPath?.contains("tv-shows", ignoreCase = true) == true
+        return isSeriesFromListItemFlags(item, catalogIsMovie, catalogIsSeries)
+    }
+
+    private fun isSeriesFromListItemFlags(
+        item: NguonCFilmItem,
+        catalogIsMovie: Boolean,
+        catalogIsSeries: Boolean,
+    ): Boolean {
+        val totalEps = parsePositiveInt(item.totalEpisodes)
         val curIndicatesSeries = hasSeriesCurrentEpisodeMarker(item.currentEpisode)
         val curIndicatesFullMovie = hasFullMovieCurrentEpisodeMarker(item.currentEpisode)
-        val tmdbType = item.tmdb?.type?.trim()?.lowercase()
+        val tmdbType = item.tmdb?.type?.trim()?.lowercase(Locale.ROOT)
 
         return when {
             catalogIsMovie && (totalEps == null || totalEps <= 1) && !curIndicatesSeries -> false
@@ -1690,8 +1644,8 @@ object NguonCParser {
     }
 
     /**
-     * Single-pass mapping + slug deduplication for catalog/search pages (eliminates intermediate
-     * `.distinctBy` list allocation and handles whitespace/case variations in slugs).
+     * Single-pass mapping for catalog/search pages, hoisting per-page constants (`mainUrlClean`,
+     * `sourceId`, `catalogIsMovie`, `catalogIsSeries`) out of the item loop to cut per-card allocations.
      */
     fun MainAPI.mapDistinctSearchResponses(
         items: List<NguonCFilmItem>?,
@@ -1699,10 +1653,22 @@ object NguonCParser {
         catalogPath: String? = null,
     ): List<SearchResponse> {
         if (items.isNullOrEmpty()) return emptyList()
+        val mainUrlClean = this.mainUrl.trimEnd('/')
+        val sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(mainUrlClean)
+        val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
+        val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
+            catalogPath?.contains("tv-shows", ignoreCase = true) == true
         val result = ArrayList<SearchResponse>(items.size)
         for (item in items) {
             if (item.slug.isNullOrBlank()) continue
-            toSearchResponse(item, fromSearch = fromSearch, catalogPath = catalogPath)?.let { result.add(it) }
+            toSearchResponseInternal(
+                item = item,
+                fromSearch = fromSearch,
+                mainUrlClean = mainUrlClean,
+                sourceId = sourceId,
+                catalogIsMovie = catalogIsMovie,
+                catalogIsSeries = catalogIsSeries,
+            )?.let { result.add(it) }
         }
         return result
     }
@@ -1748,6 +1714,26 @@ object NguonCParser {
         fromSearch: Boolean = false,
         catalogPath: String? = null,
     ): SearchResponse? {
+        val mainUrlClean = this.mainUrl.trimEnd('/')
+        return toSearchResponseInternal(
+            item = item,
+            fromSearch = fromSearch,
+            mainUrlClean = mainUrlClean,
+            sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(mainUrlClean),
+            catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true,
+            catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
+                catalogPath?.contains("tv-shows", ignoreCase = true) == true,
+        )
+    }
+
+    private fun MainAPI.toSearchResponseInternal(
+        item: NguonCFilmItem,
+        fromSearch: Boolean,
+        mainUrlClean: String,
+        sourceId: String?,
+        catalogIsMovie: Boolean,
+        catalogIsSeries: Boolean,
+    ): SearchResponse? {
         val slug = item.slug?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val primaryName = item.name?.trim()?.takeIf { it.isNotBlank() }
             ?: item.originalName?.trim()?.takeIf { it.isNotBlank() }
@@ -1764,27 +1750,27 @@ object NguonCParser {
             primaryName
         }
 
-        val itemUrl = fixUrlNull("/phim/$slug") ?: "${this.mainUrl}/phim/$slug"
+        val itemUrl = if (mainUrlClean.isNotEmpty()) {
+            "$mainUrlClean/phim/$slug"
+        } else {
+            fixUrlNull("/phim/$slug") ?: "${this.mainUrl}/phim/$slug"
+        }
         val verticalPoster = resolveVerticalPoster(
             item.thumbUrl,
             item.thumbUrlWebp,
             item.posterUrl,
             item.posterUrlWebp,
-            baseUrl = this.mainUrl,
+            baseUrl = mainUrlClean,
         )
         val parsedYear = parseYear(item.year)
         val searchQuality = parseSearchQuality(item.quality, item.currentEpisode)
-        val isSeries = isSeriesFromListItem(item, catalogPath)
+        val isSeries = isSeriesFromListItemFlags(item, catalogIsMovie, catalogIsSeries)
 
-        val sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(this.mainUrl)
+        val badgeMask = computePosterBadgeMask(item.language, item.currentEpisode)
         val badgedPosterUrl = verticalPoster?.let { rawUrl ->
             LocalHlsProxy.buildPosterUrl(
-                slug = slug,
                 rawPosterUrl = rawUrl,
-                fallbackLanguage = item.language,
-                fallbackCurrentEpisode = item.currentEpisode,
-                isSeriesHint = isSeries,
-                catalogPath = catalogPath,
+                badgeMask = badgeMask,
                 sourceId = sourceId,
             )
         }
@@ -1813,18 +1799,6 @@ object NguonCParser {
                 this.quality = searchQuality
             }
         }
-    }
-
-    private fun extractCurrentEpisodeCount(currentEpisode: String?): Int? {
-        val text = currentEpisode?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        if (text.equals("FULL", ignoreCase = true)) return null
-        COMPLETED_RATIO_REGEX.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-            return it.takeIf { n -> n > 0 }
-        }
-        if (text.contains("Tập", ignoreCase = true) || text.contains("Tap", ignoreCase = true)) {
-            return DIGITS_REGEX.find(text)?.value?.toIntOrNull()?.takeIf { it > 0 }
-        }
-        return null
     }
 
     data class MappedEpisodeEntry(
