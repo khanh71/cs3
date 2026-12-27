@@ -197,6 +197,7 @@ object NguonCParser {
     private val DUB_TOKEN_REGEX = Regex("""\bdub(?:bed)?\b""", RegexOption.IGNORE_CASE)
     private val SUB_TOKEN_REGEX = Regex("""\bsub(?:bed)?\b""", RegexOption.IGNORE_CASE)
     private val PURE_TRAILER_REGEX = Regex("""^(?:tap-)?(?:trailer|preview|teaser)(?:[\s_-]*\d+)?$""", RegexOption.IGNORE_CASE)
+    private val ZERO_EPISODE_CURRENT_REGEX = Regex("""^tap\s*0+(?:$|[^\p{L}\p{N}.])""")
 
     enum class AudioServerKind(val priority: Int, val defaultLabel: String) {
         LONG_TIENG(0, "Lồng tiếng"),
@@ -959,7 +960,7 @@ object NguonCParser {
             foldedCur.contains("preview") ||
             foldedCur.contains("teaser") ||
             foldedCur == "0" ||
-            foldedCur.startsWith("tap 0")
+            ZERO_EPISODE_CURRENT_REGEX.containsMatchIn(foldedCur)
         ) {
             return trailerBadge
         }
@@ -1698,11 +1699,9 @@ object NguonCParser {
         catalogPath: String? = null,
     ): List<SearchResponse> {
         if (items.isNullOrEmpty()) return emptyList()
-        val seenSlugs = HashSet<String>(items.size * 2)
         val result = ArrayList<SearchResponse>(items.size)
         for (item in items) {
-            val normalizedSlug = item.slug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: continue
-            if (!seenSlugs.add(normalizedSlug)) continue
+            if (item.slug.isNullOrBlank()) continue
             toSearchResponse(item, fromSearch = fromSearch, catalogPath = catalogPath)?.let { result.add(it) }
         }
         return result

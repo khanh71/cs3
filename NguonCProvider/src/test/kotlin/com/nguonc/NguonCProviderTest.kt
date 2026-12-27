@@ -571,6 +571,26 @@ class NguonCProviderTest {
             listOf("Trailer"),
             NguonCParser.computePosterBadgesFromListItem("Vietsub", "Trailer", isSeries = true).map { it.displayText },
         )
+        assertEquals(
+            listOf("Phụ đề 7"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 07", isSeries = true).map { it.displayText },
+        )
+        assertEquals(
+            listOf("Phụ đề 1"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 01", isSeries = true).map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 0", isSeries = true).map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 0/12", isSeries = true).map { it.displayText },
+        )
+        assertEquals(
+            listOf("Trailer"),
+            NguonCParser.computePosterBadgesFromListItem("Vietsub", "Tập 00", isSeries = true).map { it.displayText },
+        )
 
         // 5. Top-right safe viewport & crisp HD upscaling math (including tall 9:16 posters like 338x600 / 369x600)
         val safeBox = LocalHlsProxy.computeTopRightSafeViewport(336, 504)
@@ -646,7 +666,7 @@ class NguonCProviderTest {
             isSeriesHint = true,
             catalogPath = "films/danh-sach/phim-bo",
         )
-        assertTrue("Poster URL must include cache-busting v10 version param", proxyPosterUrl.contains("v=v10&"))
+        assertTrue("Poster URL must include cache-busting v12 version param", proxyPosterUrl.contains("v=v12&"))
         okHttpClient.newCall(Request.Builder().url(proxyPosterUrl).get().build()).execute().use { resp ->
             assertEquals(200, resp.code)
             val bodyBytes = resp.body.bytes()
@@ -1335,7 +1355,7 @@ class NguonCProviderTest {
         val dummyProvider = NguonCProvider(api = cancelSafeApi)
         val dedupedResults = dummyProvider.search("conan")
         assertEquals("Cached parsed response must be reused with 0 additional HTTP calls", 1, apiCallCount.get())
-        assertEquals("Case/whitespace duplicate slugs ('conan' vs ' CONAN ') must deduplicate to 1 item", 1, dedupedResults.size)
+        assertEquals("API already dedupes; mapper must return items as-is (no client-side slug filtering)", 2, dedupedResults.size)
 
         // 4. Cross-mirror HTTP redirect on embed.php + concurrent in-flight stream resolution coalescing + duplicate source elimination
         val postCalls = AtomicInteger(0)

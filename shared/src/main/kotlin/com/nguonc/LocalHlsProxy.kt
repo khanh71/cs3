@@ -88,7 +88,7 @@ object LocalHlsProxy {
     // - Widest card (~2:3 to 0.690 in 3-col grids) drives vertical centerCrop safety (cropY)
     private const val CLOUDSTREAM_CARD_ASPECT = 0.632f
     private const val CLOUDSTREAM_CARD_MAX_ASPECT = 0.690f
-    private const val POSTER_RENDER_VERSION = "v10"
+    private const val POSTER_RENDER_VERSION = "v12"
     private val PREFERRED_PORTS = intArrayOf(43829, 43830, 43831, 43832)
 
     private data class CachedPoster(
@@ -1160,7 +1160,7 @@ object LocalHlsProxy {
         val safeBox = computeTopRightSafeViewport(targetWidth, targetHeight)
         val visibleWidth = safeBox.width.coerceAtLeast(120f)
         // Reference visible card width = 568px (corresponding to a 600x900 2:3 poster inside 0.632 card)
-        val viewportScale = (visibleWidth / 568f).coerceIn(0.6f, 2.5f)
+        val viewportScale = visibleWidth / 568f
         val badgeScale = viewportScale * badgeSizeMultiplier
 
         // Inset from visible top-right corner so CardView's rounded corner never clips the top pill
@@ -1204,7 +1204,7 @@ object LocalHlsProxy {
         var decoded: Bitmap? = null
         var workBitmap: Bitmap? = null
         return try {
-            permitAcquired = bitmapRenderSemaphore.tryAcquire(4, TimeUnit.SECONDS)
+            permitAcquired = bitmapRenderSemaphore.tryAcquire(20, TimeUnit.SECONDS)
             if (!permitAcquired) return null
 
             val opts = BitmapFactory.Options().apply {
