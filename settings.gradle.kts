@@ -9,4 +9,4 @@ pluginManagement {
 
 rootProject.name = "LotusStream"
 
-include("NguonC", "KKPhim", "VSMOV")
+include("NguonC", "KKPhim", "VSMOV", "KhoPhim")
