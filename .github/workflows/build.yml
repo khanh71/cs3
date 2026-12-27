@@ -87,6 +87,7 @@ jobs:
           mkdir -p publish_out
           cp NguonCProvider/build/*.cs3 publish_out/
           cp KKPhimProvider/build/*.cs3 publish_out/
+          cp VSMOVProvider/build/*.cs3 publish_out/
           cp build/plugins.json publish_out/
           ls -lh publish_out/
 
