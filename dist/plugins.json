@@ -49,10 +49,10 @@
     },
     {
         "iconUrl": "https://vsmov.com/favicon-vsm.png",
-        "fileHash": "sha256-6659cfdca7195b8fafeb98ea8fc4e199a43494d3afff5ac2e2765d2466f72d1a",
+        "fileHash": "sha256-89b342b8403598603ec263f092f83a6bef4474c6ce431db0f74749f149ffdfb4",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/khanh71/cs3",
-        "fileSize": 344788,
+        "fileSize": 344684,
         "status": 1,
         "language": "vi",
         "authors": [

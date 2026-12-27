@@ -95,15 +95,15 @@ File đầu ra:
 
 | STT | Endpoint chính thức | Tham số hỗ trợ | Chức năng trong `VSMOVProvider` |
 | --- | --- | --- | --- |
-| 1 | `GET /api/danh-sach/phim-moi-cap-nhat` | `page` | Danh mục **Phim mới cập nhật** trên trang chủ (24 phim/trang) |
-| 2 | `GET /api/danh-sach/{slug}` | `page`, `limit`, `year`, `country`, `category`, `type`, `status` | Danh mục `phim-le`, `phim-bo`, `thinh-hanh`, `subteam`, `phim-moi` |
+| 1 | `GET /api/danh-sach/phim-moi-cap-nhat` | `page` | Truy vấn danh sách phim mới cập nhật (24 phim/trang) |
+| 2 | `GET /api/danh-sach/{slug}` | `page`, `limit`, `year`, `country`, `category`, `type`, `status` | Trang chủ (**Phim lẻ**, **Phim bộ**) và danh mục `thinh-hanh`, `subteam`, `phim-moi` |
 | 3 | `GET /api/danh-sach` | `page`, `limit`, `year`, `country`, `category`, `type`, `status` | Truy vấn tổng hợp toàn bộ kho phim kèm bộ lọc `single`/`series`/`completed`/`ongoing` |
 | 4 | `GET /api/tim-kiem` | `keyword`, `page`, `limit` | Tìm kiếm phim có phân trang, chống trùng request đồng thời |
 | 5 | `GET /api/phim/{slug}` | `slug` | Chi tiết phim, TMDB/IMDb ID, diễn viên, đạo diễn, thể loại, quốc gia, server & tập phim |
 | 6 | `GET /api/the-loai` | *(không)* | Danh sách toàn bộ thể loại phim |
-| 7 | `GET /api/the-loai/{slug}` | `page`, `limit`, `year`, `country`, `type`, `status` | Duyệt phim theo thể loại (`hoat-hinh`, `hanh-dong`, `co-trang`, ...) |
+| 7 | `GET /api/the-loai/{slug}` | `page`, `limit`, `year`, `country`, `type`, `status` | Trang chủ (**TV Shows** — `truyen-hinh-thuc-te`, **Hoạt hình** — `hoat-hinh`) & lọc theo thể loại |
 | 8 | `GET /api/quoc-gia` | *(không)* | Danh sách toàn bộ quốc gia |
-| 9 | `GET /api/quoc-gia/{slug}` | `page`, `limit`, `year`, `type`, `status` | Duyệt phim theo quốc gia (`han-quoc`, `trung-quoc`, `au-my`, `viet-nam`, ...) |
+| 9 | `GET /api/quoc-gia/{slug}` | `page`, `limit`, `year`, `type`, `status` | Trang chủ (**Phim Việt Nam**, **Phim Trung Quốc**, **Phim Hàn Quốc**, **Phim Âu Mỹ**) & lọc quốc gia |
 | 10 | `GET /api/nam` & `GET /api/nam/{year}` | `page`, `limit`, `type`, `status` | Danh sách năm phát hành & lọc phim theo năm |
 | 11 | `GET /api/code` & `GET /api/code/{code}` | `page`, `limit`, `year`, `country`, `category`, `type`, `status` | Danh sách mã lịch chiếu (`showtimes`) & lọc phim theo code |
 | 12 | `GET /api/dien-vien` | *(không)* | Danh mục diễn viên trên hệ thống VSMOV |

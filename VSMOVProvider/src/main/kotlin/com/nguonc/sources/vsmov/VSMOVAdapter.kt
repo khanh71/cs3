@@ -67,18 +67,14 @@ class VSMOVAdapter(
     override val displayName: String = "VSMOV"
 
     override val catalogPaths: List<Pair<String, String>> = listOf(
-        "danh-sach/phim-moi-cap-nhat" to "Phim mới cập nhật",
         "danh-sach/phim-le" to "Phim lẻ",
         "danh-sach/phim-bo" to "Phim bộ",
-        "danh-sach/thinh-hanh" to "Phim thịnh hành",
-        "danh-sach/subteam" to "VSMOV Subteam",
+        "the-loai/truyen-hinh-thuc-te" to "TV Shows",
         "the-loai/hoat-hinh" to "Hoạt hình",
-        "the-loai/hanh-dong" to "Phim Hành động",
-        "the-loai/co-trang" to "Phim Cổ trang",
-        "quoc-gia/han-quoc" to "Phim Hàn Quốc",
-        "quoc-gia/trung-quoc" to "Phim Trung Quốc",
-        "quoc-gia/au-my" to "Phim Âu Mỹ",
         "quoc-gia/viet-nam" to "Phim Việt Nam",
+        "quoc-gia/trung-quoc" to "Phim Trung Quốc",
+        "quoc-gia/han-quoc" to "Phim Hàn Quốc",
+        "quoc-gia/au-my" to "Phim Âu Mỹ",
     )
 
     /**

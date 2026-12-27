@@ -114,6 +114,22 @@ class VSMOVIntegrationTest {
         assertEquals("vi", provider.lang)
         assertEquals("https://vsmov.com", provider.mainUrl)
 
+        val expectedCatalogs = listOf(
+            "danh-sach/phim-le" to "Phim lẻ",
+            "danh-sach/phim-bo" to "Phim bộ",
+            "the-loai/truyen-hinh-thuc-te" to "TV Shows",
+            "the-loai/hoat-hinh" to "Hoạt hình",
+            "quoc-gia/viet-nam" to "Phim Việt Nam",
+            "quoc-gia/trung-quoc" to "Phim Trung Quốc",
+            "quoc-gia/han-quoc" to "Phim Hàn Quốc",
+            "quoc-gia/au-my" to "Phim Âu Mỹ",
+        )
+        assertEquals(
+            "VSMOV homepage must expose exact 8 UI catalogs in order",
+            expectedCatalogs,
+            provider.mainPage.map { it.data to it.name },
+        )
+
         for (req in provider.mainPage) {
             val page1 = provider.getMainPage(1, MainPageRequest(req.name, req.data, req.horizontalImages))
             val list = page1.items.first().list
@@ -129,16 +145,20 @@ class VSMOVIntegrationTest {
             }
         }
 
-        // Verify pagination on Phim mới cập nhật & Phim bộ
-        val latestReq = MainPageRequest("Phim mới cập nhật", "danh-sach/phim-moi-cap-nhat", false)
-        val p1 = provider.getMainPage(1, latestReq)
-        val p2 = provider.getMainPage(2, latestReq)
-        assertTrue("Latest films page 1 must indicate hasNext", p1.hasNext)
-        assertTrue("Latest films page 2 must return items", p2.items.first().list.isNotEmpty())
+        // Verify pagination on Phim lẻ & Latest films endpoint
+        val phimLeReq = MainPageRequest("Phim lẻ", "danh-sach/phim-le", false)
+        val p1 = provider.getMainPage(1, phimLeReq)
+        val p2 = provider.getMainPage(2, phimLeReq)
+        assertTrue("Phim lẻ page 1 must indicate hasNext", p1.hasNext)
+        assertTrue("Phim lẻ page 2 must return items", p2.items.first().list.isNotEmpty())
         assertFalse(
             "Page 1 and Page 2 must return distinct films",
             p1.items.first().list.first().url == p2.items.first().list.first().url,
         )
+
+        val latest = provider.vsmovAdapter.getLatestFilms(page = 1)
+        assertNotNull(latest)
+        assertTrue("Latest films (/api/danh-sach/phim-moi-cap-nhat) must return films", latest!!.items.orEmpty().isNotEmpty())
 
         // Verify official taxonomy & filter endpoints
         val genres = provider.vsmovAdapter.getGenres()
