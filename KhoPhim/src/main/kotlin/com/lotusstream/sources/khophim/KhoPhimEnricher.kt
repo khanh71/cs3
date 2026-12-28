@@ -176,7 +176,7 @@ class KhoPhimEnricher(
         @Volatile var parsed: Any? = null,
     )
 
-    private data class KhoPhimListHint(
+    internal data class KhoPhimListHint(
         val title: String?,
         val originName: String?,
         val year: Int?,
@@ -244,26 +244,53 @@ class KhoPhimEnricher(
         }
     }
 
+    internal fun buildHintForItem(
+        item: KhoPhimMovieListItemDto,
+        yearVal: Int?,
+        likelyIsSeries: Boolean,
+    ): KhoPhimListHint {
+        val hashes = HashSet<String>(4)
+        extractImageFilename(item.resolvedPosterString())?.let { hashes.add(it) }
+        extractImageFilename(item.resolvedThumbString())?.let { hashes.add(it) }
+        extractImageFilename(item.resolvedBackdropString())?.let { hashes.add(it) }
+        extractImageFilename(item.resolvedImageString())?.let { hashes.add(it) }
+        return KhoPhimListHint(
+            title = item.title,
+            originName = item.originName,
+            year = yearVal,
+            likelyIsSeries = likelyIsSeries,
+            imageHashes = hashes,
+        )
+    }
+
+    internal fun recordPrecomputedHints(entries: List<Pair<String, KhoPhimListHint>>) {
+        if (entries.isEmpty()) return
+        synchronized(hintLock) {
+            for ((slug, hint) in entries) {
+                listHints[slug] = hint
+            }
+        }
+    }
+
     /**
      * Records lightweight title + TMDB image hash hints from KhoPhim catalog/search items
      * so `load(url)` can overlap TMDB candidate search concurrently with `api.getMovieDetail(url)`.
      */
     fun recordListHints(items: List<KhoPhimMovieListItemDto>?, catalogPath: String? = null) {
         if (items.isNullOrEmpty()) return
+        val catalogLower = catalogPath?.lowercase(Locale.ROOT).orEmpty()
+        val catalogIsMovie = catalogLower.contains("movie_type/phim-le")
+        val catalogIsSeries = catalogLower.contains("movie_type/phim-bo") ||
+            catalogLower.contains("chuong-trinh-truyen-h") ||
+            catalogLower.contains("talk-show")
         synchronized(hintLock) {
             for (item in items) {
                 val slug = item.slug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: continue
-                val hashes = HashSet<String>(4)
-                extractImageFilename(KhoPhimParser.extractJsonString(item.posterUrl))?.let { hashes.add(it) }
-                extractImageFilename(KhoPhimParser.extractJsonString(item.thumbUrl))?.let { hashes.add(it) }
-                extractImageFilename(KhoPhimParser.extractJsonString(item.backdropUrl))?.let { hashes.add(it) }
-                extractImageFilename(KhoPhimParser.extractJsonString(item.imageUrl))?.let { hashes.add(it) }
-                listHints[slug] = KhoPhimListHint(
-                    title = item.title,
-                    originName = item.originName,
-                    year = NguonCParser.parseYear(item.year),
-                    likelyIsSeries = KhoPhimParser.isListItemLikelySeries(item, catalogPath),
-                    imageHashes = hashes,
+                val likelySeries = KhoPhimParser.classifyListItemIsSeriesFlags(item, catalogIsMovie, catalogIsSeries)
+                listHints[slug] = buildHintForItem(
+                    item = item,
+                    yearVal = NguonCParser.parseYear(item.year),
+                    likelyIsSeries = likelySeries,
                 )
             }
         }

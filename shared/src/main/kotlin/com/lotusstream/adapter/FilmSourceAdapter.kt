@@ -23,6 +23,7 @@ import com.lotusstream.NguonCParser
 import com.lotusstream.NguonCParser.mapDistinctSearchResponses
 import com.lotusstream.NguonCParser.toLoadResponse
 import com.lotusstream.NguonCServerSource
+import com.lotusstream.PreparedCatalogPageCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -46,6 +47,9 @@ interface FilmSourceAdapter {
     /** Optional fire-and-forget warm-up of the next page (must share in-flight/TTL cache with normal calls). */
     fun prefetchCatalogPage(endpointPath: String, page: Int) {}
     fun prefetchSearchPage(keyword: String, page: Int) {}
+
+    /** Monotonic cache generation token used to invalidate prepared page memoization when `clearCache()` runs. */
+    fun cacheVersion(): Int = 0
 
     fun close() {}
 }
@@ -96,6 +100,10 @@ open class AdapterBackedProvider(
     internal val enrichmentApi: NguonCApi = NguonCApi(),
 ) : MainAPI() {
 
+    internal val pageCache = PreparedCatalogPageCache(
+        versionSupplier = { adapter.cacheVersion() xor enrichmentApi.cacheVersion.get() },
+    )
+
     init {
         LocalHlsProxy.registerAdapter(adapter)
     }
@@ -122,21 +130,26 @@ open class AdapterBackedProvider(
         request: MainPageRequest,
     ): HomePageResponse {
         val safePage = page.coerceAtLeast(1)
-        val response = adapter.getFilmsByCatalog(request.data, safePage)
-        enrichmentApi.recordFilmHints(response?.items, request.data)
-        val mapped = mapDistinctSearchResponses(
-            items = response?.items,
-            fromSearch = false,
-            catalogPath = request.data,
-        )
+        val cleanCatalog = request.data.trim('/')
+        val ttl = if (safePage == 1) {
+            PreparedCatalogPageCache.HOME_FIRST_PAGE_TTL_MS
+        } else {
+            PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS
+        }
+        val prepared = pageCache.getOrLoad("cat|$cleanCatalog|$safePage", ttl) {
+            loadPreparedCatalogPage(request.data, safePage)
+        }
+        val mapped = prepared?.items.orEmpty()
+        val hasNext = prepared?.hasNext ?: false
 
-        val hasNext = NguonCParser.hasNextPage(
-            paginate = response?.paginate,
-            requestedPage = safePage,
-            itemCount = mapped.size,
+        pageCache.scheduleAdaptivePrefetch(
+            streamNamespace = "cat|$cleanCatalog",
+            currentPage = safePage,
+            hasNext = hasNext,
+            ttlMs = PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS,
+            pageKeyBuilder = { p -> "cat|$cleanCatalog|$p" },
+            pageLoader = { p -> loadPreparedCatalogPage(request.data, p) },
         )
-        // Avoid doubling initial Home requests (8 catalogs x 2 pages = 16); prefetch only once user scrolls deeper.
-        if (hasNext && safePage >= 2) adapter.prefetchCatalogPage(request.data, safePage + 1)
 
         return newHomePageResponse(
             list = HomePageList(
@@ -148,35 +161,103 @@ open class AdapterBackedProvider(
         )
     }
 
+    private suspend fun loadPreparedCatalogPage(
+        catalogPath: String,
+        targetPage: Int,
+    ): PreparedCatalogPageCache.PreparedPage? {
+        val response = adapter.getFilmsByCatalog(catalogPath, targetPage) ?: return null
+        val mapped = mapDistinctSearchResponses(
+            items = response.items,
+            fromSearch = false,
+            catalogPath = catalogPath,
+            hintSink = enrichmentApi,
+        )
+        val hasNext = NguonCParser.hasNextPage(
+            paginate = response.paginate,
+            requestedPage = targetPage,
+            itemCount = mapped.size,
+        )
+        return PreparedCatalogPageCache.PreparedPage(items = mapped, hasNext = hasNext)
+    }
+
     override suspend fun quickSearch(query: String): List<SearchResponse> {
         return search(query)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val response = adapter.searchFilms(query, page = 1) ?: return emptyList()
-        enrichmentApi.recordFilmHints(response.items)
-        return mapDistinctSearchResponses(
-            items = response.items,
-            fromSearch = true,
-        )
+        val normQuery = normalizeSearchKey(query)
+        if (normQuery.isEmpty()) return emptyList()
+        val prepared = pageCache.getOrLoad(
+            cacheKey = "search|$normQuery|1",
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+        ) {
+            loadPreparedSearchPage(normQuery, 1)
+        }
+        return prepared?.items.orEmpty()
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
+        val normQuery = normalizeSearchKey(query)
+        if (normQuery.isEmpty()) return newSearchResponseList(emptyList(), false)
         val safePage = page.coerceAtLeast(1)
-        val response = adapter.searchFilms(query, page = safePage)
-        enrichmentApi.recordFilmHints(response?.items)
-        val mapped = mapDistinctSearchResponses(
-            items = response?.items,
-            fromSearch = true,
-        )
+        val prepared = pageCache.getOrLoad(
+            cacheKey = "search|$normQuery|$safePage",
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+        ) {
+            loadPreparedSearchPage(normQuery, safePage)
+        }
+        val mapped = prepared?.items.orEmpty()
+        val hasNext = prepared?.hasNext ?: false
 
+        pageCache.scheduleAdaptivePrefetch(
+            streamNamespace = "search|$normQuery",
+            currentPage = safePage,
+            hasNext = hasNext,
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+            pageKeyBuilder = { p -> "search|$normQuery|$p" },
+            pageLoader = { p -> loadPreparedSearchPage(normQuery, p) },
+        )
+        return newSearchResponseList(mapped, hasNext)
+    }
+
+    private suspend fun loadPreparedSearchPage(
+        query: String,
+        targetPage: Int,
+    ): PreparedCatalogPageCache.PreparedPage? {
+        val response = adapter.searchFilms(query, page = targetPage) ?: return null
+        val mapped = mapDistinctSearchResponses(
+            items = response.items,
+            fromSearch = true,
+            hintSink = enrichmentApi,
+        )
         val hasNext = NguonCParser.hasNextPage(
-            paginate = response?.paginate,
-            requestedPage = safePage,
+            paginate = response.paginate,
+            requestedPage = targetPage,
             itemCount = mapped.size,
         )
-        if (hasNext && safePage >= 2) adapter.prefetchSearchPage(query, safePage + 1)
-        return newSearchResponseList(mapped, hasNext)
+        return PreparedCatalogPageCache.PreparedPage(items = mapped, hasNext = hasNext)
+    }
+
+    protected fun normalizeSearchKey(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val sb = StringBuilder(trimmed.length)
+        var prevSpace = false
+        for (i in trimmed.indices) {
+            val c = trimmed[i]
+            if (c.isWhitespace()) {
+                if (!prevSpace) sb.append(' ')
+                prevSpace = true
+            } else {
+                sb.append(c)
+                prevSpace = false
+            }
+        }
+        return sb.toString()
+    }
+
+    open fun close() {
+        pageCache.close()
     }
 
     override suspend fun load(url: String): LoadResponse? {

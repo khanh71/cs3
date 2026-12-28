@@ -21,8 +21,8 @@ class KhoPhimPlugin : Plugin() {
 
     override fun load(context: Context) {
         KhoPhimConfig.bindContext(context)
-        LocalHlsProxy.start()
-        KhoPhimStreamProxy.start()
+        LocalHlsProxy.configurePreferredPort(LocalHlsProxy.PORT_KHOPHIM)
+        KhoPhimConfig.prewarmCredentialsAsync()
 
         val api = KhoPhimApi()
         val resolver = KhoPhimResolver(siteUrl = api.siteUrl)
@@ -102,11 +102,15 @@ class KhoPhimPlugin : Plugin() {
             .setPositiveButton("Lưu") { _, _ ->
                 KhoPhimConfig.setUserConfiguredApiKey(context, keyInput.text?.toString())
                 KhoPhimConfig.setUserConfiguredApiBaseUrl(context, baseInput.text?.toString())
+                activeApi?.clearCache()
                 Toast.makeText(context, "Đã lưu cấu hình KhoPhim", Toast.LENGTH_SHORT).show()
             }
             .setNeutralButton("Mặc định") { _, _ ->
                 KhoPhimConfig.setUserConfiguredApiKey(context, null)
                 KhoPhimConfig.setUserConfiguredApiBaseUrl(context, null)
+                KhoPhimConfig.invalidateDiscoveredPublicKey()
+                activeApi?.clearCache()
+                KhoPhimConfig.prewarmCredentialsAsync()
                 Toast.makeText(context, "Đã khôi phục cấu hình mặc định", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Huỷ", null)

@@ -17,6 +17,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCDetailResponse
 import com.lotusstream.NguonCListResponse
+import com.lotusstream.PreparedCatalogPageCache
 import com.lotusstream.adapter.FilmSourceAdapter
 import com.lotusstream.sources.khophim.KhoPhimParser.buildKhoPhimLoadResponsePrepared
 import com.lotusstream.sources.khophim.KhoPhimParser.mapKhoPhimSearchResponses
@@ -41,6 +42,12 @@ class KhoPhimProvider(
     override val displayName: String = "KhoPhim"
     override val siteUrl: String = api.siteUrl
     override val catalogPaths: List<Pair<String, String>> = KhoPhimParser.MANDATORY_HOME_CATALOGS
+
+    internal val pageCache = PreparedCatalogPageCache(
+        versionSupplier = api.cacheVersion::get,
+    )
+
+    override fun cacheVersion(): Int = api.cacheVersion.get()
 
     init {
         LocalHlsProxy.registerAdapter(this)
@@ -68,26 +75,26 @@ class KhoPhimProvider(
         request: MainPageRequest,
     ): HomePageResponse {
         val safePage = page.coerceAtLeast(1)
-        val response = api.getCatalogByPath(
-            catalogPath = request.data,
-            page = safePage,
-            expectedCategoryTitle = request.name,
-        )
-        enricher.recordListHints(response?.items, request.data)
-        val mapped = mapKhoPhimSearchResponses(
-            items = response?.items,
-            fromSearch = false,
-            catalogPath = request.data,
-        )
-
-        val hasNext = KhoPhimParser.hasNextPage(
-            response = response,
-            requestedPage = safePage,
-            mappedItemCount = mapped.size,
-        )
-        if (hasNext && safePage >= 2) {
-            api.prefetchCatalogPage(request.data, safePage + 1, request.name)
+        val cleanCatalog = request.data.trim('/')
+        val ttl = if (safePage == 1) {
+            PreparedCatalogPageCache.HOME_FIRST_PAGE_TTL_MS
+        } else {
+            PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS
         }
+        val prepared = pageCache.getOrLoad("kp_cat|$cleanCatalog|$safePage", ttl) {
+            loadPreparedCatalogPage(request.data, request.name, safePage)
+        }
+        val mapped = prepared?.items.orEmpty()
+        val hasNext = prepared?.hasNext ?: false
+
+        pageCache.scheduleAdaptivePrefetch(
+            streamNamespace = "kp_cat|$cleanCatalog",
+            currentPage = safePage,
+            hasNext = hasNext,
+            ttlMs = PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS,
+            pageKeyBuilder = { p -> "kp_cat|$cleanCatalog|$p" },
+            pageLoader = { p -> loadPreparedCatalogPage(request.data, request.name, p) },
+        )
 
         return newHomePageResponse(
             list = HomePageList(
@@ -99,38 +106,86 @@ class KhoPhimProvider(
         )
     }
 
+    private suspend fun loadPreparedCatalogPage(
+        catalogPath: String,
+        expectedTitle: String,
+        targetPage: Int,
+    ): PreparedCatalogPageCache.PreparedPage? {
+        val response = api.getCatalogByPath(
+            catalogPath = catalogPath,
+            page = targetPage,
+            expectedCategoryTitle = expectedTitle,
+        ) ?: return null
+        val mapped = mapKhoPhimSearchResponses(
+            items = response.items,
+            fromSearch = false,
+            catalogPath = catalogPath,
+            hintSink = enricher,
+        )
+        val hasNext = KhoPhimParser.hasNextPage(
+            response = response,
+            requestedPage = targetPage,
+            mappedItemCount = mapped.size,
+        )
+        return PreparedCatalogPageCache.PreparedPage(items = mapped, hasNext = hasNext)
+    }
+
     override suspend fun quickSearch(query: String): List<SearchResponse> {
         return search(query)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        if (query.isBlank()) return emptyList()
-        val response = api.searchMovies(query = query, page = 1) ?: return emptyList()
-        enricher.recordListHints(response.items)
-        return mapKhoPhimSearchResponses(
-            items = response.items,
-            fromSearch = true,
-        )
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return emptyList()
+        val prepared = pageCache.getOrLoad(
+            cacheKey = "kp_search|$cleanQuery|1",
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+        ) {
+            loadPreparedSearchPage(cleanQuery, 1)
+        }
+        return prepared?.items.orEmpty()
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        if (query.isBlank()) return newSearchResponseList(emptyList(), false)
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return newSearchResponseList(emptyList(), false)
         val safePage = page.coerceAtLeast(1)
-        val response = api.searchMovies(query = query, page = safePage)
-        enricher.recordListHints(response?.items)
+        val prepared = pageCache.getOrLoad(
+            cacheKey = "kp_search|$cleanQuery|$safePage",
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+        ) {
+            loadPreparedSearchPage(cleanQuery, safePage)
+        }
+        val mapped = prepared?.items.orEmpty()
+        val hasNext = prepared?.hasNext ?: false
+
+        pageCache.scheduleAdaptivePrefetch(
+            streamNamespace = "kp_search|$cleanQuery",
+            currentPage = safePage,
+            hasNext = hasNext,
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+            pageKeyBuilder = { p -> "kp_search|$cleanQuery|$p" },
+            pageLoader = { p -> loadPreparedSearchPage(cleanQuery, p) },
+        )
+        return newSearchResponseList(mapped, hasNext)
+    }
+
+    private suspend fun loadPreparedSearchPage(
+        query: String,
+        targetPage: Int,
+    ): PreparedCatalogPageCache.PreparedPage? {
+        val response = api.searchMovies(query = query, page = targetPage) ?: return null
         val mapped = mapKhoPhimSearchResponses(
-            items = response?.items,
+            items = response.items,
             fromSearch = true,
+            hintSink = enricher,
         )
         val hasNext = KhoPhimParser.hasNextPage(
             response = response,
-            requestedPage = safePage,
+            requestedPage = targetPage,
             mappedItemCount = mapped.size,
         )
-        if (hasNext && safePage >= 2) {
-            api.prefetchSearchPage(query, safePage + 1)
-        }
-        return newSearchResponseList(mapped, hasNext)
+        return PreparedCatalogPageCache.PreparedPage(items = mapped, hasNext = hasNext)
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -214,6 +269,7 @@ class KhoPhimProvider(
     override fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse? = null
 
     override fun close() {
+        pageCache.close()
         enricher.close()
         resolver.close()
         api.close()

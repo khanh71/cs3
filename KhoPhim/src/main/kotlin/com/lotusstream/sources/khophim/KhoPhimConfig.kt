@@ -1,8 +1,8 @@
 package com.lotusstream.sources.khophim
 
 import android.content.Context
-import com.lagradost.cloudstream3.app
 import com.lotusstream.BuildConfig
+import com.lotusstream.FastHttpClient
 import com.lotusstream.NguonCApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 
 /**
@@ -34,7 +35,10 @@ object KhoPhimConfig {
     private const val PREFS_NAME = "khophim_plugin_prefs"
     private const val PREF_KEY_API_TOKEN = "publisher_api_key"
     private const val PREF_KEY_API_BASE = "publisher_api_base"
+    private const val PREF_KEY_DISCOVERED_PUBLIC_TOKEN = "discovered_public_api_key"
+    private const val PREF_KEY_DISCOVERED_PUBLIC_TS = "discovered_public_api_key_ts"
     private const val DISCOVERED_KEY_TTL_MS = 30 * 60 * 1000L
+    private const val PERSISTED_DISCOVERED_KEY_TTL_MS = 12 * 60 * 60 * 1000L
 
     private val PUBLIC_KEY_REGEX = Regex("""\b(pk_live_[A-Za-z0-9_-]{20,128})\b""")
     private val BEARER_REDACT_REGEX = Regex("""(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*""")
@@ -66,7 +70,57 @@ object KhoPhimConfig {
     private var discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun bindContext(context: Context) {
-        appContextRef = WeakReference(context.applicationContext ?: context)
+        val appCtx = context.applicationContext ?: context
+        appContextRef = WeakReference(appCtx)
+        FastHttpClient.bindApplicationContext(appCtx)
+        hydratePersistedDiscoveredKey(appCtx)
+    }
+
+    /**
+     * Asynchronously pre-warms the public publishable key in the background during plugin load
+     * so cold-start Home Page rendering never stalls waiting on `khophim.top/tai-lieu-api`.
+     */
+    fun prewarmCredentialsAsync() {
+        if (resolveStaticApiKey(null) != null) return
+        val now = System.currentTimeMillis()
+        val cur = cachedDiscoveredKey
+        if (cur != null && now < cur.expiresAtMs) return
+        ensureDiscoveryScope().launch {
+            runCatching { discoverPublicPublishableKey(DEFAULT_DOCS_URL, forceRefresh = false, httpFetcher = null) }
+        }
+    }
+
+    private fun hydratePersistedDiscoveredKey(context: Context) {
+        if (cachedDiscoveredKey != null) return
+        runCatching {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val savedKey = prefs.getString(PREF_KEY_DISCOVERED_PUBLIC_TOKEN, null)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return
+            val savedAt = prefs.getLong(PREF_KEY_DISCOVERED_PUBLIC_TS, 0L)
+            val now = System.currentTimeMillis()
+            if (savedAt > 0L && (now - savedAt) in 0 until PERSISTED_DISCOVERED_KEY_TTL_MS) {
+                synchronized(discoveryLock) {
+                    if (cachedDiscoveredKey == null) {
+                        cachedDiscoveredKey = DiscoveredKeyEntry(
+                            token = savedKey,
+                            expiresAtMs = savedAt + PERSISTED_DISCOVERED_KEY_TTL_MS,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistDiscoveredKey(key: String) {
+        val ctx = appContextRef?.get() ?: return
+        val now = System.currentTimeMillis()
+        runCatching {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_KEY_DISCOVERED_PUBLIC_TOKEN, key)
+                .putLong(PREF_KEY_DISCOVERED_PUBLIC_TS, now)
+                .apply()
+        }
     }
 
     fun getUserConfiguredApiKey(context: Context? = appContextRef?.get()): String? {
@@ -174,6 +228,16 @@ object KhoPhimConfig {
         synchronized(discoveryLock) {
             cachedDiscoveredKey = null
         }
+        val ctx = appContextRef?.get()
+        if (ctx != null) {
+            runCatching {
+                ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(PREF_KEY_DISCOVERED_PUBLIC_TOKEN)
+                    .remove(PREF_KEY_DISCOVERED_PUBLIC_TS)
+                    .apply()
+            }
+        }
     }
 
     internal fun extractPublicPublishableKeyFromHtml(htmlOrJs: String?): String? {
@@ -243,6 +307,7 @@ object KhoPhimConfig {
                                     expiresAtMs = System.currentTimeMillis() + DISCOVERED_KEY_TTL_MS,
                                 )
                             }
+                            persistDiscoveredKey(key)
                         }
                     } finally {
                         synchronized(discoveryLock) {
@@ -267,20 +332,31 @@ object KhoPhimConfig {
         }
     }
 
+    private val docsOkHeaders = FastHttpClient.buildHeaders(
+        mapOf(
+            "User-Agent" to NguonCApi.USER_AGENT,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+    )
+
     private suspend fun fetchPublicKeyFromDocs(
         docsUrl: String,
         httpFetcher: (suspend (url: String, headers: Map<String, String>, timeoutSec: Long) -> NguonCApi.HttpResult)?,
     ): String? {
-        val headers = mapOf(
-            "User-Agent" to NguonCApi.USER_AGENT,
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
         return try {
             val resp = if (httpFetcher != null) {
+                val headers = mapOf(
+                    "User-Agent" to NguonCApi.USER_AGENT,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
                 httpFetcher(docsUrl, headers, 12L)
             } else {
-                val r = app.get(url = docsUrl, headers = headers, cacheTime = 0, timeout = 12L)
-                NguonCApi.HttpResult(code = r.code, body = r.text)
+                FastHttpClient.executeTextGet(
+                    url = docsUrl,
+                    headers = docsOkHeaders,
+                    timeoutSec = 12L,
+                    allowDiskCache = false,
+                )
             }
             if (resp.code != 200 || resp.body.isBlank()) return null
             extractPublicPublishableKeyFromHtml(resp.body)

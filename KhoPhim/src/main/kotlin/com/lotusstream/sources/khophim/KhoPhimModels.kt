@@ -55,7 +55,16 @@ data class KhoPhimMovieListItemDto(
     @JsonProperty("image_url") val imageUrl: JsonNode? = null,
     @JsonProperty("link_url") val linkUrl: JsonNode? = null,
     @JsonProperty("image_ratio") val imageRatio: String? = null,
-)
+    @Transient val rawPosterUrl: String? = null,
+    @Transient val rawThumbUrl: String? = null,
+    @Transient val rawBackdropUrl: String? = null,
+    @Transient val rawImageUrl: String? = null,
+) {
+    fun resolvedPosterString(): String? = rawPosterUrl ?: KhoPhimParser.extractJsonString(posterUrl)
+    fun resolvedThumbString(): String? = rawThumbUrl ?: KhoPhimParser.extractJsonString(thumbUrl)
+    fun resolvedBackdropString(): String? = rawBackdropUrl ?: KhoPhimParser.extractJsonString(backdropUrl)
+    fun resolvedImageString(): String? = rawImageUrl ?: KhoPhimParser.extractJsonString(imageUrl)
+}
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class KhoPhimLastChangeDto(

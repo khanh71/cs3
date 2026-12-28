@@ -33,6 +33,7 @@ import com.lotusstream.NguonCFilmItem
 import com.lotusstream.NguonCMovieDetail
 import com.lotusstream.NguonCParser
 import com.lotusstream.NguonCServerSource
+import com.lotusstream.PreparedCatalogPageCache
 import com.lotusstream.adapter.AdapterBackedProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
@@ -73,20 +74,26 @@ class VSMOVProvider(
         request: MainPageRequest,
     ): HomePageResponse {
         val safePage = page.coerceAtLeast(1)
-        val response = vsmovAdapter.getFilmsByCatalog(request.data, safePage)
-        enrichmentApi.recordFilmHints(response?.items, request.data)
-        val mapped = mapVsmovSearchResponses(
-            items = response?.items,
-            fromSearch = false,
-            catalogPath = request.data,
-        )
+        val cleanCatalog = request.data.trim('/')
+        val ttl = if (safePage == 1) {
+            PreparedCatalogPageCache.HOME_FIRST_PAGE_TTL_MS
+        } else {
+            PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS
+        }
+        val prepared = pageCache.getOrLoad("vsmov_cat|$cleanCatalog|$safePage", ttl) {
+            loadPreparedVsmovCatalogPage(request.data, safePage)
+        }
+        val mapped = prepared?.items.orEmpty()
+        val hasNext = prepared?.hasNext ?: false
 
-        val hasNext = NguonCParser.hasNextPage(
-            paginate = response?.paginate,
-            requestedPage = safePage,
-            itemCount = mapped.size,
+        pageCache.scheduleAdaptivePrefetch(
+            streamNamespace = "vsmov_cat|$cleanCatalog",
+            currentPage = safePage,
+            hasNext = hasNext,
+            ttlMs = PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS,
+            pageKeyBuilder = { p -> "vsmov_cat|$cleanCatalog|$p" },
+            pageLoader = { p -> loadPreparedVsmovCatalogPage(request.data, p) },
         )
-        if (hasNext && safePage >= 2) vsmovAdapter.prefetchCatalogPage(request.data, safePage + 1)
 
         return newHomePageResponse(
             list = HomePageList(
@@ -98,31 +105,77 @@ class VSMOVProvider(
         )
     }
 
-    override suspend fun search(query: String): List<SearchResponse> {
-        val response = vsmovAdapter.searchFilms(query, page = 1) ?: return emptyList()
-        enrichmentApi.recordFilmHints(response.items)
-        return mapVsmovSearchResponses(
+    private suspend fun loadPreparedVsmovCatalogPage(
+        catalogPath: String,
+        targetPage: Int,
+    ): PreparedCatalogPageCache.PreparedPage? {
+        val response = vsmovAdapter.getFilmsByCatalog(catalogPath, targetPage) ?: return null
+        val mapped = mapVsmovSearchResponses(
             items = response.items,
-            fromSearch = true,
+            fromSearch = false,
+            catalogPath = catalogPath,
+            hintSink = enrichmentApi,
         )
+        val hasNext = NguonCParser.hasNextPage(
+            paginate = response.paginate,
+            requestedPage = targetPage,
+            itemCount = mapped.size,
+        )
+        return PreparedCatalogPageCache.PreparedPage(items = mapped, hasNext = hasNext)
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val normQuery = normalizeSearchKey(query)
+        if (normQuery.isEmpty()) return emptyList()
+        val prepared = pageCache.getOrLoad(
+            cacheKey = "vsmov_search|$normQuery|1",
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+        ) {
+            loadPreparedVsmovSearchPage(normQuery, 1)
+        }
+        return prepared?.items.orEmpty()
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
+        val normQuery = normalizeSearchKey(query)
+        if (normQuery.isEmpty()) return newSearchResponseList(emptyList(), false)
         val safePage = page.coerceAtLeast(1)
-        val response = vsmovAdapter.searchFilms(query, page = safePage)
-        enrichmentApi.recordFilmHints(response?.items)
-        val mapped = mapVsmovSearchResponses(
-            items = response?.items,
-            fromSearch = true,
-        )
+        val prepared = pageCache.getOrLoad(
+            cacheKey = "vsmov_search|$normQuery|$safePage",
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+        ) {
+            loadPreparedVsmovSearchPage(normQuery, safePage)
+        }
+        val mapped = prepared?.items.orEmpty()
+        val hasNext = prepared?.hasNext ?: false
 
+        pageCache.scheduleAdaptivePrefetch(
+            streamNamespace = "vsmov_search|$normQuery",
+            currentPage = safePage,
+            hasNext = hasNext,
+            ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+            pageKeyBuilder = { p -> "vsmov_search|$normQuery|$p" },
+            pageLoader = { p -> loadPreparedVsmovSearchPage(normQuery, p) },
+        )
+        return newSearchResponseList(mapped, hasNext)
+    }
+
+    private suspend fun loadPreparedVsmovSearchPage(
+        query: String,
+        targetPage: Int,
+    ): PreparedCatalogPageCache.PreparedPage? {
+        val response = vsmovAdapter.searchFilms(query, page = targetPage) ?: return null
+        val mapped = mapVsmovSearchResponses(
+            items = response.items,
+            fromSearch = true,
+            hintSink = enrichmentApi,
+        )
         val hasNext = NguonCParser.hasNextPage(
-            paginate = response?.paginate,
-            requestedPage = safePage,
+            paginate = response.paginate,
+            requestedPage = targetPage,
             itemCount = mapped.size,
         )
-        if (hasNext && safePage >= 2) vsmovAdapter.prefetchSearchPage(query, safePage + 1)
-        return newSearchResponseList(mapped, hasNext)
+        return PreparedCatalogPageCache.PreparedPage(items = mapped, hasNext = hasNext)
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -249,18 +302,23 @@ class VSMOVProvider(
         items: List<NguonCFilmItem>?,
         fromSearch: Boolean,
         catalogPath: String? = null,
+        hintSink: NguonCApi? = null,
     ): List<SearchResponse> {
         if (items.isNullOrEmpty()) return emptyList()
         val mainUrlClean = mainUrl.trimEnd('/')
         val sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(mainUrlClean) ?: VSMOVAdapter.SOURCE_ID
         val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
         val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true
+        val catalogIsSeriesForParser = catalogIsSeries || catalogPath?.contains("tv-shows", ignoreCase = true) == true
         val seenSlugs = HashSet<String>(items.size * 2)
         val result = ArrayList<SearchResponse>(items.size)
+        val collectedHints = if (hintSink != null) ArrayList<Pair<String, NguonCApi.FilmDetailHint>>(items.size) else null
+        var proxyPort = -1
 
         for (item in items) {
             val slug = item.slug?.trim()?.takeIf { it.isNotBlank() } ?: continue
-            if (!seenSlugs.add(slug.lowercase(Locale.ROOT))) continue
+            val slugLower = slug.lowercase(Locale.ROOT)
+            if (!seenSlugs.add(slugLower)) continue
 
             val primaryName = item.name?.trim()?.takeIf { it.isNotBlank() }
                 ?: item.originalName?.trim()?.takeIf { it.isNotBlank() }
@@ -284,17 +342,42 @@ class VSMOVProvider(
             )
             val parsedYear = NguonCParser.parseYear(item.year)
             val searchQuality = NguonCParser.parseSearchQuality(item.quality, item.currentEpisode)
-            val isSeries = NguonCParser.isSeriesFromListItem(item, catalogPath) ||
-                (!catalogIsMovie && catalogIsSeries)
+            val foldedCur = NguonCParser.foldVietnameseAscii(item.currentEpisode)
+            val parserIsSeries = NguonCParser.isSeriesFromListItemWithFoldedCur(
+                item = item,
+                foldedCur = foldedCur,
+                catalogIsMovie = catalogIsMovie,
+                catalogIsSeries = catalogIsSeriesForParser,
+            )
+            val isSeries = parserIsSeries || (!catalogIsMovie && catalogIsSeries)
 
-            // Only render server/trailer badge overlay when list item genuinely includes language or episode status
+            if (collectedHints != null) {
+                val tmdbId = item.tmdb?.id?.takeIf { it > 0 }
+                val imdbId = item.imdb?.id?.trim()?.takeIf { NguonCParser.isValidImdbIdFast(it) }
+                if (tmdbId != null || imdbId != null) {
+                    collectedHints.add(
+                        slugLower to NguonCApi.FilmDetailHint(
+                            tmdbId = tmdbId,
+                            tmdbType = item.tmdb?.type?.trim()?.lowercase(Locale.ROOT),
+                            tmdbSeason = item.tmdb?.season?.takeIf { it > 0 },
+                            imdbId = imdbId,
+                            likelyIsSeries = parserIsSeries,
+                        )
+                    )
+                }
+            }
+
+            // Only render server/trailer badge overlay when list item genuinely includes language or episode status;
+            // lazily start LocalHlsProxy ONLY if at least one card actually needs a rendered badge!
             val hasExplicitBadgeFields = !item.language.isNullOrBlank() || !item.currentEpisode.isNullOrBlank()
             val finalPosterUrl = if (verticalPoster != null && hasExplicitBadgeFields) {
-                val badgeMask = NguonCParser.computePosterBadgeMask(item.language, item.currentEpisode)
-                LocalHlsProxy.buildPosterUrl(
+                if (proxyPort <= 0) proxyPort = LocalHlsProxy.start()
+                val badgeMask = NguonCParser.computePosterBadgeMaskFromFoldedCur(item.language, foldedCur)
+                LocalHlsProxy.buildPosterUrlFast(
                     rawPosterUrl = verticalPoster,
                     badgeMask = badgeMask,
                     sourceId = sourceId,
+                    knownPort = proxyPort,
                 )
             } else {
                 verticalPoster
@@ -325,6 +408,10 @@ class VSMOVProvider(
                 }
             }
             result.add(card)
+        }
+
+        if (hintSink != null && !collectedHints.isNullOrEmpty()) {
+            hintSink.recordPrecomputedHints(collectedHints)
         }
         return result
     }

@@ -1,9 +1,10 @@
 package com.lotusstream.sources.khophim
 
+import android.content.ComponentCallbacks2
 import com.fasterxml.jackson.module.kotlin.readValue
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
+import com.lotusstream.FastHttpClient
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCParser
 import kotlinx.coroutines.CancellationException
@@ -19,10 +20,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.IOException
+import java.io.InputStream
 import java.net.URLEncoder
 import java.util.LinkedHashMap
 import java.util.Locale
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Coroutine-safe REST client for official KhoPhim Publisher API (`https://kp.streamhub.solutions/publisher`).
@@ -44,7 +47,10 @@ class KhoPhimApi(
     private val explicitApiKey: String? = null,
     private val docsUrl: String = KhoPhimConfig.DEFAULT_DOCS_URL,
     private val httpFetcher: (suspend (url: String, headers: Map<String, String>, timeoutSec: Long) -> NguonCApi.HttpResult)? = null,
-) {
+) : FastHttpClient.MemoryTrimmable {
+
+    internal val cacheVersion = AtomicInteger(1)
+    private val resolvedCategorySlugs = ConcurrentHashMap<String, String>()
 
     enum class CategoryType(val wireName: String) {
         GENRE("genre"),
@@ -96,14 +102,40 @@ class KhoPhimApi(
     private val inFlightRequests = HashMap<String, Deferred<ApiOutcome<CacheEntry>>>()
     private val inFlightEpisodes = HashMap<Long, Deferred<List<KhoPhimEpisodeDto>?>>()
 
-    // Bounds simultaneous upstream calls so 8 parallel homepage catalogs never trigger Cloudflare 503 rate limits
+    // Matches the 8 parallel homepage catalogs so all 8 rows multiplex in 1 single HTTP/2 wave
     private val requestGate = Semaphore(MAX_CONCURRENT_API_REQUESTS)
 
     @Volatile
     private var ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Volatile
+    private var cachedAuthToken: String? = null
+
+    @Volatile
+    private var cachedAuthOkHeaders: okhttp3.Headers? = null
+
+    init {
+        FastHttpClient.registerTrimmable(this)
+    }
+
     val apiBaseUrl: String
         get() = KhoPhimConfig.resolveEffectiveApiBaseUrl(explicitApiBaseUrl)
+
+    private fun buildOrReuseAuthOkHeaders(token: String): okhttp3.Headers {
+        val existing = cachedAuthOkHeaders
+        if (existing != null && cachedAuthToken == token) return existing
+        val built = FastHttpClient.buildHeaders(
+            mapOf(
+                "Authorization" to "Bearer $token",
+                "Accept" to "application/json",
+                "User-Agent" to NguonCApi.USER_AGENT,
+                "Referer" to "${siteUrl.trimEnd('/')}/",
+            )
+        )
+        cachedAuthToken = token
+        cachedAuthOkHeaders = built
+        return built
+    }
 
     private fun ensureIoScope(): CoroutineScope {
         val current = ioScope
@@ -115,18 +147,47 @@ class KhoPhimApi(
         }
     }
 
-    fun close() {
-        synchronized(inFlightLock) {
-            inFlightRequests.clear()
-            inFlightEpisodes.clear()
-            ioScope.cancel()
-        }
+    fun clearCache() {
+        cacheVersion.incrementAndGet()
         synchronized(cacheLock) {
             metadataCache.clear()
         }
         synchronized(episodeCacheLock) {
             shortEpisodeBurstCache.clear()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> clearCache()
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                val now = System.currentTimeMillis()
+                synchronized(cacheLock) {
+                    val it = metadataCache.entries.iterator()
+                    while (it.hasNext()) {
+                        if (now >= it.next().value.expiresAtMs) it.remove()
+                    }
+                }
+                synchronized(episodeCacheLock) {
+                    val it = shortEpisodeBurstCache.entries.iterator()
+                    while (it.hasNext()) {
+                        if (now - it.next().value.fetchedAtMs >= EPISODE_BURST_TTL_MS) it.remove()
+                    }
+                }
+            }
+        }
+    }
+
+    fun close() {
+        FastHttpClient.unregisterTrimmable(this)
+        synchronized(inFlightLock) {
+            inFlightRequests.clear()
+            inFlightEpisodes.clear()
+            ioScope.cancel()
+        }
+        clearCache()
     }
 
     /**
@@ -141,9 +202,8 @@ class KhoPhimApi(
         val safePage = page.coerceAtLeast(1)
         val safeSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
         val url = "$apiBaseUrl/movies?sort=$normalizedSort&page=$safePage&page_size=$safeSize"
-        return fetchParsedCached(url, LIST_CACHE_TTL_MS) { raw ->
-            NguonCParser.mapper.readValue<KhoPhimPagedMoviesResponse>(raw)
-        }
+        val ttl = if (safePage == 1) HOME_LIST_CACHE_TTL_MS else LIST_CACHE_TTL_MS
+        return fetchPagedMoviesCached(url, ttl)
     }
 
     /**
@@ -171,9 +231,7 @@ class KhoPhimApi(
         if (cleanSince != null) {
             sb.append("&since=").append(encodeQueryValue(cleanSince))
         }
-        return fetchParsedCached(sb.toString(), UPDATED_CACHE_TTL_MS) { raw ->
-            NguonCParser.mapper.readValue<KhoPhimPagedMoviesResponse>(raw)
-        }
+        return fetchPagedMoviesCached(sb.toString(), UPDATED_CACHE_TTL_MS)
     }
 
     /**
@@ -199,9 +257,7 @@ class KhoPhimApi(
         val safeSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
         val encodedQ = encodeQueryValue(cleaned)
         val url = "$apiBaseUrl/search?q=$encodedQ&page=$safePage&page_size=$safeSize"
-        return fetchParsedCached(url, SEARCH_CACHE_TTL_MS) { raw ->
-            NguonCParser.mapper.readValue<KhoPhimPagedMoviesResponse>(raw)
-        }
+        return fetchPagedMoviesCached(url, SEARCH_CACHE_TTL_MS)
     }
 
     /**
@@ -262,11 +318,12 @@ class KhoPhimApi(
         val normalizedSort = if (sort.equals(SORT_HOT, ignoreCase = true)) SORT_HOT else SORT_NEWEST
         val safePage = page.coerceAtLeast(1)
         val safeSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
+        val ttl = if (safePage == 1) HOME_LIST_CACHE_TTL_MS else LIST_CACHE_TTL_MS
 
-        val primaryUrl = "$apiBaseUrl/category/${type.wireName}/${encodePathSegment(cleanSlug)}?sort=$normalizedSort&page=$safePage&page_size=$safeSize"
-        val primary = fetchParsedCached(primaryUrl, LIST_CACHE_TTL_MS) { raw ->
-            NguonCParser.mapper.readValue<KhoPhimPagedMoviesResponse>(raw)
-        }
+        val slugCacheKey = "${type.wireName}:$cleanSlug"
+        val effectiveSlug = resolvedCategorySlugs[slugCacheKey] ?: cleanSlug
+        val primaryUrl = "$apiBaseUrl/category/${type.wireName}/${encodePathSegment(effectiveSlug)}?sort=$normalizedSort&page=$safePage&page_size=$safeSize"
+        val primary = fetchPagedMoviesCached(primaryUrl, ttl)
         if (primary != null && (!primary.items.isNullOrEmpty() || (primary.total ?: 0) > 0 || safePage > 1)) {
             return primary
         }
@@ -274,11 +331,10 @@ class KhoPhimApi(
         // Dynamic slug verification fallback against live /categories/{type} if primary returned empty/404 on page 1
         if (safePage == 1) {
             val resolvedSlug = resolveDynamicCategorySlug(type, cleanSlug, fallbackExpectedName)
-            if (resolvedSlug != null && !resolvedSlug.equals(cleanSlug, ignoreCase = true)) {
+            if (resolvedSlug != null && !resolvedSlug.equals(effectiveSlug, ignoreCase = true)) {
+                resolvedCategorySlugs[slugCacheKey] = resolvedSlug
                 val altUrl = "$apiBaseUrl/category/${type.wireName}/${encodePathSegment(resolvedSlug)}?sort=$normalizedSort&page=$safePage&page_size=$safeSize"
-                val alt = fetchParsedCached(altUrl, LIST_CACHE_TTL_MS) { raw ->
-                    NguonCParser.mapper.readValue<KhoPhimPagedMoviesResponse>(raw)
-                }
+                val alt = fetchPagedMoviesCached(altUrl, ttl)
                 if (alt != null) return alt
             }
         }
@@ -544,6 +600,170 @@ class KhoPhimApi(
         return false
     }
 
+    private suspend fun fetchPagedMoviesCached(
+        url: String,
+        ttlMs: Long,
+    ): KhoPhimPagedMoviesResponse? {
+        if (httpFetcher != null) {
+            return fetchParsedCached(url, ttlMs) { raw ->
+                KhoPhimParser.parsePagedMoviesJson(raw) ?: error("Invalid KhoPhim paged JSON")
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val hit = metadataCache[url]
+            if (hit != null) {
+                if (now < hit.expiresAtMs) {
+                    (hit.parsed as? KhoPhimPagedMoviesResponse)?.let { return it }
+                    val raw = hit.body
+                    if (raw != null) {
+                        return KhoPhimParser.parsePagedMoviesJson(raw)?.also {
+                            hit.parsed = it
+                            hit.body = null
+                        }
+                    }
+                } else {
+                    metadataCache.remove(url)
+                }
+            }
+        }
+
+        var immediateHit: KhoPhimPagedMoviesResponse? = null
+        val deferred: Deferred<ApiOutcome<CacheEntry>>? = synchronized(inFlightLock) {
+            val recheckNow = System.currentTimeMillis()
+            synchronized(cacheLock) {
+                val hit = metadataCache[url]
+                if (hit != null && recheckNow < hit.expiresAtMs) {
+                    immediateHit = hit.parsed as? KhoPhimPagedMoviesResponse
+                    if (immediateHit != null) return@synchronized null
+                }
+            }
+            inFlightRequests[url] ?: run {
+                lateinit var created: Deferred<ApiOutcome<CacheEntry>>
+                created = ensureIoScope().async {
+                    try {
+                        when (
+                            val streamed = executeAuthenticatedStreamGet(url) { stream ->
+                                KhoPhimParser.parsePagedMoviesStream(stream)
+                            }
+                        ) {
+                            is ApiOutcome.Success -> {
+                                val entry = CacheEntry(
+                                    body = null,
+                                    expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
+                                    parsed = streamed.data,
+                                )
+                                if (ttlMs > 0L) {
+                                    synchronized(cacheLock) {
+                                        metadataCache[url] = entry
+                                    }
+                                }
+                                ApiOutcome.Success(entry)
+                            }
+                            is ApiOutcome.HttpError -> streamed
+                            ApiOutcome.MissingApiKey -> ApiOutcome.MissingApiKey
+                            ApiOutcome.NetworkOrParseError -> ApiOutcome.NetworkOrParseError
+                        }
+                    } finally {
+                        synchronized(inFlightLock) {
+                            if (inFlightRequests[url] === created) {
+                                inFlightRequests.remove(url)
+                            }
+                        }
+                    }
+                }
+                inFlightRequests[url] = created
+                created
+            }
+        }
+
+        immediateHit?.let { return it }
+        val outcome = deferred?.await() ?: return null
+        val entry = (outcome as? ApiOutcome.Success)?.data ?: return null
+        (entry.parsed as? KhoPhimPagedMoviesResponse)?.let { return it }
+        val raw = entry.body ?: return null
+        return KhoPhimParser.parsePagedMoviesJson(raw)?.also {
+            entry.parsed = it
+            entry.body = null
+        }
+    }
+
+    private suspend fun <T : Any> executeAuthenticatedStreamGet(
+        url: String,
+        timeoutSec: Long = REQUEST_TIMEOUT_SECONDS,
+        streamParser: (InputStream) -> T?,
+    ): ApiOutcome<T> = requestGate.withPermit {
+        var credentials = KhoPhimConfig.resolveCredentials(
+            explicitApiKey = explicitApiKey,
+            docsUrl = docsUrl,
+            forceRefreshDiscovery = false,
+            httpFetcher = httpFetcher,
+        ) ?: return@withPermit ApiOutcome.MissingApiKey
+
+        var refreshedPublicKeyOnce = false
+        var attempt = 0
+
+        while (attempt < MAX_ATTEMPTS) {
+            attempt++
+            val okHeaders = buildOrReuseAuthOkHeaders(credentials.token)
+            try {
+                when (
+                    val result = FastHttpClient.executeStreamingGet(
+                        url = url,
+                        headers = okHeaders,
+                        timeoutSec = timeoutSec,
+                        allowDiskCache = false,
+                        captureErrorPreview = true,
+                        streamParser = streamParser,
+                    )
+                ) {
+                    is FastHttpClient.StreamOutcome.Success -> return@withPermit ApiOutcome.Success(result.data)
+                    is FastHttpClient.StreamOutcome.HttpError -> {
+                        when (result.code) {
+                            401 -> {
+                                if (credentials.isAutoDiscoveredPublicKey && !refreshedPublicKeyOnce) {
+                                    refreshedPublicKeyOnce = true
+                                    KhoPhimConfig.invalidateDiscoveredPublicKey()
+                                    val refreshed = KhoPhimConfig.resolveCredentials(
+                                        explicitApiKey = explicitApiKey,
+                                        docsUrl = docsUrl,
+                                        forceRefreshDiscovery = true,
+                                        httpFetcher = httpFetcher,
+                                    )
+                                    if (refreshed != null && refreshed.token != credentials.token) {
+                                        credentials = refreshed
+                                        attempt = 0
+                                        continue
+                                    }
+                                }
+                                return@withPermit ApiOutcome.HttpError(401, extractApiErrorDetail(result.bodyPreview))
+                            }
+                            500, 502, 503, 504 -> {
+                                if (attempt < MAX_ATTEMPTS) {
+                                    delay(RETRY_DELAY_MS)
+                                } else {
+                                    return@withPermit ApiOutcome.HttpError(result.code, extractApiErrorDetail(result.bodyPreview))
+                                }
+                            }
+                            else -> return@withPermit ApiOutcome.HttpError(result.code, extractApiErrorDetail(result.bodyPreview))
+                        }
+                    }
+                    FastHttpClient.StreamOutcome.InvalidBody -> return@withPermit ApiOutcome.NetworkOrParseError
+                    FastHttpClient.StreamOutcome.NetworkFailure -> {
+                        if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                logRedactedError(e)
+                if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+            }
+        }
+        ApiOutcome.NetworkOrParseError
+    }
+
     private suspend fun <T : Any> fetchParsedCached(
         url: String,
         ttlMs: Long,
@@ -725,14 +945,14 @@ class KhoPhimApi(
         timeoutSec: Long,
     ): NguonCApi.HttpResult {
         httpFetcher?.let { return it(url, headers, timeoutSec) }
-        val response = app.get(
+        val token = headers["Authorization"]?.removePrefix("Bearer ")
+        val okHeaders = if (token != null) buildOrReuseAuthOkHeaders(token) else FastHttpClient.buildHeaders(headers)
+        return FastHttpClient.executeTextGet(
             url = url,
-            headers = headers,
-            cacheTime = 0,
-            cacheUnit = TimeUnit.MINUTES,
-            timeout = timeoutSec,
+            headers = okHeaders,
+            timeoutSec = timeoutSec,
+            allowDiskCache = false,
         )
-        return NguonCApi.HttpResult(code = response.code, body = response.text)
     }
 
     private fun extractApiErrorDetail(body: String?): String? {
@@ -764,9 +984,10 @@ class KhoPhimApi(
         private const val REQUEST_TIMEOUT_SECONDS = 15L
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 450L
-        private const val MAX_CONCURRENT_API_REQUESTS = 6
-        private const val MAX_CACHE_ENTRIES = 128
-        private const val MAX_EPISODE_BURST_ENTRIES = 32
+        private const val MAX_CONCURRENT_API_REQUESTS = 8
+        private const val MAX_CACHE_ENTRIES = 64
+        private const val MAX_EPISODE_BURST_ENTRIES = 24
+        private const val HOME_LIST_CACHE_TTL_MS = 3 * 60 * 1000L
         private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
         private const val UPDATED_CACHE_TTL_MS = 60 * 1000L
         private const val SEARCH_CACHE_TTL_MS = 90 * 1000L

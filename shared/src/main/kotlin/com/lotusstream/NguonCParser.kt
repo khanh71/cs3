@@ -1,9 +1,12 @@
 package com.lotusstream
 
+import com.fasterxml.jackson.core.JsonParser
+import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
+import java.io.InputStream
 import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.cloudstream3.Episode
@@ -330,12 +333,241 @@ object NguonCParser {
     fun parseListResponse(json: String?): NguonCListResponse? {
         if (json.isNullOrBlank()) return null
         return try {
-            val parsed = mapper.readValue<NguonCListResponse>(json)
-            if (parsed.status.equals("error", ignoreCase = true)) null else parsed
+            mapper.factory.createParser(json).use { p ->
+                parseListStream(p)
+            }
         } catch (e: Exception) {
             logError(e)
             null
         }
+    }
+
+    fun parseListStream(inputStream: InputStream): NguonCListResponse? {
+        return try {
+            mapper.factory.createParser(inputStream).use { p ->
+                parseListStream(p)
+            }
+        } catch (e: Exception) {
+            logError(e)
+            null
+        }
+    }
+
+    /**
+     * Single-pass UTF-8 streaming parser for Nguồn C catalog & search responses.
+     * Skips bulky unused list fields (`description` HTML, `casts`, `director`, `created`, `modified`, `time`)
+     * directly at the byte-tokenizer level without allocating UTF-16 strings or intermediate AST nodes.
+     */
+    fun parseListStream(p: JsonParser): NguonCListResponse? {
+        if (p.nextToken() != JsonToken.START_OBJECT) return null
+
+        var status: String? = null
+        var message: String? = null
+        var paginate: NguonCPaginate? = null
+        var cat: NguonCCatalogMeta? = null
+        var items: List<NguonCFilmItem>? = null
+
+        while (p.nextToken() != JsonToken.END_OBJECT) {
+            val field = p.currentName ?: continue
+            val tok = p.nextToken() ?: break
+            when (field) {
+                "status" -> {
+                    status = readTrimmedScalar(p, tok)
+                    if (status.equals("error", ignoreCase = true)) return null
+                }
+                "message" -> message = readTrimmedScalar(p, tok)
+                "paginate" -> paginate = parseStreamPaginate(p, tok)
+                "cat" -> cat = parseStreamCatalogMeta(p, tok)
+                "items" -> items = parseStreamFilmItems(p, tok)
+                else -> if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) p.skipChildren()
+            }
+        }
+
+        if (status.equals("error", ignoreCase = true)) return null
+        return NguonCListResponse(
+            status = status,
+            message = message,
+            paginate = paginate,
+            cat = cat,
+            items = items,
+        )
+    }
+
+    internal fun readTrimmedScalar(p: JsonParser, tok: JsonToken? = p.currentToken): String? {
+        if (tok == null || tok == JsonToken.VALUE_NULL) return null
+        if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) {
+            p.skipChildren()
+            return null
+        }
+        val raw = p.valueAsString ?: return null
+        val t = raw.trim()
+        return t.ifEmpty { null }
+    }
+
+    private fun parseStreamPaginate(p: JsonParser, tok: JsonToken): NguonCPaginate? {
+        if (tok != JsonToken.START_OBJECT) {
+            if (tok == JsonToken.START_ARRAY) p.skipChildren()
+            return null
+        }
+        var currentPage: Int? = null
+        var totalPage: Int? = null
+        var totalItems: Int? = null
+        var itemsPerPage: Int? = null
+        while (p.nextToken() != JsonToken.END_OBJECT) {
+            val f = p.currentName ?: continue
+            val t = p.nextToken() ?: break
+            when (f) {
+                "current_page" -> currentPage = FastHttpClient.readNullableInt(p, t)
+                "total_page" -> totalPage = FastHttpClient.readNullableInt(p, t)
+                "total_items" -> totalItems = FastHttpClient.readNullableInt(p, t)
+                "items_per_page" -> itemsPerPage = FastHttpClient.readNullableInt(p, t)
+                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+            }
+        }
+        return NguonCPaginate(
+            currentPage = currentPage,
+            totalPage = totalPage,
+            totalItems = totalItems,
+            itemsPerPage = itemsPerPage,
+        )
+    }
+
+    private fun parseStreamCatalogMeta(p: JsonParser, tok: JsonToken): NguonCCatalogMeta? {
+        if (tok != JsonToken.START_OBJECT) {
+            if (tok == JsonToken.START_ARRAY) p.skipChildren()
+            return null
+        }
+        var name: String? = null
+        var title: String? = null
+        var slug: String? = null
+        while (p.nextToken() != JsonToken.END_OBJECT) {
+            val f = p.currentName ?: continue
+            val t = p.nextToken() ?: break
+            when (f) {
+                "name" -> name = readTrimmedScalar(p, t)
+                "title" -> title = readTrimmedScalar(p, t)
+                "slug" -> slug = readTrimmedScalar(p, t)
+                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+            }
+        }
+        return NguonCCatalogMeta(name = name, title = title, slug = slug)
+    }
+
+    private fun parseStreamFilmItems(p: JsonParser, tok: JsonToken): List<NguonCFilmItem>? {
+        if (tok == JsonToken.VALUE_NULL) return null
+        if (tok == JsonToken.START_OBJECT) {
+            return listOf(parseSingleStreamFilmItem(p))
+        }
+        if (tok != JsonToken.START_ARRAY) return null
+        val out = ArrayList<NguonCFilmItem>(24)
+        while (true) {
+            val elemTok = p.nextToken() ?: break
+            if (elemTok == JsonToken.END_ARRAY) break
+            if (elemTok == JsonToken.START_OBJECT) {
+                out.add(parseSingleStreamFilmItem(p))
+            } else if (elemTok == JsonToken.START_ARRAY) {
+                p.skipChildren()
+            }
+        }
+        return out
+    }
+
+    private fun parseSingleStreamFilmItem(p: JsonParser): NguonCFilmItem {
+        var id: String? = null
+        var name: String? = null
+        var slug: String? = null
+        var originalName: String? = null
+        var thumbUrl: String? = null
+        var thumbUrlWebp: String? = null
+        var posterUrl: String? = null
+        var posterUrlWebp: String? = null
+        var totalEpisodes: Any? = null
+        var currentEpisode: String? = null
+        var quality: String? = null
+        var language: String? = null
+        var year: Any? = null
+        var tmdb: NguonCTmdbInfo? = null
+        var imdb: NguonCImdbInfo? = null
+
+        while (p.nextToken() != JsonToken.END_OBJECT) {
+            val f = p.currentName ?: continue
+            val t = p.nextToken() ?: break
+            when (f) {
+                "id" -> id = readTrimmedScalar(p, t)
+                "name" -> name = readTrimmedScalar(p, t)
+                "slug" -> slug = readTrimmedScalar(p, t)
+                "original_name" -> originalName = readTrimmedScalar(p, t)
+                "thumb_url" -> thumbUrl = readTrimmedScalar(p, t)
+                "thumb_url_webp" -> thumbUrlWebp = readTrimmedScalar(p, t)
+                "poster_url" -> posterUrl = readTrimmedScalar(p, t)
+                "poster_url_webp" -> posterUrlWebp = readTrimmedScalar(p, t)
+                "total_episodes" -> totalEpisodes = FastHttpClient.readTotalEpisodesScalar(p, t)
+                "current_episode" -> currentEpisode = readTrimmedScalar(p, t)
+                "quality" -> quality = readTrimmedScalar(p, t)
+                "language" -> language = readTrimmedScalar(p, t)
+                "year" -> year = FastHttpClient.readYearOrRawScalar(p, t)
+                "tmdb" -> tmdb = parseStreamTmdbInfo(p, t)
+                "imdb" -> imdb = parseStreamImdbInfo(p, t)
+                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+            }
+        }
+
+        return NguonCFilmItem(
+            id = id,
+            name = name,
+            slug = slug,
+            originalName = originalName,
+            thumbUrl = thumbUrl,
+            thumbUrlWebp = thumbUrlWebp,
+            posterUrl = posterUrl,
+            posterUrlWebp = posterUrlWebp,
+            totalEpisodes = totalEpisodes,
+            currentEpisode = currentEpisode,
+            quality = quality,
+            language = language,
+            year = year,
+            tmdb = tmdb,
+            imdb = imdb,
+        )
+    }
+
+    private fun parseStreamTmdbInfo(p: JsonParser, tok: JsonToken): NguonCTmdbInfo? {
+        if (tok != JsonToken.START_OBJECT) {
+            if (tok == JsonToken.START_ARRAY) p.skipChildren()
+            return null
+        }
+        var id: Int? = null
+        var type: String? = null
+        var season: Int? = null
+        while (p.nextToken() != JsonToken.END_OBJECT) {
+            val f = p.currentName ?: continue
+            val t = p.nextToken() ?: break
+            when (f) {
+                "id" -> id = FastHttpClient.readNullableInt(p, t)
+                "type" -> type = readTrimmedScalar(p, t)
+                "season" -> season = FastHttpClient.readNullableInt(p, t)
+                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+            }
+        }
+        if (id == null && type == null && season == null) return null
+        return NguonCTmdbInfo(id = id, type = type, season = season)
+    }
+
+    private fun parseStreamImdbInfo(p: JsonParser, tok: JsonToken): NguonCImdbInfo? {
+        if (tok != JsonToken.START_OBJECT) {
+            if (tok == JsonToken.START_ARRAY) p.skipChildren()
+            return null
+        }
+        var id: String? = null
+        while (p.nextToken() != JsonToken.END_OBJECT) {
+            val f = p.currentName ?: continue
+            val t = p.nextToken() ?: break
+            when (f) {
+                "id" -> id = readTrimmedScalar(p, t)
+                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+            }
+        }
+        return if (id != null) NguonCImdbInfo(id = id) else null
     }
 
     fun parseDetailResponse(json: String?): NguonCDetailResponse? {
@@ -436,21 +668,118 @@ object NguonCParser {
 
     fun parseYear(raw: Any?): Int? {
         if (raw == null) return null
+        if (raw is Int) return if (raw in 1900..2100) raw else null
         if (raw is Number) {
             val v = raw.toInt()
-            return v.takeIf { it in 1900..2100 }
+            return if (v in 1900..2100) v else null
         }
-        val str = raw.toString().trim()
-        if (str.isEmpty()) return null
-        str.toIntOrNull()?.takeIf { it in 1900..2100 }?.let { return it }
-        return YEAR_REGEX.find(str)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val str = raw.toString()
+        val len = str.length
+        var s = 0
+        while (s < len && str[s].isWhitespace()) s++
+        var e = len
+        while (e > s && str[e - 1].isWhitespace()) e--
+        val trimmedLen = e - s
+        if (trimmedLen <= 0) return null
+
+        // Fast O(1) zero-allocation exact 4-digit check ("2025")
+        if (trimmedLen == 4) {
+            val d0 = str[s].code - 48
+            val d1 = str[s + 1].code - 48
+            val d2 = str[s + 2].code - 48
+            val d3 = str[s + 3].code - 48
+            if ((d0 or d1 or d2 or d3) >= 0 && d0 <= 9 && d1 <= 9 && d2 <= 9 && d3 <= 9) {
+                val yr = d0 * 1000 + d1 * 100 + d2 * 10 + d3
+                if (yr in 1900..2100) return yr
+            }
+        } else {
+            var digitIdx = s
+            if (str[digitIdx] == '+') digitIdx++
+            if (digitIdx < e) {
+                var acc = 0L
+                var allDigits = true
+                for (i in digitIdx until e) {
+                    val d = str[i].code - 48
+                    if (d !in 0..9) {
+                        allDigits = false
+                        break
+                    }
+                    if (acc <= 2100L) acc = acc * 10L + d
+                }
+                if (allDigits && acc in 1900L..2100L) return acc.toInt()
+            }
+        }
+
+        // Zero-allocation word-bounded scan equivalent to `\b(19\d{2}|20\d{2})\b`
+        if (trimmedLen >= 4) {
+            var i = s
+            val limit = e - 4
+            while (i <= limit) {
+                val c0 = str[i]
+                val c1 = str[i + 1]
+                if (((c0 == '1' && c1 == '9') || (c0 == '2' && c1 == '0')) &&
+                    (i == s || !isRegexWordChar(str[i - 1])) &&
+                    (i + 4 == e || !isRegexWordChar(str[i + 4]))
+                ) {
+                    val d2 = str[i + 2].code - 48
+                    val d3 = str[i + 3].code - 48
+                    if (d2 in 0..9 && d3 in 0..9) {
+                        return (c0.code - 48) * 1000 + (c1.code - 48) * 100 + d2 * 10 + d3
+                    }
+                }
+                i++
+            }
+        }
+        return null
     }
 
     fun parsePositiveInt(raw: Any?): Int? {
         if (raw == null) return null
-        if (raw is Number) return raw.toInt().takeIf { it > 0 }
-        val digits = DIGITS_REGEX.find(raw.toString())?.value?.toIntOrNull()
-        return digits?.takeIf { it > 0 }
+        if (raw is Int) return if (raw > 0) raw else null
+        if (raw is Number) {
+            val v = raw.toInt()
+            return if (v > 0) v else null
+        }
+        val str = raw.toString()
+        val len = str.length
+        var i = 0
+        while (i < len && str[i] !in '0'..'9') i++
+        if (i >= len) return null
+        var acc = 0L
+        while (i < len) {
+            val d = str[i].code - 48
+            if (d !in 0..9) break
+            acc = acc * 10L + d
+            if (acc > Int.MAX_VALUE) return null
+            i++
+        }
+        return if (acc > 0L) acc.toInt() else null
+    }
+
+    internal fun isValidImdbIdFast(raw: String?): Boolean {
+        if (raw == null) return false
+        val len = raw.length
+        var s = 0
+        while (s < len && raw[s].isWhitespace()) s++
+        var e = len
+        while (e > s && raw[e - 1].isWhitespace()) e--
+        if (e - s < 3) return false
+        val c0 = raw[s]
+        val c1 = raw[s + 1]
+        if ((c0 != 't' && c0 != 'T') || (c1 != 't' && c1 != 'T')) return false
+        for (idx in (s + 2) until e) {
+            if (raw[idx] !in '0'..'9') return false
+        }
+        return true
+    }
+
+    private fun isRegexWordChar(c: Char): Boolean {
+        val code = c.code
+        return if (code < 0x80) {
+            c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_'
+        } else {
+            Character.isLetterOrDigit(c) || c == '_'
+        }
     }
 
     /**
@@ -962,15 +1291,43 @@ object NguonCParser {
         val folded = foldVietnameseAscii(serverOrLangName)
         if (folded.isEmpty()) return AudioServerKind.OTHER
         return when {
-            folded.contains("long tieng") || folded.contains("longtieng") || DUB_TOKEN_REGEX.containsMatchIn(folded) ->
+            folded.contains("long tieng") || folded.contains("longtieng") || containsSubOrDubWordFast(folded, 'd') ->
                 AudioServerKind.LONG_TIENG
             folded.contains("thuyet minh") || folded.contains("thuyetminh") || folded.contains("voiceover") ->
                 AudioServerKind.THUYET_MINH
             folded.contains("vietsub") || folded.contains("viet sub") || folded.contains("phu de") ||
-                folded.contains("phude") || SUB_TOKEN_REGEX.containsMatchIn(folded) ->
+                folded.contains("phude") || containsSubOrDubWordFast(folded, 's') ->
                 AudioServerKind.PHU_DE
             else -> AudioServerKind.OTHER
         }
+    }
+
+    /** Zero-allocation match for `\bdub(?:bed)?\b` (`lead == 'd'`) or `\bsub(?:bed)?\b` (`lead == 's'`). */
+    private fun containsSubOrDubWordFast(folded: String, lead: Char): Boolean {
+        val len = folded.length
+        if (len < 3) return false
+        var i = 0
+        val limit = len - 3
+        while (i <= limit) {
+            if (folded[i] == lead &&
+                folded[i + 1] == 'u' &&
+                folded[i + 2] == 'b' &&
+                (i == 0 || !isRegexWordChar(folded[i - 1]))
+            ) {
+                val after3 = i + 3
+                if (after3 == len || !isRegexWordChar(folded[after3])) return true
+                if (after3 + 3 <= len &&
+                    folded[after3] == 'b' &&
+                    folded[after3 + 1] == 'e' &&
+                    folded[after3 + 2] == 'd' &&
+                    (after3 + 3 == len || !isRegexWordChar(folded[after3 + 3]))
+                ) {
+                    return true
+                }
+            }
+            i++
+        }
+        return false
     }
 
     fun sortServerSourcesByPriority(sources: List<NguonCServerSource>): List<NguonCServerSource> {
@@ -1084,14 +1441,20 @@ object NguonCParser {
         language: String?,
         currentEpisode: String?,
     ): Int {
-        val foldedCur = foldVietnameseAscii(currentEpisode)
+        return computePosterBadgeMaskFromFoldedCur(language, foldVietnameseAscii(currentEpisode))
+    }
+
+    internal fun computePosterBadgeMaskFromFoldedCur(
+        language: String?,
+        foldedCur: String,
+    ): Int {
         if (foldedCur.isEmpty() ||
             foldedCur.contains("trailer") ||
             foldedCur.contains("sap chieu") ||
             foldedCur.contains("preview") ||
             foldedCur.contains("teaser") ||
             foldedCur == "0" ||
-            ZERO_EPISODE_CURRENT_REGEX.containsMatchIn(foldedCur)
+            matchesZeroEpisodeCurrentFast(foldedCur)
         ) {
             return BADGE_BIT_TRAILER
         }
@@ -1099,24 +1462,37 @@ object NguonCParser {
         val foldedLang = foldVietnameseAscii(language)
         var mask = 0
         if (foldedLang.isNotEmpty()) {
-            if (foldedLang.contains("long tieng") || foldedLang.contains("longtieng") || DUB_TOKEN_REGEX.containsMatchIn(foldedLang)) {
+            if (foldedLang.contains("long tieng") || foldedLang.contains("longtieng") || containsSubOrDubWordFast(foldedLang, 'd')) {
                 mask = mask or BADGE_BIT_LONG_TIENG
             }
             if (foldedLang.contains("thuyet minh") || foldedLang.contains("thuyetminh")) {
                 mask = mask or BADGE_BIT_THUYET_MINH
             }
             if (foldedLang.contains("vietsub") || foldedLang.contains("viet sub") || foldedLang.contains("phu de") ||
-                foldedLang.contains("phude") || SUB_TOKEN_REGEX.containsMatchIn(foldedLang)
+                foldedLang.contains("phude") || containsSubOrDubWordFast(foldedLang, 's')
             ) {
                 mask = mask or BADGE_BIT_PHU_DE
             }
         }
 
         if (mask == 0) {
-            val hasPlayableMarker = foldedCur.contains("full") || hasSeriesCurrentEpisodeMarker(currentEpisode)
+            val hasPlayableMarker = foldedCur.contains("full") || hasSeriesCurrentEpisodeMarkerFolded(foldedCur)
             return if (hasPlayableMarker) BADGE_BIT_PHU_DE else BADGE_BIT_TRAILER
         }
         return mask
+    }
+
+    /** Zero-allocation match for `^tap\s*0+(?:$|[^\p{L}\p{N}.])`. */
+    private fun matchesZeroEpisodeCurrentFast(folded: String): Boolean {
+        val len = folded.length
+        if (len < 4 || !folded.startsWith("tap")) return false
+        var k = 3
+        while (k < len && folded[k].isWhitespace()) k++
+        if (k >= len || folded[k] != '0') return false
+        while (k < len && folded[k] == '0') k++
+        if (k == len) return true
+        val ch = folded[k]
+        return !Character.isLetterOrDigit(ch) && ch != '.'
     }
 
     /**
@@ -1192,17 +1568,76 @@ object NguonCParser {
     }
 
     private fun hasSeriesCurrentEpisodeMarker(currentEpisode: String?): Boolean {
-        val folded = foldVietnameseAscii(currentEpisode)
+        return hasSeriesCurrentEpisodeMarkerFolded(foldVietnameseAscii(currentEpisode))
+    }
+
+    internal fun hasSeriesCurrentEpisodeMarkerFolded(folded: String): Boolean {
         if (folded.isEmpty()) return false
-        return COMPLETED_RATIO_REGEX.containsMatchIn(folded) ||
-            folded.contains("hoan tat") ||
-            SERIES_EPISODE_TOKEN_REGEX.containsMatchIn(folded)
+        return folded.contains("hoan tat") ||
+            containsCompletedRatioFast(folded) ||
+            containsSeriesEpisodeTokenFast(folded)
     }
 
     private fun hasFullMovieCurrentEpisodeMarker(currentEpisode: String?): Boolean {
         val folded = foldVietnameseAscii(currentEpisode)
-        if (folded.isEmpty() || hasSeriesCurrentEpisodeMarker(currentEpisode)) return false
+        return hasFullMovieCurrentEpisodeMarkerFolded(folded, hasSeriesCurrentEpisodeMarkerFolded(folded))
+    }
+
+    private fun hasFullMovieCurrentEpisodeMarkerFolded(
+        folded: String,
+        curIndicatesSeries: Boolean,
+    ): Boolean {
+        if (folded.isEmpty() || curIndicatesSeries) return false
         return folded == "full" || folded.startsWith("full ") || folded.endsWith(" full")
+    }
+
+    // Zero-allocation match for `(digits / digits)` completed episode ratio
+    private fun containsCompletedRatioFast(folded: String): Boolean {
+        val len = folded.length
+        if (len < 5) return false
+        var i = folded.indexOf('(')
+        while (i >= 0 && i + 4 < len) {
+            var j = i + 1
+            if (folded[j] in '0'..'9') {
+                while (j < len && folded[j] in '0'..'9') j++
+                while (j < len && folded[j].isWhitespace()) j++
+                if (j < len && folded[j] == '/') {
+                    j++
+                    while (j < len && folded[j].isWhitespace()) j++
+                    if (j < len && folded[j] in '0'..'9') {
+                        while (j < len && folded[j] in '0'..'9') j++
+                        if (j < len && folded[j] == ')') return true
+                    }
+                }
+            }
+            i = folded.indexOf('(', i + 1)
+        }
+        return false
+    }
+
+    /** Zero-allocation match for `\b(?:tap|ep|episode)\s*\d+`. */
+    private fun containsSeriesEpisodeTokenFast(folded: String): Boolean {
+        val len = folded.length
+        if (len < 3) return false
+        var i = 0
+        while (i < len) {
+            val c = folded[i]
+            if ((c == 't' || c == 'e') && (i == 0 || !isRegexWordChar(folded[i - 1]))) {
+                val kwEnd = when {
+                    c == 't' && i + 3 <= len && folded[i + 1] == 'a' && folded[i + 2] == 'p' -> i + 3
+                    c == 'e' && i + 7 <= len && folded.regionMatches(i, "episode", 0, 7, ignoreCase = false) -> i + 7
+                    c == 'e' && i + 2 <= len && folded[i + 1] == 'p' -> i + 2
+                    else -> -1
+                }
+                if (kwEnd > 0) {
+                    var k = kwEnd
+                    while (k < len && folded[k].isWhitespace()) k++
+                    if (k < len && folded[k] in '0'..'9') return true
+                }
+            }
+            i++
+        }
+        return false
     }
 
     private fun isSeriesFromCounts(
@@ -1270,9 +1705,23 @@ object NguonCParser {
         catalogIsMovie: Boolean,
         catalogIsSeries: Boolean,
     ): Boolean {
+        return isSeriesFromListItemWithFoldedCur(
+            item = item,
+            foldedCur = foldVietnameseAscii(item.currentEpisode),
+            catalogIsMovie = catalogIsMovie,
+            catalogIsSeries = catalogIsSeries,
+        )
+    }
+
+    internal fun isSeriesFromListItemWithFoldedCur(
+        item: NguonCFilmItem,
+        foldedCur: String,
+        catalogIsMovie: Boolean,
+        catalogIsSeries: Boolean,
+    ): Boolean {
         val totalEps = parsePositiveInt(item.totalEpisodes)
-        val curIndicatesSeries = hasSeriesCurrentEpisodeMarker(item.currentEpisode)
-        val curIndicatesFullMovie = hasFullMovieCurrentEpisodeMarker(item.currentEpisode)
+        val curIndicatesSeries = hasSeriesCurrentEpisodeMarkerFolded(foldedCur)
+        val curIndicatesFullMovie = hasFullMovieCurrentEpisodeMarkerFolded(foldedCur, curIndicatesSeries)
         val tmdbType = item.tmdb?.type?.trim()?.lowercase(Locale.ROOT)
 
         return when {
@@ -2069,20 +2518,26 @@ object NguonCParser {
 
     /**
      * Single-pass mapping for catalog/search pages, hoisting per-page constants (`mainUrlClean`,
-     * `sourceId`, `catalogIsMovie`, `catalogIsSeries`) out of the item loop to cut per-card allocations.
+     * `sourceId`, `proxyPort`, `catalogIsMovie`, `catalogIsSeries`) out of the item loop and
+     * optionally fusing TMDB/IMDb hint recording into the same pass so `isSeries` and `foldedCur`
+     * are computed strictly once per card.
      */
     fun MainAPI.mapDistinctSearchResponses(
         items: List<NguonCFilmItem>?,
         fromSearch: Boolean,
         catalogPath: String? = null,
+        hintSink: NguonCApi? = null,
     ): List<SearchResponse> {
         if (items.isNullOrEmpty()) return emptyList()
         val mainUrlClean = this.mainUrl.trimEnd('/')
         val sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(mainUrlClean)
+        val proxyPort = LocalHlsProxy.start()
         val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
         val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
             catalogPath?.contains("tv-shows", ignoreCase = true) == true
         val result = ArrayList<SearchResponse>(items.size)
+        val collectedHints = if (hintSink != null) ArrayList<Pair<String, NguonCApi.FilmDetailHint>>(items.size) else null
+
         for (item in items) {
             if (item.slug.isNullOrBlank()) continue
             toSearchResponseInternal(
@@ -2090,9 +2545,15 @@ object NguonCParser {
                 fromSearch = fromSearch,
                 mainUrlClean = mainUrlClean,
                 sourceId = sourceId,
+                proxyPort = proxyPort,
                 catalogIsMovie = catalogIsMovie,
                 catalogIsSeries = catalogIsSeries,
+                collectedHints = collectedHints,
             )?.let { result.add(it) }
+        }
+
+        if (hintSink != null && !collectedHints.isNullOrEmpty()) {
+            hintSink.recordPrecomputedHints(collectedHints)
         }
         return result
     }
@@ -2144,9 +2605,11 @@ object NguonCParser {
             fromSearch = fromSearch,
             mainUrlClean = mainUrlClean,
             sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(mainUrlClean),
+            proxyPort = LocalHlsProxy.start(),
             catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true,
             catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
                 catalogPath?.contains("tv-shows", ignoreCase = true) == true,
+            collectedHints = null,
         )
     }
 
@@ -2155,8 +2618,10 @@ object NguonCParser {
         fromSearch: Boolean,
         mainUrlClean: String,
         sourceId: String?,
+        proxyPort: Int,
         catalogIsMovie: Boolean,
         catalogIsSeries: Boolean,
+        collectedHints: MutableList<Pair<String, NguonCApi.FilmDetailHint>>?,
     ): SearchResponse? {
         val slug = item.slug?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val primaryName = item.name?.trim()?.takeIf { it.isNotBlank() }
@@ -2188,14 +2653,32 @@ object NguonCParser {
         )
         val parsedYear = parseYear(item.year)
         val searchQuality = parseSearchQuality(item.quality, item.currentEpisode)
-        val isSeries = isSeriesFromListItemFlags(item, catalogIsMovie, catalogIsSeries)
+        val foldedCur = foldVietnameseAscii(item.currentEpisode)
+        val isSeries = isSeriesFromListItemWithFoldedCur(item, foldedCur, catalogIsMovie, catalogIsSeries)
 
-        val badgeMask = computePosterBadgeMask(item.language, item.currentEpisode)
+        if (collectedHints != null) {
+            val tmdbId = item.tmdb?.id?.takeIf { it > 0 }
+            val imdbId = item.imdb?.id?.trim()?.takeIf { isValidImdbIdFast(it) }
+            if (tmdbId != null || imdbId != null) {
+                collectedHints.add(
+                    slug.lowercase(Locale.ROOT) to NguonCApi.FilmDetailHint(
+                        tmdbId = tmdbId,
+                        tmdbType = item.tmdb?.type?.trim()?.lowercase(Locale.ROOT),
+                        tmdbSeason = item.tmdb?.season?.takeIf { it > 0 },
+                        imdbId = imdbId,
+                        likelyIsSeries = isSeries,
+                    )
+                )
+            }
+        }
+
+        val badgeMask = computePosterBadgeMaskFromFoldedCur(item.language, foldedCur)
         val badgedPosterUrl = verticalPoster?.let { rawUrl ->
-            LocalHlsProxy.buildPosterUrl(
+            LocalHlsProxy.buildPosterUrlFast(
                 rawPosterUrl = rawUrl,
                 badgeMask = badgeMask,
                 sourceId = sourceId,
+                knownPort = proxyPort,
             )
         }
 

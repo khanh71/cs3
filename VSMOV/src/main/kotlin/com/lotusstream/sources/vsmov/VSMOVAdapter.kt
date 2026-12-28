@@ -1,11 +1,14 @@
 package com.lotusstream.sources.vsmov
 
+import android.content.ComponentCallbacks2
+import com.fasterxml.jackson.core.JsonParser
+import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.readValue
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
 import com.lagradost.cloudstream3.utils.httpsify
+import com.lotusstream.FastHttpClient
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCDetailResponse
 import com.lotusstream.NguonCEpisodeItem
@@ -29,11 +32,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.InputStream
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.LinkedHashMap
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Source Adapter for VSMOV (`https://vsmov.com` / REST API `https://vsmov.com/api`).
@@ -61,7 +66,10 @@ class VSMOVAdapter(
     val apiBaseUrl: String = DEFAULT_API_BASE_URL,
     val imageCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
     private val httpFetcher: (suspend (url: String, headers: Map<String, String>, timeoutSec: Long) -> NguonCApi.HttpResult)? = null,
-) : FilmSourceAdapter {
+) : FilmSourceAdapter, FastHttpClient.MemoryTrimmable {
+
+    private val cacheGen = AtomicInteger(1)
+    override fun cacheVersion(): Int = cacheGen.get()
 
     override val sourceId: String = SOURCE_ID
     override val displayName: String = "VSMOV"
@@ -123,6 +131,11 @@ class VSMOVAdapter(
         "User-Agent" to NguonCApi.USER_AGENT,
         "Referer" to "$siteUrl/",
     )
+    private val okRequestHeaders = FastHttpClient.buildHeaders(requestHeaders)
+
+    init {
+        FastHttpClient.registerTrimmable(this)
+    }
 
     private fun ensureIoScope(): CoroutineScope {
         val current = ioScope
@@ -147,15 +160,14 @@ class VSMOVAdapter(
         val isFixed24Latest = cleanPath.startsWith("danh-sach/phim-moi-cap-nhat", ignoreCase = true)
         val limitSuffix = if (isFixed24Latest || cleanPath.contains("limit=")) "" else "&limit=$DEFAULT_PAGE_LIMIT"
         val url = "$apiBaseUrl/$cleanPath${separator}page=$safePage$limitSuffix"
-        val entry = getJsonEntryCached(url, LIST_CACHE_TTL_MS)
-        return parseCachedList(entry)
+        val ttl = if (safePage == 1) HOME_LIST_CACHE_TTL_MS else LIST_CACHE_TTL_MS
+        return getListResponseCached(url, ttl)
     }
 
     /** `GET /api/danh-sach/phim-moi-cap-nhat?page={page}` (fixed 24 items/page per VSMOV docs). */
     suspend fun getLatestFilms(page: Int = 1): NguonCListResponse? {
         val safePage = page.coerceAtLeast(1)
-        val entry = getJsonEntryCached("$apiBaseUrl/danh-sach/phim-moi-cap-nhat?page=$safePage", LIST_CACHE_TTL_MS)
-        return parseCachedList(entry)
+        return getListResponseCached("$apiBaseUrl/danh-sach/phim-moi-cap-nhat?page=$safePage", LIST_CACHE_TTL_MS)
     }
 
     /** `GET /api/danh-sach` or `GET /api/danh-sach/{slug}` with full VSMOV query filters. */
@@ -257,8 +269,7 @@ class VSMOVAdapter(
         val safeLimit = limit.coerceIn(1, 64)
         val encodedKeyword = URLEncoder.encode(normalized, "UTF-8")
         val url = "$apiBaseUrl/tim-kiem?keyword=$encodedKeyword&page=$safePage&limit=$safeLimit"
-        val entry = getJsonEntryCached(url, SEARCH_CACHE_TTL_MS)
-        return parseCachedList(entry)
+        return getListResponseCached(url, SEARCH_CACHE_TTL_MS)
     }
 
     override suspend fun getFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
@@ -303,12 +314,31 @@ class VSMOVAdapter(
     }
 
     fun clearCache() {
+        cacheGen.incrementAndGet()
         synchronized(cacheLock) {
             metadataCache.clear()
         }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> clearCache()
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                val now = System.currentTimeMillis()
+                synchronized(cacheLock) {
+                    val it = metadataCache.entries.iterator()
+                    while (it.hasNext()) {
+                        if (now >= it.next().value.expiresAtMs) it.remove()
+                    }
+                }
+            }
+        }
+    }
+
     override fun close() {
+        FastHttpClient.unregisterTrimmable(this)
         synchronized(inFlightLock) {
             inFlightRequests.clear()
             ioScope.cancel()
@@ -343,8 +373,7 @@ class VSMOVAdapter(
             if (effectiveFilters.limit == null) effectiveFilters.copy(limit = DEFAULT_PAGE_LIMIT) else effectiveFilters
         )
         val url = "$apiBaseUrl/${basePath.trim('/')}?page=$safePage$querySuffix"
-        val entry = getJsonEntryCached(url, LIST_CACHE_TTL_MS)
-        return parseCachedList(entry)
+        return getListResponseCached(url, LIST_CACHE_TTL_MS)
     }
 
     private fun buildFilterQuerySuffix(filters: FilterOptions?): String {
@@ -387,6 +416,99 @@ class VSMOVAdapter(
                 entry.body = null
             }
         }
+    }
+
+    private suspend fun getListResponseCached(
+        url: String,
+        ttlMs: Long,
+    ): NguonCListResponse? {
+        if (httpFetcher != null) {
+            return parseCachedList(getJsonEntryCached(url, ttlMs))
+        }
+
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val hit = metadataCache[url]
+            if (hit != null) {
+                if (now < hit.expiresAtMs) {
+                    return parseCachedList(hit)
+                } else {
+                    metadataCache.remove(url)
+                }
+            }
+        }
+
+        var immediateHit: CacheEntry? = null
+        val deferred: Deferred<CacheEntry?>? = synchronized(inFlightLock) {
+            val recheckNow = System.currentTimeMillis()
+            synchronized(cacheLock) {
+                val hit = metadataCache[url]
+                if (hit != null && recheckNow < hit.expiresAtMs) {
+                    immediateHit = hit
+                    return@synchronized null
+                }
+            }
+            inFlightRequests[url] ?: run {
+                lateinit var created: Deferred<CacheEntry?>
+                created = ensureIoScope().async {
+                    try {
+                        val parsed = fetchListStreamWithSingleRetry(url)
+                        if (parsed != null) {
+                            val entry = CacheEntry(
+                                body = null,
+                                expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
+                                parsed = parsed,
+                            )
+                            if (ttlMs > 0L) {
+                                synchronized(cacheLock) {
+                                    metadataCache[url] = entry
+                                }
+                            }
+                            entry
+                        } else {
+                            null
+                        }
+                    } finally {
+                        synchronized(inFlightLock) {
+                            inFlightRequests.remove(url, created)
+                        }
+                    }
+                }
+                inFlightRequests[url] = created
+                created
+            }
+        }
+
+        return parseCachedList(immediateHit ?: deferred?.await())
+    }
+
+    private suspend fun fetchListStreamWithSingleRetry(url: String): NguonCListResponse? {
+        var attempt = 0
+        while (attempt < MAX_ATTEMPTS) {
+            attempt++
+            when (
+                val outcome = FastHttpClient.executeStreamingGet(
+                    url = url,
+                    headers = okRequestHeaders,
+                    timeoutSec = REQUEST_TIMEOUT_SECONDS,
+                    allowDiskCache = false,
+                    streamParser = { stream -> parseListStream(stream, imageCdnUrl) },
+                )
+            ) {
+                is FastHttpClient.StreamOutcome.Success -> return outcome.data
+                is FastHttpClient.StreamOutcome.HttpError -> {
+                    when (outcome.code) {
+                        500, 502, 503, 504 -> if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+                        else -> return null
+                    }
+                }
+                FastHttpClient.StreamOutcome.InvalidBody -> return null
+                FastHttpClient.StreamOutcome.NetworkFailure -> {
+                    if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+                }
+            }
+        }
+        return null
     }
 
     private suspend fun getJsonEntryCached(
@@ -488,13 +610,12 @@ class VSMOVAdapter(
         timeoutSec: Long,
     ): NguonCApi.HttpResult {
         httpFetcher?.let { return it(url, headers, timeoutSec) }
-        val response = app.get(
+        return FastHttpClient.executeTextGet(
             url = url,
-            headers = headers,
-            cacheTime = 0,
-            timeout = timeoutSec,
+            headers = okRequestHeaders,
+            timeoutSec = timeoutSec,
+            allowDiskCache = false,
         )
-        return NguonCApi.HttpResult(code = response.code, body = response.text)
     }
 
     companion object {
@@ -507,7 +628,8 @@ class VSMOVAdapter(
         private const val REQUEST_TIMEOUT_SECONDS = 15L
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 450L
-        private const val MAX_CACHE_ENTRIES = 128
+        private const val MAX_CACHE_ENTRIES = 64
+        private const val HOME_LIST_CACHE_TTL_MS = 3 * 60 * 1000L
         private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
         private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L
@@ -585,24 +707,34 @@ class VSMOVAdapter(
         internal fun resolveImageUrl(
             node: JsonNode?,
             cdnBaseUrl: String = DEFAULT_IMAGE_CDN_URL,
+        ): String? = resolveImageUrlString(jsonNodeAsCleanString(node), cdnBaseUrl)
+
+        internal fun resolveImageUrlString(
+            rawPath: String?,
+            cdnBaseUrl: String = DEFAULT_IMAGE_CDN_URL,
         ): String? {
-            val rawPath = jsonNodeAsCleanString(node) ?: return null
+            val cleaned = rawPath?.trim()?.takeIf {
+                it.isNotEmpty() &&
+                    !it.equals("null", ignoreCase = true) &&
+                    !it.equals("undefined", ignoreCase = true) &&
+                    !it.equals("N/A", ignoreCase = true)
+            } ?: return null
             // Reject non-image HTML share viewer pages (e.g. `drive.google.com/file/d/.../view`)
-            if (rawPath.contains("drive.google.com/file/", ignoreCase = true) &&
-                rawPath.contains("/view", ignoreCase = true)
+            if (cleaned.contains("drive.google.com/file/", ignoreCase = true) &&
+                cleaned.contains("/view", ignoreCase = true)
             ) {
                 return null
             }
-            if (rawPath.startsWith("http://", ignoreCase = true) ||
-                rawPath.startsWith("https://", ignoreCase = true)
+            if (cleaned.startsWith("http://", ignoreCase = true) ||
+                cleaned.startsWith("https://", ignoreCase = true)
             ) {
-                return rawPath
+                return cleaned
             }
-            if (rawPath.startsWith("//")) {
-                return httpsify(rawPath)
+            if (cleaned.startsWith("//")) {
+                return httpsify(cleaned)
             }
             val base = cdnBaseUrl.trim().trimEnd('/').ifEmpty { DEFAULT_IMAGE_CDN_URL }
-            return "$base/${rawPath.trimStart('/')}"
+            return "$base/${cleaned.trimStart('/')}"
         }
 
         private fun parseAnyInt(value: Any?): Int? {
@@ -614,53 +746,321 @@ class VSMOVAdapter(
             }
         }
 
+        private class StreamRawVsmovItem(
+            val id: String?,
+            val slug: String,
+            val name: String,
+            val originName: String?,
+            val rawThumbUrl: String?,
+            val rawPosterUrl: String?,
+            val inferredTotalEps: Any?,
+            val currentEpisode: String?,
+            val quality: String?,
+            val language: String?,
+            val year: Any?,
+            val tmdb: NguonCTmdbInfo?,
+            val imdb: NguonCImdbInfo?,
+        )
+
+        private data class StreamVsmovPag(
+            val totalItems: Int?,
+            val totalItemsPerPage: Int?,
+            val currentPage: Int?,
+            val totalPages: Int?,
+        )
+
+        internal fun parseListStream(
+            inputStream: InputStream,
+            defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
+        ): NguonCListResponse? {
+            return try {
+                NguonCParser.mapper.factory.createParser(inputStream).use { p ->
+                    parseListStream(p, defaultCdnUrl)
+                }
+            } catch (e: Exception) {
+                logError(e)
+                null
+            }
+        }
+
         internal fun parseListJson(
             json: String?,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
         ): NguonCListResponse? {
             if (json.isNullOrBlank()) return null
             return try {
-                val env = NguonCParser.mapper.readValue<VSMOVListEnvelope>(json)
-                if (!isEnvelopeSuccessful(env.status)) return null
-
-                val rawItems = env.items ?: env.data?.items ?: return null
-                val rawPag = env.pagination ?: env.data?.pagination
-                val cdnBase = env.pathImage?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: env.data?.pathImage?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: env.data?.appDomainCdnImage?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: defaultCdnUrl
-
-                val perPage = parseAnyInt(rawPag?.totalItemsPerPage)?.takeIf { it > 0 }
-                val totalItems = parseAnyInt(rawPag?.totalItems)?.takeIf { it >= 0 }
-                val totalPages = parseAnyInt(rawPag?.totalPages)?.takeIf { it > 0 }
-                    ?: if (totalItems != null && perPage != null && totalItems > 0) {
-                        (totalItems + perPage - 1) / perPage
-                    } else {
-                        null
-                    }
-                val currentPage = parseAnyInt(rawPag?.currentPage)?.takeIf { it > 0 } ?: 1
-
-                val paginate = if (rawPag != null) {
-                    NguonCPaginate(
-                        currentPage = currentPage,
-                        totalPage = totalPages,
-                        totalItems = totalItems,
-                        itemsPerPage = perPage,
-                    )
-                } else {
-                    null
+                NguonCParser.mapper.factory.createParser(json).use { p ->
+                    parseListStream(p, defaultCdnUrl)
                 }
-
-                NguonCListResponse(
-                    status = "success",
-                    message = env.message ?: env.msg,
-                    paginate = paginate,
-                    items = rawItems.mapNotNull { mapToFilmItem(it, cdnBase) },
-                )
             } catch (e: Exception) {
                 logError(e)
                 null
             }
+        }
+
+        /**
+         * Single-pass UTF-8 streaming parser for VSMOV list & search responses.
+         * Skips `{}` malformed image objects without allocating `JsonNode` trees and skips bulky
+         * unused fields (`content`, `actor`, `director`, `category`, `country`, `subtitles`, `created`, `modified`).
+         */
+        internal fun parseListStream(
+            p: JsonParser,
+            defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
+        ): NguonCListResponse? {
+            if (p.nextToken() != JsonToken.START_OBJECT) return null
+
+            var statusOk = true
+            var msg: String? = null
+            var message: String? = null
+            var topPathImage: String? = null
+            var dataPathImage: String? = null
+            var dataAppDomainCdn: String? = null
+            var topItems: List<StreamRawVsmovItem>? = null
+            var dataItems: List<StreamRawVsmovItem>? = null
+            var topPag: StreamVsmovPag? = null
+            var dataPag: StreamVsmovPag? = null
+
+            while (p.nextToken() != JsonToken.END_OBJECT) {
+                val field = p.currentName ?: continue
+                val tok = p.nextToken() ?: break
+                when (field) {
+                    "status" -> {
+                        statusOk = FastHttpClient.readEnvelopeStatusOk(p, tok)
+                        if (!statusOk) return null
+                    }
+                    "msg" -> msg = NguonCParser.readTrimmedScalar(p, tok)
+                    "message" -> message = NguonCParser.readTrimmedScalar(p, tok)
+                    "pathImage" -> topPathImage = NguonCParser.readTrimmedScalar(p, tok)
+                    "items" -> topItems = parseStreamVsmovItemsArray(p, tok)
+                    "pagination" -> topPag = parseStreamVsmovPagination(p, tok)
+                    "data" -> {
+                        if (tok == JsonToken.START_OBJECT) {
+                            while (p.nextToken() != JsonToken.END_OBJECT) {
+                                val df = p.currentName ?: continue
+                                val dt = p.nextToken() ?: break
+                                when (df) {
+                                    "APP_DOMAIN_CDN_IMAGE" -> dataAppDomainCdn = NguonCParser.readTrimmedScalar(p, dt)
+                                    "pathImage" -> dataPathImage = NguonCParser.readTrimmedScalar(p, dt)
+                                    "items" -> dataItems = parseStreamVsmovItemsArray(p, dt)
+                                    "pagination" -> dataPag = parseStreamVsmovPagination(p, dt)
+                                    else -> if (dt == JsonToken.START_OBJECT || dt == JsonToken.START_ARRAY) p.skipChildren()
+                                }
+                            }
+                        } else if (tok == JsonToken.START_ARRAY) {
+                            p.skipChildren()
+                        }
+                    }
+                    else -> if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) p.skipChildren()
+                }
+            }
+
+            if (!statusOk) return null
+            val rawItems = topItems ?: dataItems ?: return null
+            val rawPag = topPag ?: dataPag
+            val cdnBase = topPathImage ?: dataPathImage ?: dataAppDomainCdn ?: defaultCdnUrl
+
+            val perPage = rawPag?.totalItemsPerPage?.takeIf { it > 0 }
+            val totalItems = rawPag?.totalItems?.takeIf { it >= 0 }
+            val totalPages = rawPag?.totalPages?.takeIf { it > 0 }
+                ?: if (totalItems != null && perPage != null && totalItems > 0) {
+                    (totalItems + perPage - 1) / perPage
+                } else {
+                    null
+                }
+            val currentPage = rawPag?.currentPage?.takeIf { it > 0 } ?: 1
+
+            val paginate = if (rawPag != null) {
+                NguonCPaginate(
+                    currentPage = currentPage,
+                    totalPage = totalPages,
+                    totalItems = totalItems,
+                    itemsPerPage = perPage,
+                )
+            } else {
+                null
+            }
+
+            val mappedItems = ArrayList<NguonCFilmItem>(rawItems.size)
+            for (r in rawItems) {
+                val verticalPoster = resolveImageUrlString(r.rawThumbUrl, cdnBase)
+                val horizontalBackdrop = resolveImageUrlString(r.rawPosterUrl, cdnBase)
+                mappedItems.add(
+                    NguonCFilmItem(
+                        id = r.id,
+                        name = r.name,
+                        slug = r.slug,
+                        originalName = r.originName,
+                        thumbUrl = verticalPoster ?: horizontalBackdrop,
+                        posterUrl = horizontalBackdrop ?: verticalPoster,
+                        totalEpisodes = r.inferredTotalEps,
+                        currentEpisode = r.currentEpisode,
+                        quality = r.quality,
+                        language = r.language,
+                        year = r.year,
+                        tmdb = r.tmdb,
+                        imdb = r.imdb,
+                    )
+                )
+            }
+
+            return NguonCListResponse(
+                status = "success",
+                message = message ?: msg,
+                paginate = paginate,
+                items = mappedItems,
+            )
+        }
+
+        private fun parseStreamVsmovPagination(p: JsonParser, tok: JsonToken): StreamVsmovPag? {
+            if (tok != JsonToken.START_OBJECT) {
+                if (tok == JsonToken.START_ARRAY) p.skipChildren()
+                return null
+            }
+            var totalItems: Int? = null
+            var totalItemsPerPage: Int? = null
+            var currentPage: Int? = null
+            var totalPages: Int? = null
+            while (p.nextToken() != JsonToken.END_OBJECT) {
+                val f = p.currentName ?: continue
+                val t = p.nextToken() ?: break
+                when (f) {
+                    "totalItems" -> totalItems = FastHttpClient.readNullableInt(p, t)
+                    "totalItemsPerPage" -> totalItemsPerPage = FastHttpClient.readNullableInt(p, t)
+                    "currentPage" -> currentPage = FastHttpClient.readNullableInt(p, t)
+                    "totalPages" -> totalPages = FastHttpClient.readNullableInt(p, t)
+                    else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+                }
+            }
+            return StreamVsmovPag(
+                totalItems = totalItems,
+                totalItemsPerPage = totalItemsPerPage,
+                currentPage = currentPage,
+                totalPages = totalPages,
+            )
+        }
+
+        private fun parseStreamVsmovItemsArray(p: JsonParser, tok: JsonToken): List<StreamRawVsmovItem>? {
+            if (tok == JsonToken.VALUE_NULL) return null
+            if (tok != JsonToken.START_ARRAY) {
+                if (tok == JsonToken.START_OBJECT) p.skipChildren()
+                return null
+            }
+            val out = ArrayList<StreamRawVsmovItem>(24)
+            while (true) {
+                val t = p.nextToken() ?: break
+                if (t == JsonToken.END_ARRAY) break
+                if (t == JsonToken.START_OBJECT) {
+                    parseSingleStreamVsmovItem(p)?.let { out.add(it) }
+                } else if (t == JsonToken.START_ARRAY) {
+                    p.skipChildren()
+                }
+            }
+            return out
+        }
+
+        private fun parseSingleStreamVsmovItem(p: JsonParser): StreamRawVsmovItem? {
+            var id: String? = null
+            var name: String? = null
+            var originName: String? = null
+            var slug: String? = null
+            var type: String? = null
+            var status: String? = null
+            var posterUrl: String? = null
+            var thumbUrl: String? = null
+            var episodeCurrent: String? = null
+            var episodeTotal: Any? = null
+            var quality: String? = null
+            var lang: String? = null
+            var year: Any? = null
+            var tmdbId: Int? = null
+            var tmdbType: String? = null
+            var tmdbSeason: Int? = null
+            var hasTmdbObj = false
+            var imdbId: String? = null
+
+            while (p.nextToken() != JsonToken.END_OBJECT) {
+                val f = p.currentName ?: continue
+                val t = p.nextToken() ?: break
+                when (f) {
+                    "_id" -> id = NguonCParser.readTrimmedScalar(p, t)
+                    "name" -> name = NguonCParser.readTrimmedScalar(p, t)
+                    "origin_name" -> originName = NguonCParser.readTrimmedScalar(p, t)
+                    "slug" -> slug = NguonCParser.readTrimmedScalar(p, t)
+                    "type" -> type = NguonCParser.readTrimmedScalar(p, t)
+                    "status" -> status = NguonCParser.readTrimmedScalar(p, t)
+                    "poster_url" -> posterUrl = FastHttpClient.readNullableCleanString(p, t)
+                    "thumb_url" -> thumbUrl = FastHttpClient.readNullableCleanString(p, t)
+                    "episode_current" -> episodeCurrent = NguonCParser.readTrimmedScalar(p, t)
+                    "episode_total" -> episodeTotal = FastHttpClient.readTotalEpisodesScalar(p, t)
+                    "quality" -> quality = NguonCParser.readTrimmedScalar(p, t)
+                    "lang" -> lang = NguonCParser.readTrimmedScalar(p, t)
+                    "year" -> year = FastHttpClient.readYearOrRawScalar(p, t)
+                    "tmdb" -> {
+                        if (t == JsonToken.START_OBJECT) {
+                            hasTmdbObj = true
+                            while (p.nextToken() != JsonToken.END_OBJECT) {
+                                val tf = p.currentName ?: continue
+                                val tt = p.nextToken() ?: break
+                                when (tf) {
+                                    "id" -> tmdbId = FastHttpClient.readNullableInt(p, tt)
+                                    "type" -> tmdbType = NguonCParser.readTrimmedScalar(p, tt)
+                                    "season" -> tmdbSeason = FastHttpClient.readNullableInt(p, tt)
+                                    else -> if (tt == JsonToken.START_OBJECT || tt == JsonToken.START_ARRAY) p.skipChildren()
+                                }
+                            }
+                        } else if (t == JsonToken.START_ARRAY) {
+                            p.skipChildren()
+                        }
+                    }
+                    "imdb" -> {
+                        if (t == JsonToken.START_OBJECT) {
+                            while (p.nextToken() != JsonToken.END_OBJECT) {
+                                val inf = p.currentName ?: continue
+                                val intok = p.nextToken() ?: break
+                                if (inf == "id") {
+                                    imdbId = NguonCParser.readTrimmedScalar(p, intok)
+                                } else if (intok == JsonToken.START_OBJECT || intok == JsonToken.START_ARRAY) {
+                                    p.skipChildren()
+                                }
+                            }
+                        } else if (t == JsonToken.START_ARRAY) {
+                            p.skipChildren()
+                        }
+                    }
+                    else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+                }
+            }
+
+            val cleanSlug = slug ?: return null
+            val cleanName = name ?: originName ?: return null
+
+            val tmdbDto = if (hasTmdbObj) VSMOVTmdbDto(id = tmdbId, type = tmdbType, season = tmdbSeason) else null
+            val tmdbInfo = mapTmdbInfo(tmdbDto, type)
+            val imdbInfo = if (imdbId != null && imdbId.startsWith("tt", ignoreCase = true)) NguonCImdbInfo(id = imdbId) else null
+
+            val normalizedType = type?.lowercase(Locale.ROOT).orEmpty()
+            val explicitTotalEps = NguonCParser.parsePositiveInt(episodeTotal)
+            val inferredTotalEps: Any? = when {
+                explicitTotalEps != null -> explicitTotalEps
+                normalizedType == "single" -> 1
+                else -> episodeTotal
+            }
+
+            return StreamRawVsmovItem(
+                id = id,
+                slug = cleanSlug,
+                name = cleanName,
+                originName = originName,
+                rawThumbUrl = thumbUrl,
+                rawPosterUrl = posterUrl,
+                inferredTotalEps = inferredTotalEps,
+                currentEpisode = resolveCurrentEpisodeStatus(episodeCurrent, status),
+                quality = quality,
+                language = lang,
+                year = year,
+                tmdb = tmdbInfo,
+                imdb = imdbInfo,
+            )
         }
 
         internal fun parseDetailJson(

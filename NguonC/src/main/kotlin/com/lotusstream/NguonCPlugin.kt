@@ -8,22 +8,28 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class NguonCPlugin : Plugin() {
     private var activeApi: NguonCApi? = null
     private var activeResolver: NguonCResolver? = null
+    private var activeProvider: NguonCProvider? = null
 
     override fun load(context: Context) {
-        LocalHlsProxy.start()
+        FastHttpClient.bindApplicationContext(context)
+        LocalHlsProxy.configurePreferredPort(LocalHlsProxy.PORT_NGUONC)
         val api = NguonCApi()
         val resolver = NguonCResolver()
+        val provider = NguonCProvider(api = api, resolver = resolver)
         activeApi = api
         activeResolver = resolver
+        activeProvider = provider
 
         registerExtractorAPI(StreamCExtractor(resolver))
-        registerMainAPI(NguonCProvider(api = api, resolver = resolver))
+        registerMainAPI(provider)
     }
 
     override fun beforeUnload() {
         LocalHlsProxy.stop()
+        activeProvider?.close()
         activeResolver?.close()
         activeApi?.close()
+        activeProvider = null
         activeResolver = null
         activeApi = null
     }
