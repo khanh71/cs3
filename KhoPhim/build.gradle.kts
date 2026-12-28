@@ -40,7 +40,6 @@ android {
 }
 
 cloudstream {
-    description = "Xem phim Vietsub, Thuyết minh, Lồng tiếng chất lượng FHD từ KhoPhim (khophim.top)"
     authors = listOf("KhoPhim Extension")
 
     /**
