@@ -18,7 +18,7 @@ import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCDetailResponse
 import com.lotusstream.NguonCListResponse
 import com.lotusstream.adapter.FilmSourceAdapter
-import com.lotusstream.sources.khophim.KhoPhimParser.buildKhoPhimLoadResponse
+import com.lotusstream.sources.khophim.KhoPhimParser.buildKhoPhimLoadResponsePrepared
 import com.lotusstream.sources.khophim.KhoPhimParser.mapKhoPhimSearchResponses
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -73,6 +73,7 @@ class KhoPhimProvider(
             page = safePage,
             expectedCategoryTitle = request.name,
         )
+        enricher.recordListHints(response?.items, request.data)
         val mapped = mapKhoPhimSearchResponses(
             items = response?.items,
             fromSearch = false,
@@ -105,6 +106,7 @@ class KhoPhimProvider(
     override suspend fun search(query: String): List<SearchResponse> {
         if (query.isBlank()) return emptyList()
         val response = api.searchMovies(query = query, page = 1) ?: return emptyList()
+        enricher.recordListHints(response.items)
         return mapKhoPhimSearchResponses(
             items = response.items,
             fromSearch = true,
@@ -115,6 +117,7 @@ class KhoPhimProvider(
         if (query.isBlank()) return newSearchResponseList(emptyList(), false)
         val safePage = page.coerceAtLeast(1)
         val response = api.searchMovies(query = query, page = safePage)
+        enricher.recordListHints(response?.items)
         val mapped = mapKhoPhimSearchResponses(
             items = response?.items,
             fromSearch = true,
@@ -131,28 +134,35 @@ class KhoPhimProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
+        enricher.prewarmFromListHint(url)
         val detail = api.getMovieDetail(url) ?: return null
         val rawMovieId = detail.rawMovieId ?: detail.fallbackId ?: return null
 
-        // Fetch KhoPhim episodes and external TMDB/Cinemeta metadata concurrently for minimal load() latency
+        // Run KhoPhim `/episodes` AND external TMDB/Cinemeta enrichment concurrently for BOTH movies and TV series,
+        // preparing and sorting episode specs once across the entire load() pipeline.
         val preliminaryIsSeries = KhoPhimParser.classifyDetailIsSeries(detail, emptyList())
-        val (episodes, initialEnriched) = coroutineScope {
-            val epsDeferred = async { api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty() }
-            val enrichDeferred = async {
-                if (preliminaryIsSeries) null else enricher.fetchEnrichedMeta(detail, emptyList(), isSeries = false)
+        val (preparedEpisodes, finalPair) = coroutineScope {
+            val preparedEpsDeferred = async {
+                val rawEps = api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty()
+                KhoPhimParser.prepareSortedEpisodes(rawEps)
             }
-            epsDeferred.await() to enrichDeferred.await()
+            val enrichDeferred = async {
+                enricher.fetchEnrichedMetaConcurrent(
+                    detail = detail,
+                    preliminaryIsSeries = preliminaryIsSeries,
+                    preparedEpisodesDeferred = preparedEpsDeferred,
+                )
+            }
+            preparedEpsDeferred.await() to enrichDeferred.await()
         }
 
-        val sortedEpisodes = KhoPhimParser.sortEpisodesDeterministically(episodes)
-        val finalIsSeries = KhoPhimParser.classifyDetailIsSeries(detail, sortedEpisodes)
-        val enrichedMeta = if (!finalIsSeries && initialEnriched != null) {
-            initialEnriched
-        } else {
-            enricher.fetchEnrichedMeta(detail, sortedEpisodes, isSeries = finalIsSeries)
-        }
-
-        return buildKhoPhimLoadResponse(detail, sortedEpisodes, enrichedMeta)
+        val (finalIsSeries, enrichedMeta) = finalPair
+        return buildKhoPhimLoadResponsePrepared(
+            detail = detail,
+            preparedEpisodes = preparedEpisodes,
+            isSeries = finalIsSeries,
+            enrichedMeta = enrichedMeta,
+        )
     }
 
     override suspend fun loadLinks(

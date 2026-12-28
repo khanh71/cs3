@@ -74,6 +74,7 @@ class VSMOVProvider(
     ): HomePageResponse {
         val safePage = page.coerceAtLeast(1)
         val response = vsmovAdapter.getFilmsByCatalog(request.data, safePage)
+        enrichmentApi.recordFilmHints(response?.items, request.data)
         val mapped = mapVsmovSearchResponses(
             items = response?.items,
             fromSearch = false,
@@ -99,6 +100,7 @@ class VSMOVProvider(
 
     override suspend fun search(query: String): List<SearchResponse> {
         val response = vsmovAdapter.searchFilms(query, page = 1) ?: return emptyList()
+        enrichmentApi.recordFilmHints(response.items)
         return mapVsmovSearchResponses(
             items = response.items,
             fromSearch = true,
@@ -108,6 +110,7 @@ class VSMOVProvider(
     override suspend fun search(query: String, page: Int): SearchResponseList {
         val safePage = page.coerceAtLeast(1)
         val response = vsmovAdapter.searchFilms(query, page = safePage)
+        enrichmentApi.recordFilmHints(response?.items)
         val mapped = mapVsmovSearchResponses(
             items = response?.items,
             fromSearch = true,
@@ -123,6 +126,11 @@ class VSMOVProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
+        enrichmentApi.prewarmExternalMetaBySlug(
+            url,
+            sourceSiteUrl = vsmovAdapter.siteUrl,
+            sourceApiBaseUrl = vsmovAdapter.apiBaseUrl,
+        )
         val bundle = vsmovAdapter.getFilmDetailBundle(url) ?: return null
         val detail = bundle.detailResponse.movie ?: return null
         val preparsed = NguonCParser.preparseDetail(detail)
@@ -408,19 +416,19 @@ class VSMOVProvider(
         // 1. Phim lẻ (!isSeries): ALWAYS map to MovieLoadResponse (never fabricate fake episodes even with 2+ servers)
         if (!state.isSeries) {
             val movieType = if (isAnime) TvType.AnimeMovie else TvType.Movie
-            val allMovieSources = ArrayList<VSMOVServerSource>()
+            val totalMovieSources = state.serverSeasons.sumOf { it.episodes.size }
+            val allMovieSources = ArrayList<VSMOVServerSource>(totalMovieSources)
             for (section in state.serverSeasons) {
                 for (epEntry in section.episodes) {
                     allMovieSources.add(toVsmovSource(section, epEntry))
                 }
             }
-            val payloadData: Any = if (allMovieSources.isEmpty()) {
+            val payloadJson = if (allMovieSources.isEmpty()) {
                 ""
             } else {
-                VSMOVLinkPayload(
+                serializeVsmovMoviePayload(
                     movieSlug = slug,
                     quality = detail.quality,
-                    preserveLeadingSource = false,
                     sources = allMovieSources,
                 )
             }
@@ -428,7 +436,7 @@ class VSMOVProvider(
                 name = title,
                 url = canonicalUrl,
                 type = movieType,
-                data = payloadData,
+                dataUrl = payloadJson,
             ) {
                 this.posterUrl = verticalPoster
                 this.backgroundPosterUrl = horizontalBackdrop
@@ -445,59 +453,90 @@ class VSMOVProvider(
             }
         }
 
-        // 2. Phim bộ (isSeries): Map to TvSeriesLoadResponse with sorted episodes, TMDB season awareness,
-        // selectable server tabs, AND sibling server sources attached so subtitles persist across server switches.
-        val sourcesByCanonicalEpKey = LinkedHashMap<String, MutableList<VSMOVServerSource>>()
+        // 2. Phim bộ (isSeries): Pre-compute each VSMOVServerSource and its JSON fragment ONCE (instead of twice + O(S^2 * N)
+        //    Jackson reflection calls) while keeping sorted server tabs and sibling-server subtitle continuity intact.
+        data class PreparedSectionEpisode(
+            val seasonNumber: Int,
+            val epEntry: NguonCParser.ServerEpisodeEntry,
+            val canonicalKey: String,
+            val sourceJson: String,
+        )
+
+        val totalEpEntries = state.serverSeasons.sumOf { it.episodes.size }
+        val preparedEntries = ArrayList<PreparedSectionEpisode>(totalEpEntries)
+        val sourceJsonsByCanonicalKey = LinkedHashMap<String, ArrayList<String>>()
+        val srcBuilder = StringBuilder(256)
+
         for (section in state.serverSeasons) {
+            val seasonNum = section.seasonNumber
             for (epEntry in section.episodes) {
+                val source = toVsmovSource(section, epEntry)
+                srcBuilder.setLength(0)
+                appendVsmovServerSourceJson(srcBuilder, source)
+                val sourceJson = srcBuilder.toString()
+
                 val canonicalKey = canonicalEpisodeMatchKey(epEntry)
-                sourcesByCanonicalEpKey.getOrPut(canonicalKey) { ArrayList(3) }
-                    .add(toVsmovSource(section, epEntry))
+                sourceJsonsByCanonicalKey.getOrPut(canonicalKey) { ArrayList(3) }.add(sourceJson)
+                preparedEntries.add(
+                    PreparedSectionEpisode(
+                        seasonNumber = seasonNum,
+                        epEntry = epEntry,
+                        canonicalKey = canonicalKey,
+                        sourceJson = sourceJson,
+                    )
+                )
             }
         }
 
         val fallbackEpisodePoster = externalMeta.backdropUrl ?: horizontalBackdrop
-        val totalEpEntries = state.serverSeasons.sumOf { it.episodes.size }
         val csEpisodes = ArrayList<Episode>(totalEpEntries)
+        val episodesByNumber = externalMeta.episodesByNumber
+        val payloadBuilder = StringBuilder(512)
+        payloadBuilder.append("{\"movieSlug\":")
+        NguonCParser.appendJsonQuoted(payloadBuilder, slug)
+        payloadBuilder.append(",\"quality\":")
+        NguonCParser.appendJsonNullableString(payloadBuilder, detail.quality)
+        payloadBuilder.append(",\"preserveLeadingSource\":true,\"sources\":[")
+        val prefixLength = payloadBuilder.length
 
-        for (section in state.serverSeasons) {
-            for (epEntry in section.episodes) {
-                val primarySource = toVsmovSource(section, epEntry)
-                val canonicalKey = canonicalEpisodeMatchKey(epEntry)
-                val siblings = sourcesByCanonicalEpKey[canonicalKey].orEmpty()
-                val combinedSources = buildList(siblings.size.coerceAtLeast(1)) {
-                    add(primarySource)
-                    for (sib in siblings) {
-                        if (sib != primarySource) add(sib)
-                    }
+        for (prep in preparedEntries) {
+            val epEntry = prep.epEntry
+            val primaryJson = prep.sourceJson
+            val siblingJsons = sourceJsonsByCanonicalKey[prep.canonicalKey].orEmpty()
+
+            payloadBuilder.setLength(prefixLength)
+            payloadBuilder.append(primaryJson)
+            for (i in siblingJsons.indices) {
+                val sibJson = siblingJsons[i]
+                if (sibJson != primaryJson) {
+                    payloadBuilder.append(',').append(sibJson)
                 }
-                val payload = VSMOVLinkPayload(
-                    movieSlug = slug,
-                    quality = detail.quality,
-                    preserveLeadingSource = true,
-                    sources = combinedSources,
-                )
-                val epMeta = epEntry.spec.episodeNumber?.let { externalMeta.episodesByNumber[it] }
-
-                csEpisodes.add(
-                    newEpisode(data = payload) {
-                        this.name = NguonCParser.resolveEpisodeDisplayName(
-                            spec = epEntry.spec,
-                            externalEpisodeName = epMeta?.name,
-                            isSeries = true,
-                        )
-                        this.episode = epEntry.spec.episodeNumber
-                        this.season = section.seasonNumber
-                        this.posterUrl = epMeta?.posterUrl ?: fallbackEpisodePoster
-                        this.description = epMeta?.description
-                        this.score = epMeta?.scoreOutOf10
-                            ?.takeIf { it in 0.1..10.0 }
-                            ?.let { Score.from10(it) }
-                        this.date = epMeta?.airDateEpochMs
-                        this.runTime = epMeta?.runTimeMinutes
-                    }
-                )
             }
+            payloadBuilder.append("]}")
+            val payloadJson = payloadBuilder.toString()
+
+            val epNum = epEntry.spec.episodeNumber
+            val epMeta = if (epNum != null) episodesByNumber[epNum] else null
+
+            csEpisodes.add(
+                newEpisode(data = payloadJson) {
+                    this.name = NguonCParser.resolveEpisodeDisplayName(
+                        spec = epEntry.spec,
+                        externalEpisodeName = epMeta?.name,
+                        isSeries = true,
+                        externalTitleAlreadyNormalized = true,
+                    )
+                    this.episode = epNum
+                    this.season = prep.seasonNumber
+                    this.posterUrl = epMeta?.posterUrl ?: fallbackEpisodePoster
+                    this.description = epMeta?.description
+                    this.score = epMeta?.scoreOutOf10
+                        ?.takeIf { it in 0.1..10.0 }
+                        ?.let { Score.from10(it) }
+                    this.date = epMeta?.airDateEpochMs
+                    this.runTime = epMeta?.runTimeMinutes
+                }
+            )
         }
 
         val seasonNamesList = state.serverSeasons.map { section ->
@@ -536,6 +575,47 @@ class VSMOVProvider(
             if (imdbId != null) addImdbId(imdbId)
             if (tmdbId != null) addTMDbId(tmdbId)
         }
+    }
+
+    private fun serializeVsmovMoviePayload(
+        movieSlug: String,
+        quality: String?,
+        sources: List<VSMOVServerSource>,
+    ): String {
+        val sb = StringBuilder(160 + sources.size * 220)
+        sb.append("{\"movieSlug\":")
+        NguonCParser.appendJsonQuoted(sb, movieSlug)
+        sb.append(",\"quality\":")
+        NguonCParser.appendJsonNullableString(sb, quality)
+        sb.append(",\"preserveLeadingSource\":false,\"sources\":[")
+        for (i in sources.indices) {
+            if (i > 0) sb.append(',')
+            appendVsmovServerSourceJson(sb, sources[i])
+        }
+        sb.append("]}")
+        return sb.toString()
+    }
+
+    private fun appendVsmovServerSourceJson(sb: StringBuilder, src: VSMOVServerSource) {
+        sb.append("{\"serverName\":")
+        NguonCParser.appendJsonQuoted(sb, src.serverName)
+        sb.append(",\"rawServerName\":")
+        NguonCParser.appendJsonQuoted(sb, src.rawServerName)
+        sb.append(",\"episodeName\":")
+        NguonCParser.appendJsonQuoted(sb, src.episodeName)
+        sb.append(",\"episodeSlug\":")
+        NguonCParser.appendJsonQuoted(sb, src.episodeSlug)
+        sb.append(",\"embed\":")
+        NguonCParser.appendJsonNullableString(sb, src.embed)
+        sb.append(",\"m3u8\":")
+        NguonCParser.appendJsonNullableString(sb, src.m3u8)
+        sb.append(",\"apiSubtitles\":")
+        if (src.apiSubtitles.isEmpty()) {
+            sb.append("[]")
+        } else {
+            sb.append(NguonCParser.mapper.writeValueAsString(src.apiSubtitles))
+        }
+        sb.append('}')
     }
 
     private fun canonicalEpisodeMatchKey(epEntry: NguonCParser.ServerEpisodeEntry): String {

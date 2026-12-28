@@ -103,6 +103,7 @@ data class NguonCMovieDetail(
     @JsonProperty("tmdb") val tmdb: NguonCTmdbInfo? = null,
     @JsonProperty("imdb") val imdb: NguonCImdbInfo? = null,
     @JsonProperty("episodes") val episodes: List<NguonCEpisodeServer>? = null,
+    @Transient val parsedCategories: Map<String, List<String>>? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)

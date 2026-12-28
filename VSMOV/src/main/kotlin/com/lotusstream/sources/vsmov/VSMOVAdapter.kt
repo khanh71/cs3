@@ -777,7 +777,7 @@ class VSMOVAdapter(
                 else -> dto.episodeTotal
             }
 
-            val categoryNode = buildCategoryJsonNode(
+            val categoryMap = buildCategoryMap(
                 rawType = normalizedType,
                 genres = dto.category.orEmpty(),
                 countries = dto.country.orEmpty(),
@@ -806,10 +806,11 @@ class VSMOVAdapter(
                 director = joinCleanPeople(dto.director),
                 casts = joinCleanPeople(dto.actor),
                 year = dto.year,
-                category = categoryNode,
+                category = null,
                 tmdb = tmdbInfo,
                 imdb = imdbInfo,
                 episodes = mappedServers,
+                parsedCategories = categoryMap,
             )
         }
 
@@ -923,7 +924,7 @@ class VSMOVAdapter(
             }
         }
 
-        private fun buildCategoryJsonNode(
+        private fun buildCategoryMap(
             rawType: String,
             genres: List<VSMOVTaxonomyItem>,
             countries: List<VSMOVTaxonomyItem>,
@@ -932,18 +933,20 @@ class VSMOVAdapter(
             episodeCurrent: String?,
             maxItemsInAnyServer: Int,
             tmdbType: String?,
-        ): JsonNode {
-            val mapper = NguonCParser.mapper
-            val root = mapper.createObjectNode()
+        ): Map<String, List<String>> {
+            val out = LinkedHashMap<String, List<String>>(4)
 
-            fun addGroup(key: String, groupName: String, values: List<String>) {
-                val cleanValues = values.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                if (cleanValues.isEmpty()) return
-                val entryNode = root.putObject(key)
-                entryNode.putObject("group").put("name", groupName)
-                val listNode = entryNode.putArray("list")
-                for (v in cleanValues) {
-                    listNode.addObject().put("name", v)
+            fun addGroup(groupName: String, values: List<String>) {
+                if (values.isEmpty()) return
+                val cleanValues = ArrayList<String>(values.size)
+                for (raw in values) {
+                    val v = raw.trim()
+                    if (v.isNotEmpty() && !cleanValues.contains(v)) {
+                        cleanValues.add(v)
+                    }
+                }
+                if (cleanValues.isNotEmpty()) {
+                    out[groupName] = cleanValues
                 }
             }
 
@@ -968,13 +971,13 @@ class VSMOVAdapter(
                 else -> emptyList()
             }
 
-            addGroup("1", "Định dạng", formatNames)
-            addGroup("2", "Thể loại", genres.mapNotNull { it.name })
-            addGroup("3", "Quốc gia", countries.mapNotNull { it.name })
+            addGroup("Định dạng", formatNames)
+            if (genres.isNotEmpty()) addGroup("Thể loại", genres.mapNotNull { it.name })
+            if (countries.isNotEmpty()) addGroup("Quốc gia", countries.mapNotNull { it.name })
             NguonCParser.parseYear(year)?.let { y ->
-                addGroup("4", "Năm", listOf(y.toString()))
+                out["Năm"] = listOf(y.toString())
             }
-            return root
+            return out
         }
 
         private fun resolveCurrentEpisodeStatus(

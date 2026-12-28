@@ -1,6 +1,6 @@
 import java.util.Properties
 
-version = 1
+version = 2
 
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")

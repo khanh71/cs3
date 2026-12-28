@@ -123,6 +123,7 @@ open class AdapterBackedProvider(
     ): HomePageResponse {
         val safePage = page.coerceAtLeast(1)
         val response = adapter.getFilmsByCatalog(request.data, safePage)
+        enrichmentApi.recordFilmHints(response?.items, request.data)
         val mapped = mapDistinctSearchResponses(
             items = response?.items,
             fromSearch = false,
@@ -153,6 +154,7 @@ open class AdapterBackedProvider(
 
     override suspend fun search(query: String): List<SearchResponse> {
         val response = adapter.searchFilms(query, page = 1) ?: return emptyList()
+        enrichmentApi.recordFilmHints(response.items)
         return mapDistinctSearchResponses(
             items = response.items,
             fromSearch = true,
@@ -162,6 +164,7 @@ open class AdapterBackedProvider(
     override suspend fun search(query: String, page: Int): SearchResponseList {
         val safePage = page.coerceAtLeast(1)
         val response = adapter.searchFilms(query, page = safePage)
+        enrichmentApi.recordFilmHints(response?.items)
         val mapped = mapDistinctSearchResponses(
             items = response?.items,
             fromSearch = true,
@@ -177,6 +180,7 @@ open class AdapterBackedProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
+        enrichmentApi.prewarmExternalMetaBySlug(url, sourceSiteUrl = adapter.siteUrl, sourceApiBaseUrl = adapter.siteUrl)
         val detail = adapter.getFilmDetail(url)?.movie ?: return null
         val preparsed = NguonCParser.preparseDetail(detail)
         val externalMeta = enrichmentApi.fetchExternalMeta(detail, preparsed.isSeries, preparsed)

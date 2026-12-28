@@ -55,6 +55,19 @@ class NguonCApi(
         val expiresAtMs: Long,
     )
 
+    internal data class FilmDetailHint(
+        val tmdbId: Int?,
+        val tmdbType: String?,
+        val tmdbSeason: Int?,
+        val imdbId: String?,
+        val likelyIsSeries: Boolean,
+    )
+
+    private data class ParsedTmdbMedia(
+        val media: TmdbMediaResponse,
+        val topCast: List<RawCastEntry>,
+    )
+
     private val cacheLock = Any()
     private val metadataCache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean {
@@ -66,6 +79,13 @@ class NguonCApi(
     private val externalMetaCache = object : LinkedHashMap<String, ExternalMetaCacheEntry>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ExternalMetaCacheEntry>?): Boolean {
             return size > MAX_EXTERNAL_META_CACHE_ENTRIES
+        }
+    }
+
+    private val hintLock = Any()
+    private val filmHints = object : LinkedHashMap<String, FilmDetailHint>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FilmDetailHint>?): Boolean {
+            return size > MAX_DETAIL_HINTS
         }
     }
 
@@ -97,7 +117,7 @@ class NguonCApi(
         }
     }
 
-    private fun parseCachedList(entry: CacheEntry?): NguonCListResponse? {
+    private fun parseCachedList(entry: CacheEntry?, catalogPath: String? = null): NguonCListResponse? {
         if (entry == null) return null
         (entry.parsed as? NguonCListResponse)?.let { return it }
         synchronized(entry) {
@@ -106,8 +126,93 @@ class NguonCApi(
             return NguonCParser.parseListResponse(raw)?.also {
                 entry.parsed = it
                 entry.body = null // Release raw JSON string once parsed to cut heap usage
+                recordFilmHints(it.items, catalogPath)
             }
         }
+    }
+
+    /**
+     * Records lightweight TMDB/IMDb hints from list/search cards so tapping a card in `load(url)`
+     * can overlap external TMDB HTTP requests concurrently with the primary film detail fetch.
+     */
+    fun recordFilmHints(items: List<NguonCFilmItem>?, catalogPath: String? = null) {
+        if (items.isNullOrEmpty()) return
+        synchronized(hintLock) {
+            for (item in items) {
+                val slug = item.slug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: continue
+                val tmdbId = item.tmdb?.id?.takeIf { it > 0 }
+                val imdbId = item.imdb?.id?.trim()?.takeIf { IMDB_ID_REGEX.matches(it) }
+                if (tmdbId == null && imdbId == null) continue
+                val tmdbType = item.tmdb?.type?.trim()?.lowercase(Locale.ROOT)
+                val tmdbSeason = item.tmdb?.season?.takeIf { it > 0 }
+                val likelySeries = NguonCParser.isSeriesFromListItem(item, catalogPath)
+                filmHints[slug] = FilmDetailHint(
+                    tmdbId = tmdbId,
+                    tmdbType = tmdbType,
+                    tmdbSeason = tmdbSeason,
+                    imdbId = imdbId,
+                    likelyIsSeries = likelySeries,
+                )
+            }
+        }
+    }
+
+    /**
+     * Speculatively warms TMDB media (and primary TV season `vi-VN`) in parallel with `getFilmDetail(url)`
+     * whenever the user taps a card previously seen in `getMainPage` or `search`.
+     * Coalesces via `inFlightRequests`, guaranteeing zero duplicate requests and 100% identical final output.
+     */
+    fun prewarmExternalMetaBySlug(
+        slugOrUrl: String,
+        sourceSiteUrl: String = siteUrl,
+        sourceApiBaseUrl: String = apiBaseUrl,
+    ) {
+        val slug = NguonCParser.extractSlug(slugOrUrl, sourceSiteUrl, sourceApiBaseUrl)
+            ?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotEmpty() } ?: return
+        val hint = synchronized(hintLock) { filmHints[slug] } ?: return
+
+        val cacheKey = "$slug|${hint.likelyIsSeries}|${hint.tmdbId ?: 0}|${hint.imdbId.orEmpty()}"
+        val now = System.currentTimeMillis()
+        synchronized(externalMetaCacheLock) {
+            val hit = externalMetaCache[cacheKey]
+            if (hit != null && now < hit.expiresAtMs) return
+        }
+
+        val scope = ensureIoScope()
+        val tmdbId = hint.tmdbId
+        if (tmdbId != null && tmdbId > 0) {
+            val preferredType = if (hint.likelyIsSeries) "tv" else "movie"
+            scope.launch {
+                runCatching { fetchTmdbMediaBundle(preferredType, tmdbId, "vi-VN") }
+            }
+            if (hint.likelyIsSeries && (hint.tmdbType == null || hint.tmdbType == "tv")) {
+                val seasonGuess = hint.tmdbSeason ?: inferSeasonFromSlug(slug)
+                scope.launch {
+                    runCatching { fetchTmdbSeason(tmdbId, seasonGuess, "vi-VN") }
+                }
+            }
+        } else if (hint.imdbId != null) {
+            val findUrl = "$TMDB_API_BASE_URL/find/${hint.imdbId}?api_key=$TMDB_API_KEY&external_source=imdb_id&language=vi-VN"
+            scope.launch {
+                runCatching {
+                    getParsedExternalCached(findUrl, EXTERNAL_META_CACHE_TTL_MS) { raw ->
+                        runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(raw) }.getOrNull()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun inferSeasonFromSlug(slug: String): Int {
+        val markerIdx = slug.lastIndexOf("-phan-")
+            .takeIf { it >= 0 }
+            ?: slug.lastIndexOf("-mua-").takeIf { it >= 0 }
+            ?: slug.lastIndexOf("-season-").takeIf { it >= 0 }
+            ?: return 1
+        val after = slug.substring(markerIdx + 1).substringAfter('-')
+        val digits = after.takeWhile { it in '0'..'9' }
+        return digits.toIntOrNull()?.takeIf { it > 0 } ?: 1
     }
 
     private fun parseCachedDetail(entry: CacheEntry?): NguonCDetailResponse? {
@@ -205,7 +310,7 @@ class NguonCApi(
         val separator = if (cleanPath.contains('?')) '&' else '?'
         val url = "$apiBaseUrl/$cleanPath${separator}page=$safePage"
         val entry = getJsonEntryCached(url, LIST_CACHE_TTL_MS)
-        return parseCachedList(entry)
+        return parseCachedList(entry, cleanPath)
     }
 
     /** Fire-and-forget warm-up of the next catalog page; shares the in-flight/TTL cache, so no duplicate request. */
@@ -268,6 +373,9 @@ class NguonCApi(
         }
         synchronized(externalMetaCacheLock) {
             externalMetaCache.clear()
+        }
+        synchronized(hintLock) {
+            filmHints.clear()
         }
     }
 
@@ -365,34 +473,48 @@ class NguonCApi(
 
         var resolvedType: String? = null
         var resolvedId: Int? = null
-        var mediaVi: TmdbMediaResponse? = null
+        var mediaBundleVi: ParsedTmdbMedia? = null
 
-        // 1. Try direct TMDB ID (preferring verified isSeries mediaType so NguonC's mis-tagged movie/tv type doesn't 404)
+        // 1. Try direct TMDB ID (preferring verified isSeries mediaType so NguonC's mis-tagged movie/tv type doesn't 404).
+        //    When loading a TV series with a direct TMDB ID, overlap the primary season vi-VN fetch over HTTP/2
+        //    so season metadata resolves simultaneously with mediaVi instead of adding a sequential round-trip.
         if (rawTmdbId != null) {
-            val primary = fetchTmdbMedia(preferredType, rawTmdbId, "vi-VN")
-            if (primary != null && isPlausibleTmdbMatch(primary, detail, imdbId, expectedYear, strictWhenTypeDiffers = rawTmdbType != null && rawTmdbType != preferredType)) {
+            val primary = if (isSeries && (rawTmdbType == null || rawTmdbType == "tv")) {
+                val inferredSeason = NguonCParser.inferTargetSeasonNumber(detail)
+                coroutineScope {
+                    val seasonWarmJob = async { fetchTmdbSeason(rawTmdbId, inferredSeason, "vi-VN") }
+                    val mediaRes = fetchTmdbMediaBundle(preferredType, rawTmdbId, "vi-VN")
+                    if (mediaRes == null) seasonWarmJob.cancel()
+                    mediaRes
+                }
+            } else {
+                fetchTmdbMediaBundle(preferredType, rawTmdbId, "vi-VN")
+            }
+
+            if (primary != null && isPlausibleTmdbMatch(primary.media, detail, imdbId, expectedYear, strictWhenTypeDiffers = rawTmdbType != null && rawTmdbType != preferredType)) {
                 resolvedType = preferredType
                 resolvedId = rawTmdbId
-                mediaVi = primary
+                mediaBundleVi = primary
             } else {
-                val secondary = fetchTmdbMedia(alternateType, rawTmdbId, "vi-VN")
-                if (secondary != null && isPlausibleTmdbMatch(secondary, detail, imdbId, expectedYear, strictWhenTypeDiffers = false)) {
+                val secondary = fetchTmdbMediaBundle(alternateType, rawTmdbId, "vi-VN")
+                if (secondary != null && isPlausibleTmdbMatch(secondary.media, detail, imdbId, expectedYear, strictWhenTypeDiffers = false)) {
                     resolvedType = alternateType
                     resolvedId = rawTmdbId
-                    mediaVi = secondary
+                    mediaBundleVi = secondary
                 } else if (primary != null) {
                     resolvedType = preferredType
                     resolvedId = rawTmdbId
-                    mediaVi = primary
+                    mediaBundleVi = primary
                 }
             }
         }
 
         // 2. Fallback to IMDb -> TMDB /find/{imdb_id}
-        if (mediaVi == null && imdbId != null) {
+        if (mediaBundleVi == null && imdbId != null) {
             val findUrl = "$TMDB_API_BASE_URL/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id&language=vi-VN"
-            val findJson = getJsonCached(findUrl, EXTERNAL_META_CACHE_TTL_MS, EXTERNAL_META_TIMEOUT_SECONDS, maxAttempts = 1)
-            val findResp = findJson?.let { runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(it) }.getOrNull() }
+            val findResp = getParsedExternalCached(findUrl, EXTERNAL_META_CACHE_TTL_MS) { raw ->
+                runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(raw) }.getOrNull()
+            }
             val hitPair: Pair<String, Int>? = if (isSeries) {
                 findResp?.tvResults?.firstOrNull()?.id?.let { "tv" to it }
                     ?: findResp?.movieResults?.firstOrNull()?.id?.let { "movie" to it }
@@ -401,8 +523,18 @@ class NguonCApi(
                     ?: findResp?.tvResults?.firstOrNull()?.id?.let { "tv" to it }
             }
             if (hitPair != null) {
-                mediaVi = fetchTmdbMedia(hitPair.first, hitPair.second, "vi-VN")
-                if (mediaVi != null) {
+                mediaBundleVi = if (hitPair.first == "tv") {
+                    val inferredSeason = NguonCParser.inferTargetSeasonNumber(detail)
+                    coroutineScope {
+                        val seasonWarmJob = async { fetchTmdbSeason(hitPair.second, inferredSeason, "vi-VN") }
+                        val res = fetchTmdbMediaBundle("tv", hitPair.second, "vi-VN")
+                        if (res == null) seasonWarmJob.cancel()
+                        res
+                    }
+                } else {
+                    fetchTmdbMediaBundle(hitPair.first, hitPair.second, "vi-VN")
+                }
+                if (mediaBundleVi != null) {
                     resolvedType = hitPair.first
                     resolvedId = hitPair.second
                 }
@@ -410,7 +542,7 @@ class NguonCApi(
         }
 
         // 3. Fallback to TMDB title + year search when neither tmdb.id nor imdb.id resolved
-        if (mediaVi == null) {
+        if (mediaBundleVi == null) {
             val queryTitle = detail.originalName?.trim()?.takeIf { it.isNotBlank() }
                 ?: detail.name?.trim()?.takeIf { it.isNotBlank() }
             if (queryTitle != null) {
@@ -421,15 +553,22 @@ class NguonCApi(
                     else -> "&first_air_date_year=$expectedYear"
                 }
                 val searchUrl = "$TMDB_API_BASE_URL/search/$preferredType?api_key=$TMDB_API_KEY&language=vi-VN&query=$encodedQ$yearParam"
-                val searchJson = getJsonCached(searchUrl, EXTERNAL_META_CACHE_TTL_MS, EXTERNAL_META_TIMEOUT_SECONDS, maxAttempts = 1)
-                val firstId = searchJson
-                    ?.let { runCatching { NguonCParser.mapper.readValue<TmdbSearchResponse>(it) }.getOrNull() }
-                    ?.results
-                    ?.firstOrNull()
-                    ?.id
+                val firstId = getParsedExternalCached(searchUrl, EXTERNAL_META_CACHE_TTL_MS) { raw ->
+                    runCatching { NguonCParser.mapper.readValue<TmdbSearchResponse>(raw) }.getOrNull()
+                }?.results?.firstOrNull()?.id
                 if (firstId != null && firstId > 0) {
-                    mediaVi = fetchTmdbMedia(preferredType, firstId, "vi-VN")
-                    if (mediaVi != null) {
+                    mediaBundleVi = if (preferredType == "tv") {
+                        val inferredSeason = NguonCParser.inferTargetSeasonNumber(detail)
+                        coroutineScope {
+                            val seasonWarmJob = async { fetchTmdbSeason(firstId, inferredSeason, "vi-VN") }
+                            val res = fetchTmdbMediaBundle("tv", firstId, "vi-VN")
+                            if (res == null) seasonWarmJob.cancel()
+                            res
+                        }
+                    } else {
+                        fetchTmdbMediaBundle(preferredType, firstId, "vi-VN")
+                    }
+                    if (mediaBundleVi != null) {
                         resolvedType = preferredType
                         resolvedId = firstId
                     }
@@ -437,7 +576,8 @@ class NguonCApi(
             }
         }
 
-        val rawCast = extractMergedTmdbCast(mediaVi)
+        val mediaVi = mediaBundleVi?.media
+        val rawCast = mediaBundleVi?.topCast.orEmpty()
         val tmdbScore = mediaVi?.voteAverage?.takeIf {
             it in 0.1..10.0 && (mediaVi.voteCount ?: 0) > 0
         }
@@ -453,9 +593,8 @@ class NguonCApi(
         // and Cinemeta score/episode fallback) concurrently instead of waiting sequentially.
         val (englishCastById, tmdbEpisodesByNumber, eagerCinemeta) = coroutineScope {
             val enCastDeferred = async {
-                if (needsEnCast) {
-                    val mediaEn = fetchTmdbCreditsOnly(finalResolvedType, finalResolvedId, "en-US")
-                    extractMergedTmdbCast(mediaEn).associateBy { it.personId }
+                if (needsEnCast && finalResolvedType != null && finalResolvedId != null) {
+                    fetchTmdbCreditsMapOnly(finalResolvedType, finalResolvedId, "en-US")
                 } else {
                     emptyMap()
                 }
@@ -480,10 +619,11 @@ class NguonCApi(
         val actors = buildTmdbActorsList(rawCast, englishCastById)
         val finalScore = tmdbScore ?: extractCinemetaImdbScore(eagerCinemeta)
 
-        val genres = preparsed?.genres ?: NguonCParser.extractCategories(detail.category)
-            .entries
-            .firstOrNull { NguonCParser.foldVietnameseAscii(it.key) == "the loai" }
-            ?.value.orEmpty()
+        val genres = preparsed?.genres
+            ?: (detail.parsedCategories ?: NguonCParser.extractCategories(detail.category))
+                .entries
+                .firstOrNull { NguonCParser.foldVietnameseAscii(it.key) == "the loai" }
+                ?.value.orEmpty()
         val contentRating = NguonCParser.extractNormalizedContentRating(mediaVi, genres)
 
         val backdropUrl = mediaVi?.backdropPath?.trim()?.takeIf { it.isNotBlank() }?.let { path ->
@@ -733,42 +873,71 @@ class NguonCApi(
     ): LoadedTmdbSeason? {
         val viSeason = fetchTmdbSeason(tmdbId, seasonNumber, "vi-VN") ?: return null
         val viEpisodes = viSeason.episodes.orEmpty()
-
-        val needsEnglishTitles = viEpisodes.any { ep ->
-            val epNum = ep.episodeNumber?.takeIf { it > 0 } ?: return@any false
-            val cleanVi = NguonCParser.normalizeExternalEpisodeTitle(ep.name, epNum)
-            cleanVi == null || NguonCParser.needsLatinScriptFallback(cleanVi)
+        if (viEpisodes.isEmpty()) {
+            return LoadedTmdbSeason(rawViEpisodes = emptyList(), mappedByEpNum = LinkedHashMap())
         }
+
+        // Normalize each vi-VN episode title ONCE (instead of twice) and decide en-US fallback in the same pass.
+        val preCleanedViTitles = arrayOfNulls<String>(viEpisodes.size)
+        val viNeedsLatinFlags = BooleanArray(viEpisodes.size)
+        var needsEnglishTitles = false
+
+        for (i in viEpisodes.indices) {
+            val ep = viEpisodes[i]
+            val epNum = ep.episodeNumber?.takeIf { it > 0 } ?: continue
+            val cleanVi = NguonCParser.normalizeExternalEpisodeTitle(ep.name, epNum)
+            preCleanedViTitles[i] = cleanVi
+            val needsLatin = cleanVi == null || NguonCParser.needsLatinScriptFallback(cleanVi)
+            viNeedsLatinFlags[i] = needsLatin
+            if (needsLatin) needsEnglishTitles = true
+        }
+
         val enByEpNum: Map<Int, TmdbEpisodeItem> = if (needsEnglishTitles) {
-            fetchTmdbSeason(tmdbId, seasonNumber, "en-US")
-                ?.episodes
-                .orEmpty()
-                .mapNotNull { ep -> ep.episodeNumber?.takeIf { it > 0 }?.let { it to ep } }
-                .toMap()
+            val enEps = fetchTmdbSeason(tmdbId, seasonNumber, "en-US")?.episodes.orEmpty()
+            if (enEps.isEmpty()) {
+                emptyMap()
+            } else {
+                val map = HashMap<Int, TmdbEpisodeItem>(enEps.size * 2)
+                for (ep in enEps) {
+                    val n = ep.episodeNumber
+                    if (n != null && n > 0 && !map.containsKey(n)) {
+                        map[n] = ep
+                    }
+                }
+                map
+            }
         } else {
             emptyMap()
         }
 
-        val mapped = LinkedHashMap<Int, NguonCParser.EpisodeMeta>()
-        for (epVi in viEpisodes) {
+        val mapped = LinkedHashMap<Int, NguonCParser.EpisodeMeta>(viEpisodes.size)
+        for (i in viEpisodes.indices) {
+            val epVi = viEpisodes[i]
             val epNum = epVi.episodeNumber?.takeIf { it > 0 } ?: continue
-            val epEn = enByEpNum[epNum]
-            mapped[epNum] = mapTmdbEpisodeItem(epVi, epEn)
+            val epEn = if (enByEpNum.isEmpty()) null else enByEpNum[epNum]
+            mapped[epNum] = mapTmdbEpisodeItem(
+                epVi = epVi,
+                epNum = epNum,
+                cleanViTitle = preCleanedViTitles[i],
+                viNeedsLatin = viNeedsLatinFlags[i],
+                epEn = epEn,
+            )
         }
         return LoadedTmdbSeason(rawViEpisodes = viEpisodes, mappedByEpNum = mapped)
     }
 
     private fun mapTmdbEpisodeItem(
         epVi: TmdbEpisodeItem,
+        epNum: Int,
+        cleanViTitle: String?,
+        viNeedsLatin: Boolean,
         epEn: TmdbEpisodeItem? = null,
     ): NguonCParser.EpisodeMeta {
-        val epNum = epVi.episodeNumber?.takeIf { it > 0 }
-        val cleanViTitle = NguonCParser.normalizeExternalEpisodeTitle(epVi.name, epNum)
-        val cleanEnTitle = NguonCParser.normalizeExternalEpisodeTitle(epEn?.name, epNum)
-        val resolvedTitle = when {
-            cleanViTitle != null && !NguonCParser.needsLatinScriptFallback(cleanViTitle) -> cleanViTitle
-            cleanEnTitle != null && !NguonCParser.needsLatinScriptFallback(cleanEnTitle) -> cleanEnTitle
-            else -> null
+        val resolvedTitle = if (cleanViTitle != null && !viNeedsLatin) {
+            cleanViTitle
+        } else {
+            val cleanEnTitle = if (epEn != null) NguonCParser.normalizeExternalEpisodeTitle(epEn.name, epNum) else null
+            if (cleanEnTitle != null && !NguonCParser.needsLatinScriptFallback(cleanEnTitle)) cleanEnTitle else null
         }
 
         val stillPath = epVi.stillPath?.trim()?.takeIf { it.isNotBlank() }
@@ -839,9 +1008,9 @@ class NguonCApi(
         language: String,
     ): TmdbSeasonDetailResponse? {
         val url = "$TMDB_API_BASE_URL/tv/$tmdbId/season/$seasonNumber?api_key=$TMDB_API_KEY&language=$language"
-        val body = getJsonCached(url, EXTERNAL_META_CACHE_TTL_MS, EXTERNAL_META_TIMEOUT_SECONDS, maxAttempts = 1)
-            ?: return null
-        return runCatching { NguonCParser.mapper.readValue<TmdbSeasonDetailResponse>(body) }.getOrNull()
+        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
+            runCatching { NguonCParser.mapper.readValue<TmdbSeasonDetailResponse>(body) }.getOrNull()
+        }
     }
 
     private data class RawCastEntry(
@@ -854,42 +1023,92 @@ class NguonCApi(
 
     private fun extractMergedTmdbCast(media: TmdbMediaResponse?): List<RawCastEntry> {
         if (media == null) return emptyList()
-        val merged = LinkedHashMap<Int, RawCastEntry>()
+        val regularCast = media.credits?.cast
+        val aggregateCast = media.aggregateCredits?.cast
+        if (regularCast.isNullOrEmpty() && aggregateCast.isNullOrEmpty()) return emptyList()
+
+        val merged = LinkedHashMap<Int, RawCastEntry>(48)
+        val topOrders = IntArray(MAX_CAST_MEMBERS) { Int.MAX_VALUE }
+        var topCount = 0
         var syntheticId = -1
 
-        for ((idx, c) in media.credits?.cast.orEmpty().withIndex()) {
-            val name = c.name?.trim()?.takeIf { it.isNotBlank() }
-                ?: c.originalName?.trim()?.takeIf { it.isNotBlank() }
-                ?: continue
-            val pid = c.id ?: syntheticId--
-            merged[pid] = RawCastEntry(
-                personId = pid,
-                name = name,
-                profilePath = c.profilePath?.trim()?.takeIf { it.isNotBlank() },
-                character = NguonCParser.cleanCharacterRoleName(c.character),
-                order = c.order ?: idx,
-            )
+        fun recordOrder(candOrder: Int) {
+            if (topCount < MAX_CAST_MEMBERS) {
+                var pos = topCount
+                while (pos > 0 && topOrders[pos - 1] > candOrder) {
+                    topOrders[pos] = topOrders[pos - 1]
+                    pos--
+                }
+                topOrders[pos] = candOrder
+                topCount++
+            } else if (candOrder < topOrders[MAX_CAST_MEMBERS - 1]) {
+                var pos = MAX_CAST_MEMBERS - 1
+                while (pos > 0 && topOrders[pos - 1] > candOrder) {
+                    topOrders[pos] = topOrders[pos - 1]
+                    pos--
+                }
+                topOrders[pos] = candOrder
+            }
         }
 
-        for ((idx, ac) in media.aggregateCredits?.cast.orEmpty().withIndex()) {
-            val name = ac.name?.trim()?.takeIf { it.isNotBlank() }
-                ?: ac.originalName?.trim()?.takeIf { it.isNotBlank() }
-                ?: continue
-            val pid = ac.id ?: syntheticId--
-            val roleChar = ac.roles.orEmpty()
-                .mapNotNull { r -> NguonCParser.cleanCharacterRoleName(r.character) }
-                .firstOrNull()
-            val existing = merged[pid]
-            if (existing == null) {
+        if (!regularCast.isNullOrEmpty()) {
+            for ((idx, c) in regularCast.withIndex()) {
+                val candOrder = c.order ?: idx
+                val existingPid = c.id
+                val isUpdate = existingPid != null && merged.containsKey(existingPid)
+                if (!isUpdate && topCount >= MAX_CAST_MEMBERS && candOrder >= topOrders[MAX_CAST_MEMBERS - 1]) {
+                    continue
+                }
+                val name = c.name?.trim()?.takeIf { it.isNotBlank() }
+                    ?: c.originalName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: continue
+                val pid = existingPid ?: syntheticId--
+                merged[pid] = RawCastEntry(
+                    personId = pid,
+                    name = name,
+                    profilePath = c.profilePath?.trim()?.takeIf { it.isNotBlank() },
+                    character = NguonCParser.cleanCharacterRoleName(c.character),
+                    order = candOrder,
+                )
+                if (!isUpdate) recordOrder(candOrder)
+            }
+        }
+
+        if (!aggregateCast.isNullOrEmpty()) {
+            for ((idx, ac) in aggregateCast.withIndex()) {
+                val existing = if (ac.id != null) merged[ac.id] else null
+                if (existing != null) {
+                    if (existing.character.isNullOrBlank()) {
+                        val roleChar = ac.roles.orEmpty()
+                            .firstNotNullOfOrNull { r -> NguonCParser.cleanCharacterRoleName(r.character) }
+                        if (!roleChar.isNullOrBlank()) {
+                            merged[existing.personId] = existing.copy(character = roleChar)
+                        }
+                    }
+                    continue
+                }
+
+                val candOrder = ac.order ?: (1000 + idx)
+                // Top-K stable-sort cutoff: once 24 earlier cast members have order <= K, any later guest
+                // with candOrder >= K is mathematically guaranteed to fall outside `.sortedBy { it.order }.take(24)`.
+                if (topCount >= MAX_CAST_MEMBERS && candOrder >= topOrders[MAX_CAST_MEMBERS - 1]) {
+                    continue
+                }
+
+                val name = ac.name?.trim()?.takeIf { it.isNotBlank() }
+                    ?: ac.originalName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: continue
+                val pid = ac.id ?: syntheticId--
+                val roleChar = ac.roles.orEmpty()
+                    .firstNotNullOfOrNull { r -> NguonCParser.cleanCharacterRoleName(r.character) }
                 merged[pid] = RawCastEntry(
                     personId = pid,
                     name = name,
                     profilePath = ac.profilePath?.trim()?.takeIf { it.isNotBlank() },
                     character = roleChar,
-                    order = ac.order ?: (1000 + idx),
+                    order = candOrder,
                 )
-            } else if (existing.character.isNullOrBlank() && !roleChar.isNullOrBlank()) {
-                merged[pid] = existing.copy(character = roleChar)
+                recordOrder(candOrder)
             }
         }
 
@@ -948,40 +1167,49 @@ class NguonCApi(
         }
     }
 
-    private suspend fun fetchTmdbMedia(
+    private suspend fun fetchTmdbMediaBundle(
         mediaType: String,
         tmdbId: Int,
         language: String,
-    ): TmdbMediaResponse? {
+    ): ParsedTmdbMedia? {
         val append = if (mediaType == "tv") {
             "credits,aggregate_credits,content_ratings"
         } else {
             "credits,release_dates"
         }
         val url = "$TMDB_API_BASE_URL/$mediaType/$tmdbId?api_key=$TMDB_API_KEY&language=$language&append_to_response=$append"
-        val body = getJsonCached(url, EXTERNAL_META_CACHE_TTL_MS, EXTERNAL_META_TIMEOUT_SECONDS, maxAttempts = 1)
-            ?: return null
-        return runCatching { NguonCParser.mapper.readValue<TmdbMediaResponse>(body) }.getOrNull()
-            ?.takeIf { (it.id ?: 0) > 0 }
+        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
+            val parsed = runCatching { NguonCParser.mapper.readValue<TmdbMediaResponse>(body) }.getOrNull()
+                ?.takeIf { (it.id ?: 0) > 0 }
+                ?: return@getParsedExternalCached null
+            val topCast = extractMergedTmdbCast(parsed)
+            // Drop potentially huge (1,000+ guest star) credits/aggregateCredits trees from cached heap
+            ParsedTmdbMedia(
+                media = parsed.copy(credits = null, aggregateCredits = null),
+                topCast = topCast,
+            )
+        }
     }
 
-    private suspend fun fetchTmdbCreditsOnly(
+    private suspend fun fetchTmdbCreditsMapOnly(
         mediaType: String,
         tmdbId: Int,
         language: String,
-    ): TmdbMediaResponse? {
+    ): Map<Int, RawCastEntry> {
         if (mediaType == "tv") {
             val url = "$TMDB_API_BASE_URL/tv/$tmdbId?api_key=$TMDB_API_KEY&language=$language&append_to_response=credits,aggregate_credits"
-            val body = getJsonCached(url, EXTERNAL_META_CACHE_TTL_MS, EXTERNAL_META_TIMEOUT_SECONDS, maxAttempts = 1)
-                ?: return null
-            return runCatching { NguonCParser.mapper.readValue<TmdbMediaResponse>(body) }.getOrNull()
+            return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
+                val parsed = runCatching { NguonCParser.mapper.readValue<TmdbMediaResponse>(body) }.getOrNull()
+                    ?: return@getParsedExternalCached null
+                extractMergedTmdbCast(parsed).associateBy { it.personId }
+            }.orEmpty()
         }
         val url = "$TMDB_API_BASE_URL/movie/$tmdbId/credits?api_key=$TMDB_API_KEY&language=$language"
-        val body = getJsonCached(url, EXTERNAL_META_CACHE_TTL_MS, EXTERNAL_META_TIMEOUT_SECONDS, maxAttempts = 1)
-            ?: return null
-        val credits = runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull()
-            ?: return null
-        return TmdbMediaResponse(id = tmdbId, credits = credits)
+        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
+            val credits = runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull()
+                ?: return@getParsedExternalCached null
+            extractMergedTmdbCast(TmdbMediaResponse(id = tmdbId, credits = credits)).associateBy { it.personId }
+        }.orEmpty()
     }
 
     private suspend fun fetchCinemetaMeta(
@@ -991,9 +1219,9 @@ class NguonCApi(
         if (imdbId.isNullOrBlank()) return null
         val typePath = if (isSeries) "series" else "movie"
         val url = "$CINEMETA_BASE_URL/meta/$typePath/$imdbId.json"
-        val body = getJsonCached(url, EXTERNAL_META_CACHE_TTL_MS, EXTERNAL_META_TIMEOUT_SECONDS, maxAttempts = 1)
-            ?: return null
-        return runCatching { NguonCParser.mapper.readValue<CinemetaResponse>(body) }.getOrNull()?.meta
+        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
+            runCatching { NguonCParser.mapper.readValue<CinemetaResponse>(body) }.getOrNull()?.meta
+        }
     }
 
     private fun extractCinemetaImdbScore(meta: CinemetaMeta?): Double? {
@@ -1027,12 +1255,26 @@ class NguonCApi(
         return detailTitles.any { dt -> tmdbTitles.any { tt -> dt == tt || dt.contains(tt) || tt.contains(dt) } }
     }
 
-    private suspend fun getJsonCached(
+    private suspend fun <T : Any> getParsedExternalCached(
         url: String,
         ttlMs: Long,
-        timeoutSec: Long = REQUEST_TIMEOUT_SECONDS,
-        maxAttempts: Int = MAX_ATTEMPTS,
-    ): String? = getJsonEntryCached(url, ttlMs, timeoutSec, maxAttempts)?.body
+        timeoutSec: Long = EXTERNAL_META_TIMEOUT_SECONDS,
+        maxAttempts: Int = 1,
+        parser: (String) -> T?,
+    ): T? {
+        val entry = getJsonEntryCached(url, ttlMs, timeoutSec, maxAttempts) ?: return null
+        @Suppress("UNCHECKED_CAST")
+        (entry.parsed as? T)?.let { return it }
+        synchronized(entry) {
+            @Suppress("UNCHECKED_CAST")
+            (entry.parsed as? T)?.let { return it }
+            val raw = entry.body ?: return null
+            return parser(raw)?.also { parsedObj ->
+                entry.parsed = parsedObj
+                entry.body = null // Release raw JSON string immediately to eliminate heap bloat
+            }
+        }
+    }
 
     private suspend fun getJsonEntryCached(
         url: String,
@@ -1167,6 +1409,7 @@ class NguonCApi(
         private const val RETRY_DELAY_MS = 450L
         private const val MAX_CACHE_ENTRIES = 128
         private const val MAX_EXTERNAL_META_CACHE_ENTRIES = 64
+        private const val MAX_DETAIL_HINTS = 256
         private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
         private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L

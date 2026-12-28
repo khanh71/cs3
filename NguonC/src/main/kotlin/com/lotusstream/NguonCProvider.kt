@@ -131,6 +131,7 @@ class NguonCProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
+        api.prewarmExternalMetaBySlug(url)
         val detail = api.getFilmDetail(url)?.movie ?: return null
         val preparsed = NguonCParser.preparseDetail(detail)
         val externalMeta = api.fetchExternalMeta(detail, preparsed.isSeries, preparsed)
