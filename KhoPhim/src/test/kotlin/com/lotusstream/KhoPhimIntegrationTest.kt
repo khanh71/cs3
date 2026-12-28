@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lotusstream.sources.khophim.KhoPhimApi
 import com.lotusstream.sources.khophim.KhoPhimConfig
+import com.lotusstream.sources.khophim.KhoPhimEnricher
 import com.lotusstream.sources.khophim.KhoPhimEpisodeDto
 import com.lotusstream.sources.khophim.KhoPhimLinkPayload
 import com.lotusstream.sources.khophim.KhoPhimMovieDetailDto
@@ -107,7 +108,8 @@ class KhoPhimIntegrationTest {
             siteUrl = api.siteUrl,
             customHttpTransport = liveResolverTransport,
         )
-        return KhoPhimProvider(api = api, resolver = resolver)
+        val enricher = KhoPhimEnricher(httpFetcher = liveHttpFetcher)
+        return KhoPhimProvider(api = api, resolver = resolver, enricher = enricher)
     }
 
     @Test
@@ -268,10 +270,83 @@ class KhoPhimIntegrationTest {
     }
 
     @Test
-    fun `test live KhoPhim detail mapping Phim le Phim bo other_seasons episode_label sorting and multi-audio tabs`() = runBlocking {
+    fun `test live KhoPhim detail mapping pure genre tags age rating normalized episodes and bilingual metadata completeness`() = runBlocking {
         val provider = createLiveKhoPhimProvider()
+        val allowedAgeRatings = setOf("P", "K", "T13", "T16", "T18")
+        val forbiddenTagTokens = listOf(
+            "fhd", "4k", "hd", "cam", "vietsub", "thuyết minh", "lồng tiếng",
+            "hàn quốc", "trung quốc", "việt nam", "âu mỹ", "hoa kỳ", "nhật bản",
+            "phim bộ", "phim lẻ", "phim chiếu rạp", "chiếu rạp", "phim dài tập", "18+", "tập",
+        )
 
-        // 1. Phim lẻ -> Strictly MovieLoadResponse (no fake episodes)
+        fun assertPureGenresOnly(slug: String, tags: List<String>?) {
+            val nonEmptyTags = tags.orEmpty()
+            assertTrue("Detail '$slug' must expose pure genre tags", nonEmptyTags.isNotEmpty())
+            for (tag in nonEmptyTags) {
+                val lower = tag.lowercase()
+                for (forbidden in forbiddenTagTokens) {
+                    assertFalse(
+                        "Genre tag '$tag' on '$slug' must NEVER contain non-genre metadata ('$forbidden')",
+                        lower == forbidden || lower.contains(" $forbidden") || lower.startsWith("$forbidden "),
+                    )
+                }
+                assertFalse("Genre tag '$tag' on '$slug' must strip leading 'Phim ' prefix", lower.startsWith("phim "))
+            }
+        }
+
+        fun assertNormalizedEpisodeNames(slug: String, episodes: List<com.lagradost.cloudstream3.Episode>) {
+            assertTrue("Series '$slug' must have episodes", episodes.isNotEmpty())
+            val redundantRawEpRegex = Regex("""^(?:tập|tap|ep|episode)\s*0*\d+(?:\s*\((?:end|cuối|tập cuối)\))?$""", RegexOption.IGNORE_CASE)
+            for (ep in episodes) {
+                assertNotNull("Episode on '$slug' must have numeric episode index", ep.episode)
+                val name = ep.name
+                if (name != null) {
+                    assertFalse(
+                        "Episode.name ('$name') on '$slug' must NOT contain redundant raw label like 'Tập 01' / 'Episode 1' (leave null when untitled)",
+                        redundantRawEpRegex.matches(name.trim()),
+                    )
+                    assertFalse(
+                        "Episode.name ('$name') on '$slug' must strip redundant 'Tập N:' prefix",
+                        Regex("""^(?:tập|tap|ep|episode)\s*0*\d+\s*[-–:.]""", RegexOption.IGNORE_CASE).containsMatchIn(name.trim()),
+                    )
+                }
+            }
+        }
+
+        // 0. Deterministic unit check for extractPureGenreTags + placeholder description fallback
+        val cleanedTags = KhoPhimParser.extractPureGenreTags(
+            rawGenres = listOf(
+                "Phim Hành Động",
+                "Gia Đinh",
+                "FHD",
+                "4K",
+                "Vietsub",
+                "Thuyết Minh",
+                "Lồng Tiếng",
+                "Hàn Quốc",
+                "Trung Quốc",
+                "Âu Mỹ",
+                "12/12 Tập",
+                "Phim Bộ",
+                "Phim Lẻ",
+                "Phim Chiếu Rạp",
+                "Phim dài tập",
+                "Phim 18+",
+                "Tâm Lý",
+            ),
+            countryNamesToExclude = listOf("Hàn Quốc", "Hoa Kỳ"),
+        )
+        assertEquals(
+            "extractPureGenreTags must retain only pure normalized genres",
+            listOf("Hành Động", "Gia Đình", "Tâm Lý"),
+            cleanedTags,
+        )
+        assertNull(
+            "Placeholder description must be rejected so TMDB/Cinemeta overview can fill in",
+            KhoPhimParser.cleanKhoPhimDescription("<p>Nội dung đang được cập nhật.</p>"),
+        )
+
+        // 1. Phim lẻ -> Strictly MovieLoadResponse (no fake episodes) + pure genre tags + age rating
         val phimLeItems = provider.api.getMoviesByCategory(
             type = KhoPhimApi.CategoryType.MOVIE_TYPE,
             slug = "phim-le",
@@ -289,27 +364,77 @@ class KhoPhimIntegrationTest {
         val movieResp = movieLoad as MovieLoadResponse
         assertTrue(movieResp.name.isNotBlank())
         assertNotNull(movieResp.posterUrl)
+        assertTrue("Phim lẻ plot must not be blank or placeholder", !movieResp.plot.isNullOrBlank())
+        assertPureGenresOnly(playablePhimLe.slug!!, movieResp.tags)
         assertFalse("Playable Phim lẻ must not be marked comingSoon", movieResp.comingSoon)
         assertTrue("MovieLoadResponse dataUrl must contain fresh-lookup KhoPhimLinkPayload JSON", movieResp.dataUrl.contains("\"rawMovieId\""))
         assertFalse("MovieLoadResponse dataUrl must NOT cache expiring embed_url", movieResp.dataUrl.contains("sig="))
 
-        // 2. Multi-season series (`family-guy-phan-25`) -> TvSeriesLoadResponse + other_seasons in recommendations + preserved episode_label
+        // 2. Multi-season Western animated series (`family-guy-phan-25`) ->
+        //    Pure genres, T13/T16/T18 age rating, other_seasons in recommendations, normalized episode title + TMDB Season 0 Special synopsis
         val multiSeasonLoad = provider.load("https://khophim.top/phim/family-guy-phan-25")
         assertNotNull(multiSeasonLoad)
         assertTrue(multiSeasonLoad is TvSeriesLoadResponse)
         val fgResp = multiSeasonLoad as TvSeriesLoadResponse
         assertTrue("Title must include Vietnamese and origin_name", fgResp.name.contains("Family Guy"))
+        assertPureGenresOnly("family-guy-phan-25", fgResp.tags)
+        assertTrue(
+            "family-guy-phan-25 must carry standardized Vietnamese age rating, got ${fgResp.contentRating}",
+            fgResp.contentRating in allowedAgeRatings,
+        )
         assertTrue("Actors/directors must be mapped with avatars", fgResp.actors.orEmpty().isNotEmpty())
         assertTrue(
             "other_seasons must be mapped to recommendations without polluting episodes",
             fgResp.recommendations.orEmpty().size >= 10,
         )
+        assertNormalizedEpisodeNames("family-guy-phan-25", fgResp.episodes)
+        val fgEp1 = fgResp.episodes.first { it.episode == 1 }
         assertTrue(
-            "episode_label must be preserved verbatim on Episode.name",
-            fgResp.episodes.any { ep -> !ep.name.isNullOrBlank() && ep.name!!.contains("Tập") },
+            "Inline + Special title must normalize cleanly to 'Happy Hell-o-ween', got '${fgEp1.name}'",
+            fgEp1.name.equals("Happy Hell-o-ween", ignoreCase = true),
+        )
+        assertTrue(
+            "Family Guy Special Episode 1 must be enriched with real synopsis description",
+            !fgEp1.description.isNullOrBlank(),
         )
 
-        // 3. Multi-language series (find a series with >= 2 language sources such as Vietsub + Thuyết Minh / Lồng Tiếng)
+        // 3. Korean drama where TMDB `vi-VN` has empty episode overviews (`tinh-yeu-trong-vo-boc-tinh-yeu-nguy-trang` / Love in Disguise)
+        //    -> Must seamlessly backfill bilingual `en-US` episode descriptions, 16:9 w500 stills, air dates, and age rating!
+        val kdramaLoad = provider.load("https://khophim.top/phim/tinh-yeu-trong-vo-boc-tinh-yeu-nguy-trang") as? TvSeriesLoadResponse
+        assertNotNull("K-Drama detail must load", kdramaLoad)
+        assertPureGenresOnly("tinh-yeu-trong-vo-boc-tinh-yeu-nguy-trang", kdramaLoad!!.tags)
+        assertTrue(
+            "K-Drama must carry standardized Vietnamese age rating, got ${kdramaLoad.contentRating}",
+            kdramaLoad.contentRating in allowedAgeRatings,
+        )
+        assertNormalizedEpisodeNames("tinh-yeu-trong-vo-boc-tinh-yeu-nguy-trang", kdramaLoad.episodes)
+        val kdramaEp1 = kdramaLoad.episodes.first { it.episode == 1 }
+        assertTrue(
+            "K-Drama Episode 1 must have bilingual en-US description fallback when vi-VN overview is empty",
+            !kdramaEp1.description.isNullOrBlank(),
+        )
+        assertTrue(
+            "K-Drama Episode 1 must use TMDB w500 16:9 episode still: ${kdramaEp1.posterUrl}",
+            kdramaEp1.posterUrl?.contains("image.tmdb.org/t/p/w500/") == true,
+        )
+        assertNotNull("K-Drama Episode 1 must populate airDate epoch ms", kdramaEp1.date)
+
+        // 4. Ambiguous Romanized Chinese series (`tan-lieu-trai` / "Liao Zhai") ->
+        //    Must match 2026 TMDB id=284200 via cryptographic TMDB poster hash (not 1987 empty stub) and populate episode titles, stills & air dates!
+        val cdramaLoad = provider.load("https://khophim.top/phim/tan-lieu-trai") as? TvSeriesLoadResponse
+        assertNotNull("C-Drama tan-lieu-trai must load", cdramaLoad)
+        assertPureGenresOnly("tan-lieu-trai", cdramaLoad!!.tags)
+        assertTrue("tan-lieu-trai series plot must be populated", !cdramaLoad.plot.isNullOrBlank())
+        assertNormalizedEpisodeNames("tan-lieu-trai", cdramaLoad.episodes)
+        val cdramaEp1 = cdramaLoad.episodes.first { it.episode == 1 }
+        assertEquals("tan-lieu-trai Episode 1 must resolve exact TMDB 284200 title", "The Beauty's Head (1)", cdramaEp1.name)
+        assertTrue(
+            "tan-lieu-trai Episode 1 must use TMDB w500 still: ${cdramaEp1.posterUrl}",
+            cdramaEp1.posterUrl?.contains("image.tmdb.org/t/p/w500/") == true,
+        )
+        assertNotNull("tan-lieu-trai Episode 1 must populate airDate", cdramaEp1.date)
+
+        // 5. Multi-language series: standardized server tab labels ("Lồng Tiếng", "Thuyết Minh", "Phụ Đề" — never "Vietsub") & ascending sort
         val thuyetMinhList = provider.api.getMoviesByCategory(
             type = KhoPhimApi.CategoryType.MOVIE_TYPE,
             slug = "phim-thuyet-minh",
@@ -324,8 +449,9 @@ class KhoPhimIntegrationTest {
             assertNotNull("Multi-language series must load as TvSeriesLoadResponse", mlLoad)
             val tabs = mlLoad!!.seasonNames.orEmpty()
             assertTrue("Multi-language series (${multiLangCandidate.slug}) must expose >= 2 audio tabs", tabs.size >= 2)
-            // Verify episode order within each tab is strictly non-decreasing
+            assertNormalizedEpisodeNames(multiLangCandidate.slug!!, mlLoad.episodes)
             for (tab in tabs) {
+                assertFalse("Audio tab '${tab.name}' must be normalized ('Phụ Đề', not raw 'Vietsub')", tab.name.orEmpty().contains("Vietsub", ignoreCase = true))
                 val tabEps = mlLoad.episodes.filter { it.season == tab.season }
                 val epNums = tabEps.mapNotNull { it.episode }
                 assertEquals("Episodes in tab '${tab.name}' must be sorted ascending", epNums.sorted(), epNums)

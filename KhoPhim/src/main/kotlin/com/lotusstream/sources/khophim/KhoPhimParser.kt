@@ -6,6 +6,8 @@ import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.Score
@@ -19,42 +21,29 @@ import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
-import com.lagradost.cloudstream3.utils.httpsify
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCParser
-import java.text.SimpleDateFormat
 import java.util.Locale
-import java.util.TimeZone
 
 /**
  * Deterministic mapper between KhoPhim Publisher API v1 payloads and Cloudstream domain models.
  *
- * Verified against live `https://kp.streamhub.solutions/publisher` responses:
- * - Image orientation on KhoPhim:
- *   - `poster_url` is vertical 2:3 (`500x750` / `2000x3000`) -> Cloudstream vertical card/detail `posterUrl`.
- *   - `backdrop_url` & `thumb_url` are horizontal 16:9 (`1920x1080` / `500x281`) -> `backgroundPosterUrl`.
- *   - Rewrites oversized `image.tmdb.org/t/p/original/` URLs to size-appropriate `w500` (cards),
- *     `w780` (detail poster), `w1280` (backdrop), and `w342` (actor avatars) to avoid multi-megabyte downloads.
- * - Preserves `episode_label` verbatim and sorts episodes strictly by `order_index`.
- * - Maps `other_seasons` into `LoadResponse.recommendations` so multi-season titles remain separate from normal episodes.
- * - Maps Phim lẻ strictly to `MovieLoadResponse` (zero fabricated episodes).
+ * Guarantees 100% UI & metadata parity with `NguonC`, `KKPhim`, and `VSMOV`:
+ * - Pure Genre Tags (`extractPureGenreTags`): `LoadResponse.tags` contains strictly normalized genre
+ *   names only — zero quality (`FHD`/`4K`), zero countries, zero episode counts, zero movie types or SEO tags.
+ * - Standardized Vietnamese Age Rating (`contentRating`: `P`, `K`, `T13`, `T16`, `T18`) via [KhoPhimEnricher].
+ * - Standardized Episode Naming (`normalizeKhoPhimEpisodeSpec` + [NguonCParser.resolveEpisodeDisplayName]):
+ *   - Standard numbered episodes (`"Tập 01"`, `"Tập 001"`, `"Tập 12 (Cuối)"`) set `episode = N` and
+ *     use the external/inline episode title when available (`"1. <Tên tập>"`), or `name = null` when
+ *     untitled so Cloudstream natively renders uniform `"Tập 1"`, `"Tập 2"`, ... without `"1. Tập 01"` duplication.
+ *   - Enriches every episode with bilingual (`vi-VN` -> `en-US` -> Cinemeta) episode title, synopsis
+ *     `description`, 16:9 `w500` still thumbnail, rating `score`, `airDate`, and `runTime`.
+ * - Movie/Series `plot` fallback to TMDB/Cinemeta when KhoPhim returns null or `"Nội dung đang được cập nhật"`.
  */
 object KhoPhimParser {
 
     const val SOURCE_ID = "khophim"
 
-    /**
-     * Exact 8 mandatory homepage categories in required display order, mapped to official
-     * `/category/{type}/{slug}` slugs verified from `GET /categories`:
-     * 1. Phim lẻ        -> `movie_type/phim-le`
-     * 2. Phim bộ        -> `movie_type/phim-bo`
-     * 3. TV Shows       -> `genre/chuong-trinh-truyen-hnh` (`Chương Trình Truyền Hình`, group [25, 30])
-     * 4. Hoạt hình      -> `genre/hoat-hinh` (`Hoạt Hình`, group [12, 50])
-     * 5. Phim Việt Nam  -> `country/viet-nam` (`Việt Nam`, group [1, 98])
-     * 6. Phim Trung Quốc -> `country/trung-quoc` (`Trung Quốc`)
-     * 7. Phim Hàn Quốc  -> `country/han-quoc` (`Hàn Quốc`)
-     * 8. Phim Âu Mỹ     -> `country/au-my` (`Âu Mỹ`)
-     */
     val MANDATORY_HOME_CATALOGS: List<Pair<String, String>> = listOf(
         "category/movie_type/phim-le" to "Phim lẻ",
         "category/movie_type/phim-bo" to "Phim bộ",
@@ -66,15 +55,151 @@ object KhoPhimParser {
         "category/country/au-my" to "Phim Âu Mỹ",
     )
 
-    private val EPISODE_DIGITS_REGEX = Regex("""(?:tập|tap|ep|episode)?\s*#?\s*0*(\d+)""", RegexOption.IGNORE_CASE)
     private val SLUG_PATH_EXTRACT_REGEX = Regex("""/(?:phim|movies)/([^/?#]+)""", RegexOption.IGNORE_CASE)
-    private val ISO_DATE_ONLY_REGEX = Regex("""^(\d{4}-\d{2}-\d{2})""")
+    private val PAREN_TITLED_EPISODE_REGEX = Regex(
+        """^(?:tập|tap|ep|episode)\.?\s*#?\s*0*(\d+)\s*\((.+)\)\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val LEADING_SPECIAL_SUBTITLE_REGEX = Regex(
+        """^(?:special|đặc\s*biệt|dac\s*biet)\s*[-–:]+\s*(.+)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val LEADING_PHIM_GENRE_PREFIX_REGEX = Regex(
+        """^phim\s+(.+)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val END_MARKER_TOKENS = setOf(
+        "end",
+        "cuoi",
+        "tap cuoi",
+        "final",
+        "hoan tat",
+    )
+    private val EXTRA_NON_GENRE_FOLDED = setOf(
+        "phim le",
+        "phim bo",
+        "phim dai tap",
+        "phim ngan",
+        "phim chieu rap",
+        "chieu rap",
+        "phim 18",
+        "phim 18+",
+        "18+",
+        "tv show",
+        "tv shows",
+        "phim thuyet minh",
+        "phim long tieng",
+        "phim vietsub",
+        "vietsub",
+        "thuyet minh",
+        "long tieng",
+        "phu de",
+        "raw",
+        "nosub",
+        "dang chieu",
+        "sap chieu",
+        "hoan tat",
+        "trailer",
+        "full",
+    )
+    private val KNOWN_COUNTRY_NAMES_FOLDED = setOf(
+        "viet nam",
+        "trung quoc",
+        "han quoc",
+        "nhat ban",
+        "thai lan",
+        "au my",
+        "my",
+        "hoa ky",
+        "anh",
+        "phap",
+        "duc",
+        "y",
+        "tay ban nha",
+        "bo dao nha",
+        "nga",
+        "an do",
+        "dai loan",
+        "hong kong",
+        "philippines",
+        "indonesia",
+        "malaysia",
+        "singapore",
+        "canada",
+        "uc",
+        "australia",
+        "new zealand",
+        "brazil",
+        "mexico",
+        "argentina",
+        "chile",
+        "colombia",
+        "thuy dien",
+        "thuy si",
+        "dan mach",
+        "na uy",
+        "phan lan",
+        "ha lan",
+        "bi",
+        "ao",
+        "ba lan",
+        "sec",
+        "hungary",
+        "hy lap",
+        "ireland",
+        "scotland",
+        "uk",
+        "usa",
+        "tho nhi ky",
+        "iran",
+        "israel",
+        "a rap xe ut",
+        "uae",
+        "ai cap",
+        "nam phi",
+        "nigeria",
+        "quoc gia khac",
+        "chau a",
+        "chau au",
+        "chau phi",
+        "bac my",
+        "nam my",
+        "quoc te",
+    )
+    private val NON_GENRE_EPISODE_OR_RUNTIME_REGEX = Regex(
+        """^(?:\d+\s*/\s*\d+(?:\s*(?:tập|tap|ep))?|(?:tập|tap|ep|episode)\.?\s*#?\s*\d+.*|\d+\s*(?:tập|tap|ep|episodes|phần|phan|season|seasons|mùa|mua|phút|phut|p|min|mins)|full(?:\s*\d+\s*/\s*\d+)?|hoàn\s*tất.*)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val NON_GENRE_YEAR_OR_AGE_REGEX = Regex(
+        """^(?:(?:19|20)\d{2}|p|k|t13|t16|t18|c13|c16|c18|12\+|13\+|15\+|16\+|18\+|pg|pg-?13|nc-?17|tv-?ma|tv-?14|tv-?pg|tv-?g|tv-?y7?)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val NON_GENRE_QUALITY_REGEX = Regex(
+        """^(?:sd|hd|fhd|full\s*hd|uhd|qhd|2k|4k|8k|360p|480p|720p|1080p|1440p|2160p|cam|hdcam|camrip|hdtc|hdts|ts|tc|bluray|blu-ray|bdrip|brrip|web-?dl|webrip|hdrip|dvdrip|remux|hevc|x264|x265|h\.?264|h\.?265|hdr|hdr10\+?|dolby\s*vision)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PLACEHOLDER_DESCRIPTION_FOLDED = setOf(
+        "dang cap nhat",
+        "noi dung dang duoc cap nhat",
+        "noi dung dang cap nhat",
+        "chua co noi dung",
+        "chua co mo ta",
+        "chua cap nhat",
+        "updating",
+        "updating...",
+        "tba",
+        "tbd",
+        "n/a",
+        "null",
+    )
+
     private const val MAX_DISPLAY_ACTORS = 36
 
     enum class TmdbImageSize(val pathToken: String) {
         CARD_POSTER("w500"),
         DETAIL_POSTER("w780"),
         BACKDROP("w1280"),
+        EPISODE_STILL("w500"),
         AVATAR("w342"),
     }
 
@@ -122,8 +247,109 @@ object KhoPhimParser {
     }
 
     /**
-     * Computes accurate pagination `hasNext` from KhoPhim `{ page, page_size, total, items }`.
+     * Cleans HTML description and rejects KhoPhim placeholder strings such as
+     * `"Nội dung đang được cập nhật"` so external TMDB/Cinemeta synopses can fill in cleanly.
      */
+    fun cleanKhoPhimDescription(raw: String?): String? {
+        val cleaned = NguonCParser.cleanHtmlDescription(raw) ?: return null
+        val folded = NguonCParser.foldVietnameseAscii(cleaned).trimEnd('.')
+        return if (folded.isEmpty() || folded in PLACEHOLDER_DESCRIPTION_FOLDED) null else cleaned
+    }
+
+    /**
+     * Extracts strictly pure genre tags — guaranteed free of quality (`FHD`, `4K`), country (`Hàn Quốc`),
+     * episode counts (`12/12 tập`), movie format (`Phim Bộ`, `Phim Chiếu Rạp`, `Phim dài tập`),
+     * audio labels (`Thuyết Minh`, `Lồng Tiếng`, `Vietsub`), or age tags (`Phim 18+`).
+     */
+    fun extractPureGenreTags(
+        rawGenres: List<String>,
+        countryNamesToExclude: List<String> = emptyList(),
+    ): List<String> {
+        if (rawGenres.isEmpty()) return emptyList()
+        val excludedCountriesFolded = countryNamesToExclude
+            .map { NguonCParser.foldVietnameseAscii(it) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        fun isForbiddenNonGenre(rawLabel: String, foldedLabel: String): Boolean {
+            if (foldedLabel.isEmpty()) return true
+            if (foldedLabel in EXTRA_NON_GENRE_FOLDED) return true
+            if (foldedLabel in KNOWN_COUNTRY_NAMES_FOLDED) return true
+            if (foldedLabel in excludedCountriesFolded) return true
+            if (NON_GENRE_EPISODE_OR_RUNTIME_REGEX.matches(rawLabel)) return true
+            if (NON_GENRE_YEAR_OR_AGE_REGEX.matches(rawLabel)) return true
+            if (NON_GENRE_QUALITY_REGEX.matches(rawLabel)) return true
+            return false
+        }
+
+        val preCleaned = ArrayList<String>(rawGenres.size)
+        rawLoop@ for (raw in rawGenres) {
+            var g = raw.trim()
+            if (g.isEmpty()) continue
+            val initialFolded = NguonCParser.foldVietnameseAscii(g)
+            if (isForbiddenNonGenre(g, initialFolded)) continue
+
+            // Strip redundant leading "Phim " on genre names (e.g. "Phim Hành Động" -> "Hành Động", "Phim Chính Kịch" -> "Chính Kịch")
+            LEADING_PHIM_GENRE_PREFIX_REGEX.matchEntire(g)?.groupValues?.getOrNull(1)?.trim()?.let { remainder ->
+                val remFolded = NguonCParser.foldVietnameseAscii(remainder)
+                if (!isForbiddenNonGenre(remainder, remFolded)) {
+                    g = remainder
+                } else {
+                    continue@rawLoop
+                }
+            }
+
+            // Fix upstream KhoPhim genre typo "Gia Đinh" -> "Gia Đình"
+            if (g.equals("Gia Đinh", ignoreCase = true)) {
+                g = "Gia Đình"
+            }
+
+            val finalFolded = NguonCParser.foldVietnameseAscii(g)
+            if (!isForbiddenNonGenre(g, finalFolded)) {
+                preCleaned.add(g)
+            }
+        }
+        return NguonCParser.extractGenreTagsOnly(preCleaned)
+    }
+
+    /**
+     * Normalizes KhoPhim `episode_label` + `slug` using the exact same [NguonCParser.NormalizedEpisodeSpec]
+     * standard as `NguonC`, `KKPhim`, and `VSMOV`, while also extracting inline parenthesized episode titles
+     * such as `"Tập 01 (Special - Happy Hell-o-ween)"`.
+     */
+    fun normalizeKhoPhimEpisodeSpec(
+        rawLabel: String?,
+        rawSlug: String?,
+        fallbackIndex: Int = 0,
+    ): Pair<NguonCParser.NormalizedEpisodeSpec, String?> {
+        val cleanLabel = rawLabel?.trim().orEmpty()
+        val cleanSlug = rawSlug?.trim().orEmpty()
+
+        PAREN_TITLED_EPISODE_REGEX.matchEntire(cleanLabel)?.let { m ->
+            val epNum = m.groupValues[1].toIntOrNull()?.takeIf { it > 0 }
+            val insideParens = m.groupValues[2].trim()
+            val insideFolded = NguonCParser.foldVietnameseAscii(insideParens)
+            if (epNum != null && insideFolded.isNotEmpty() && insideFolded !in END_MARKER_TOKENS) {
+                val strippedSpecial = LEADING_SPECIAL_SUBTITLE_REGEX.matchEntire(insideParens)
+                    ?.groupValues?.getOrNull(1)?.trim()
+                    ?: insideParens
+                val normalizedInline = NguonCParser.normalizeExternalEpisodeTitle(strippedSpecial, epNum)
+                val spec = NguonCParser.NormalizedEpisodeSpec(
+                    episodeNumber = epNum,
+                    cloudstreamName = null,
+                    canonicalLabel = "Tập $epNum",
+                    sortWeight = epNum.toDouble(),
+                )
+                return spec to normalizedInline
+            }
+        }
+
+        val effectiveName = cleanLabel.ifEmpty { cleanSlug.ifEmpty { "${fallbackIndex.coerceAtLeast(1)}" } }
+        val effectiveSlug = cleanSlug.ifEmpty { "tap-${fallbackIndex.coerceAtLeast(1)}" }
+        val spec = NguonCParser.normalizeEpisodeSpec(effectiveName, effectiveSlug, fallbackIndex)
+        return spec to null
+    }
+
     fun hasNextPage(
         response: KhoPhimPagedMoviesResponse?,
         requestedPage: Int,
@@ -138,9 +364,6 @@ object KhoPhimParser {
         return (effectivePage.toLong() * pageSize.toLong()) < total.toLong()
     }
 
-    /**
-     * Formats `last_change` information returned by `GET /updated` (new episodes, quality upgrade, new movie).
-     */
     fun formatLastChangeSummary(lastChange: KhoPhimLastChangeDto?): String? {
         if (lastChange == null) return null
         return when (lastChange.kind?.trim()?.lowercase(Locale.ROOT)) {
@@ -163,9 +386,6 @@ object KhoPhimParser {
         }
     }
 
-    /**
-     * Maps KhoPhim list/search/updated/block items to Cloudstream [SearchResponse] cards.
-     */
     fun MainAPI.mapKhoPhimSearchResponses(
         items: List<KhoPhimMovieListItemDto>?,
         fromSearch: Boolean,
@@ -196,7 +416,7 @@ object KhoPhimParser {
                 ?: item.originName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: continue
             val origTitle = item.originName?.trim()?.takeIf {
-                it.isNotEmpty() && !it.equals(primaryTitle, ignoreCase = true)
+                it.isNotBlank() && !it.equals(primaryTitle, ignoreCase = true)
             }
 
             val displayTitle = if (fromSearch && origTitle != null && !primaryTitle.contains(origTitle, ignoreCase = true)) {
@@ -258,13 +478,39 @@ object KhoPhimParser {
         return out
     }
 
+    internal fun classifyDetailIsSeries(
+        detail: KhoPhimMovieDetailDto,
+        episodes: List<KhoPhimEpisodeDto>,
+    ): Boolean {
+        if (episodes.size > 1) return true
+        val movieTypeNames = detail.movieTypes.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val typeSaysPhimLe = movieTypeNames.any { NguonCParser.foldVietnameseAscii(it).contains("phim le") }
+        val typeSaysPhimBo = movieTypeNames.any { NguonCParser.foldVietnameseAscii(it).contains("phim bo") }
+        if (typeSaysPhimLe && !typeSaysPhimBo && detail.hasSeasons != true && (detail.episodeTotal ?: 1) <= 1) {
+            return false
+        }
+        if (typeSaysPhimBo || detail.hasSeasons == true || (detail.episodeTotal ?: 0) > 1) {
+            return true
+        }
+        if (episodes.size == 1) {
+            val onlyEp = episodes[0]
+            val labelFolded = NguonCParser.foldVietnameseAscii(onlyEp.episodeLabel)
+            val slugFolded = NguonCParser.foldVietnameseAscii(onlyEp.slug)
+            if (labelFolded == "full" || slugFolded == "tap-full" || slugFolded == "full") {
+                return false
+            }
+        }
+        return false
+    }
+
     /**
-     * Maps `GET /movies/{slug}` + `GET /movies/{raw_movie_id}/episodes` into [MovieLoadResponse] (Phim lẻ)
-     * or [TvSeriesLoadResponse] (Phim bộ / TV Shows / Anime) without creating fake episodes.
+     * Maps `GET /movies/{slug}` + `GET /movies/{raw_movie_id}/episodes` + [KhoPhimEnricher.EnrichedMeta]
+     * into [MovieLoadResponse] (Phim lẻ) or [TvSeriesLoadResponse] (Phim bộ / TV Shows / Anime).
      */
     suspend fun MainAPI.buildKhoPhimLoadResponse(
         detail: KhoPhimMovieDetailDto,
         episodes: List<KhoPhimEpisodeDto>,
+        enrichedMeta: KhoPhimEnricher.EnrichedMeta? = null,
     ): LoadResponse? {
         val slug = detail.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val rawMovieId = detail.rawMovieId ?: detail.fallbackId ?: return null
@@ -279,21 +525,33 @@ object KhoPhimParser {
             ?: detail.gallery?.firstNotNullOfOrNull { g ->
                 normalizeImageUrlString(g.url, TmdbImageSize.BACKDROP, mainUrlClean)
             }
+            ?: enrichedMeta?.backdropUrl
             ?: verticalPoster
 
         val yearVal = NguonCParser.parseYear(detail.year)
-        val plot = NguonCParser.cleanHtmlDescription(detail.description)
-        val scoreVal = detail.voteAverage?.takeIf { it in 0.1..10.0 }?.let { Score.from10(it) }
 
-        val genreNames = detail.genres.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        // Description fallback: KhoPhim cleaned HTML -> TMDB vi-VN -> TMDB en-US -> Cinemeta
+        val plot = cleanKhoPhimDescription(detail.description) ?: enrichedMeta?.overview
+
+        val scoreDouble = detail.voteAverage?.takeIf { it in 0.1..10.0 }
+            ?: enrichedMeta?.scoreOutOf10?.takeIf { it in 0.1..10.0 }
+        val scoreVal = scoreDouble?.let { Score.from10(it) }
+
+        val rawGenreNames = detail.genres.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
         val countryNames = detail.countries.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
         val movieTypeNames = detail.movieTypes.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
-        val tagNames = detail.tags.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
 
         val sortedEpisodes = sortEpisodesDeterministically(episodes)
-        val isSeries = classifyDetailIsSeries(detail, movieTypeNames, sortedEpisodes)
+        val isSeries = classifyDetailIsSeries(detail, sortedEpisodes)
 
-        val isAnime = genreNames.any {
+        val effectiveGenres = if (rawGenreNames.isNotEmpty()) rawGenreNames else enrichedMeta?.genres.orEmpty()
+        // Pure genre tags ONLY (zero quality, country, episode count, movie type, or SEO tags!)
+        val pureGenreTags = extractPureGenreTags(
+            rawGenres = effectiveGenres,
+            countryNamesToExclude = countryNames,
+        )
+
+        val isAnime = effectiveGenres.any {
             val f = NguonCParser.foldVietnameseAscii(it)
             f.contains("hoat hinh") || f.contains("anime")
         } || movieTypeNames.any {
@@ -309,25 +567,22 @@ object KhoPhimParser {
 
         val scheduleRuntime = detail.schedule?.episodes
             ?.firstNotNullOfOrNull { it.runtime?.takeIf { r -> r in 1..600 } }
-        val durationMinutes = NguonCParser.parseDurationMinutes(detail.duration)
-            ?.takeIf { if (isSeries) it <= 240 else it <= 600 }
-            ?: scheduleRuntime
-
-        val contentRating = if (genreNames.any { it.contains("18+") }) "T18" else null
-        val tags = buildDetailTags(
-            quality = detail.quality,
+        val durationMinutes = NguonCParser.resolveNormalizedDurationMinutes(
+            rawTime = detail.duration,
+            tmdbDurationMinutes = enrichedMeta?.durationMinutes ?: scheduleRuntime,
             isSeries = isSeries,
-            playableEpisodeCount = sortedEpisodes.size,
-            episodeTotal = detail.episodeTotal,
-            movieTypes = movieTypeNames,
-            countries = countryNames,
-            genres = genreNames,
-            extraTags = tagNames,
         )
 
+        // Standardized Vietnamese Age Rating (P, K, T13, T16, T18)
+        val contentRating = enrichedMeta?.contentRating
+            ?: NguonCParser.extractNormalizedContentRating(media = null, genres = effectiveGenres + movieTypeNames)
+
         val actorsList = buildActorAndDirectorList(detail.directors, detail.actors, mainUrlClean)
+            .ifEmpty { enrichedMeta?.actors.orEmpty() }
         val otherSeasonRecs = buildOtherSeasonRecommendations(detail.otherSeasons, mainUrlClean)
         val trailerUrl = NguonCParser.normalizeHttpUrl(extractJsonString(detail.trailerUrl), mainUrlClean)
+        val imdbId = enrichedMeta?.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
+        val tmdbId = enrichedMeta?.tmdbId?.takeIf { it > 0 }?.toString()
 
         // 1. Phim lẻ (!isSeries): Strictly MovieLoadResponse with zero fake episodes
         if (!isSeries) {
@@ -364,16 +619,18 @@ object KhoPhimParser {
                 this.plot = plot
                 this.score = scoreVal
                 this.contentRating = contentRating
-                this.tags = tags.takeIf { it.isNotEmpty() }
+                this.tags = pureGenreTags.takeIf { it.isNotEmpty() }
                 this.duration = durationMinutes
                 this.comingSoon = playableMovieEpisode == null
                 this.actors = actorsList.takeIf { it.isNotEmpty() }
                 this.recommendations = otherSeasonRecs.takeIf { it.isNotEmpty() }
+                if (imdbId != null) addImdbId(imdbId)
+                if (tmdbId != null) addTMDbId(tmdbId)
                 if (trailerUrl != null) addTrailer(trailerUrl)
             }
         }
 
-        // 2. Phim bộ / TV Shows / Anime (isSeries): TvSeriesLoadResponse preserving episode_label and order_index
+        // 2. Phim bộ / TV Shows / Anime (isSeries): TvSeriesLoadResponse with standardized episode naming & full per-episode metadata
         val scheduleByEpNum = HashMap<Int, KhoPhimScheduleEpisodeDto>()
         for (schEp in detail.schedule?.episodes.orEmpty()) {
             val n = schEp.episode ?: continue
@@ -382,18 +639,33 @@ object KhoPhimParser {
             }
         }
 
+        data class PreparedTabEpisode(
+            val ep: KhoPhimEpisodeDto,
+            val src: KhoPhimEpisodeSourceDto,
+            val spec: NguonCParser.NormalizedEpisodeSpec,
+            val inlineSubtitle: String?,
+            val encounterIndex: Int,
+        )
+
         data class LanguageTabGroup(
             val canonicalDisplay: String,
-            val rawLanguageKey: String,
             val priority: Int,
-            val entries: MutableList<Pair<KhoPhimEpisodeDto, KhoPhimEpisodeSourceDto>>,
+            val entries: MutableList<PreparedTabEpisode>,
         )
 
         val tabMap = LinkedHashMap<String, LanguageTabGroup>()
-        for (ep in sortedEpisodes) {
+        for ((epIdx, ep) in sortedEpisodes.withIndex()) {
             val validSources = ep.sources.orEmpty().filter { src ->
                 !src.embedUrl.isNullOrBlank() || extractJsonString(src.playUrl) != null
             }
+            if (validSources.isEmpty()) continue
+
+            val (spec, inlineSubtitle) = normalizeKhoPhimEpisodeSpec(
+                rawLabel = ep.episodeLabel,
+                rawSlug = ep.slug,
+                fallbackIndex = ep.orderIndex ?: (epIdx + 1),
+            )
+
             val seenLangInEp = HashSet<String>()
             for (src in validSources) {
                 val displayLang = KhoPhimResolver.formatLanguageDisplayName(src.languageName)
@@ -408,16 +680,24 @@ object KhoPhimParser {
                     val tabTitle = if (suffixIdx != null) "$displayLang #$suffixIdx" else displayLang
                     LanguageTabGroup(
                         canonicalDisplay = tabTitle,
-                        rawLanguageKey = src.languageName?.trim().orEmpty(),
                         priority = NguonCParser.classifyServerKind(src.languageName).priority,
                         entries = ArrayList(),
                     )
                 }
-                group.entries.add(ep to src)
+                group.entries.add(
+                    PreparedTabEpisode(
+                        ep = ep,
+                        src = src,
+                        spec = spec,
+                        inlineSubtitle = inlineSubtitle,
+                        encounterIndex = epIdx,
+                    )
+                )
             }
         }
 
         val orderedTabs = tabMap.values.sortedBy { it.priority }
+        val fallbackEpPoster = enrichedMeta?.backdropUrl ?: horizontalBackdrop
         val csEpisodes = ArrayList<Episode>(sortedEpisodes.size * orderedTabs.size.coerceAtLeast(1))
         val seasonNamesList = ArrayList<SeasonData>(orderedTabs.size)
 
@@ -425,17 +705,44 @@ object KhoPhimParser {
             val seasonNum = tabIdx + 1
             seasonNamesList.add(SeasonData(season = seasonNum, name = tab.canonicalDisplay))
 
-            for ((entryIdx, pair) in tab.entries.withIndex()) {
-                val (ep, src) = pair
-                // Preserve exact episode_label from API as required
-                val preservedLabel = ep.episodeLabel?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: ep.slug?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: "Tập ${ep.orderIndex ?: (entryIdx + 1)}"
+            val sortedTabEntries = tab.entries.sortedWith(
+                compareBy<PreparedTabEpisode> { it.ep.orderIndex ?: Int.MAX_VALUE }
+                    .thenBy { it.spec.sortWeight }
+                    .thenBy { it.encounterIndex }
+            )
 
-                val numericEp = parseEpisodeNumber(ep.episodeLabel, ep.slug, ep.orderIndex)
+            for (item in sortedTabEntries) {
+                val ep = item.ep
+                val src = item.src
+                val spec = item.spec
+                val numericEp = spec.episodeNumber
+                val externalEpMeta = numericEp?.let { enrichedMeta?.episodesByNumber?.get(it) }
                 val schMeta = numericEp?.let { scheduleByEpNum[it] }
-                val epThumb = normalizeImageUrl(ep.imageUrl, TmdbImageSize.BACKDROP, mainUrlClean)
-                    ?: horizontalBackdrop
+
+                // Resolve normalized episode display name identical to Nguồn C / KKPhim / VSMOV:
+                // - Uses TMDB (vi-VN -> en-US) / Cinemeta / inline / schedule title when genuinely titled ("1. <Tên tập>").
+                // - Leaves `name = null` when untitled so Cloudstream renders uniform "Tập 1", "Tập 2", ...
+                val candidateTitle = externalEpMeta?.name
+                    ?: item.inlineSubtitle
+                    ?: schMeta?.name?.let { NguonCParser.normalizeExternalEpisodeTitle(it, numericEp) }
+                val normalizedDisplayName = NguonCParser.resolveEpisodeDisplayName(
+                    spec = spec,
+                    externalEpisodeName = candidateTitle,
+                    isSeries = true,
+                )
+
+                val epStillUrl = externalEpMeta?.posterUrl
+                    ?: normalizeImageUrl(ep.imageUrl, TmdbImageSize.EPISODE_STILL, mainUrlClean)
+                    ?: fallbackEpPoster
+
+                val epDescription = externalEpMeta?.description
+                val epScore = externalEpMeta?.scoreOutOf10
+                    ?.takeIf { it in 0.1..10.0 }
+                    ?.let { Score.from10(it) }
+                val epAirDateMs = externalEpMeta?.airDateEpochMs
+                    ?: NguonCParser.parseIsoDateToEpochMs(schMeta?.airDate)
+                val epRunTime = externalEpMeta?.runTimeMinutes
+                    ?: schMeta?.runtime?.takeIf { it in 1..300 }
 
                 val payloadJson = toJson(
                     KhoPhimLinkPayload(
@@ -445,7 +752,7 @@ object KhoPhimParser {
                         episodeId = ep.id,
                         episodeSlug = ep.slug,
                         episodeOrderIndex = ep.orderIndex,
-                        episodeLabel = preservedLabel,
+                        episodeLabel = ep.episodeLabel,
                         preferredLanguage = src.languageName,
                         preferredVideoSourceId = src.videoSourceId,
                         qualityHint = detail.quality,
@@ -454,12 +761,14 @@ object KhoPhimParser {
 
                 csEpisodes.add(
                     newEpisode(data = payloadJson) {
-                        this.name = preservedLabel
+                        this.name = normalizedDisplayName
                         this.episode = numericEp
                         this.season = seasonNum
-                        this.posterUrl = epThumb
-                        this.runTime = schMeta?.runtime?.takeIf { it > 0 }
-                        this.date = parseIsoDateEpochMs(schMeta?.airDate)
+                        this.posterUrl = epStillUrl
+                        this.description = epDescription
+                        this.score = epScore
+                        this.date = epAirDateMs
+                        this.runTime = epRunTime
                     }
                 )
             }
@@ -483,13 +792,15 @@ object KhoPhimParser {
             this.plot = plot
             this.score = scoreVal
             this.contentRating = contentRating
-            this.tags = tags.takeIf { it.isNotEmpty() }
+            this.tags = pureGenreTags.takeIf { it.isNotEmpty() }
             this.duration = durationMinutes
             this.seasonNames = seasonNamesList.takeIf { it.isNotEmpty() }
             this.showStatus = mapShowStatus(detail.status, sortedEpisodes.size, detail.episodeTotal)
             this.comingSoon = csEpisodes.isEmpty()
             this.actors = actorsList.takeIf { it.isNotEmpty() }
             this.recommendations = otherSeasonRecs.takeIf { it.isNotEmpty() }
+            if (imdbId != null) addImdbId(imdbId)
+            if (tmdbId != null) addTMDbId(tmdbId)
             if (trailerUrl != null) addTrailer(trailerUrl)
         }
     }
@@ -511,29 +822,12 @@ object KhoPhimParser {
         return episodes.withIndex().sortedWith(
             compareBy<IndexedValue<KhoPhimEpisodeDto>> { (_, ep) ->
                 ep.orderIndex ?: Int.MAX_VALUE
-            }.thenBy { (_, ep) ->
-                parseEpisodeNumber(ep.episodeLabel, ep.slug, null) ?: Int.MAX_VALUE
+            }.thenBy { (idx, ep) ->
+                normalizeKhoPhimEpisodeSpec(ep.episodeLabel, ep.slug, idx + 1).first.sortWeight
             }.thenBy { (idx, _) ->
                 idx
             }
         ).map { it.value }
-    }
-
-    internal fun parseEpisodeNumber(label: String?, slug: String?, orderIndex: Int?): Int? {
-        if (!label.isNullOrBlank()) {
-            if (label.trim().equals("full", ignoreCase = true)) {
-                return orderIndex?.takeIf { it > 0 } ?: 1
-            }
-            EPISODE_DIGITS_REGEX.find(label)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let {
-                return it
-            }
-        }
-        if (!slug.isNullOrBlank()) {
-            EPISODE_DIGITS_REGEX.find(slug.replace('-', ' '))?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let {
-                return it
-            }
-        }
-        return orderIndex?.takeIf { it > 0 }
     }
 
     private fun deriveListCurrentEpisodeMarker(item: KhoPhimMovieListItemDto): String? {
@@ -561,31 +855,6 @@ object KhoPhimParser {
         return catalogIsSeries
     }
 
-    private fun classifyDetailIsSeries(
-        detail: KhoPhimMovieDetailDto,
-        movieTypeNames: List<String>,
-        episodes: List<KhoPhimEpisodeDto>,
-    ): Boolean {
-        if (episodes.size > 1) return true
-        val typeSaysPhimLe = movieTypeNames.any { NguonCParser.foldVietnameseAscii(it).contains("phim le") }
-        val typeSaysPhimBo = movieTypeNames.any { NguonCParser.foldVietnameseAscii(it).contains("phim bo") }
-        if (typeSaysPhimLe && !typeSaysPhimBo && detail.hasSeasons != true && (detail.episodeTotal ?: 1) <= 1) {
-            return false
-        }
-        if (typeSaysPhimBo || detail.hasSeasons == true || (detail.episodeTotal ?: 0) > 1) {
-            return true
-        }
-        if (episodes.size == 1) {
-            val onlyEp = episodes[0]
-            val labelFolded = NguonCParser.foldVietnameseAscii(onlyEp.episodeLabel)
-            val slugFolded = NguonCParser.foldVietnameseAscii(onlyEp.slug)
-            if (labelFolded == "full" || slugFolded == "tap-full" || slugFolded == "full") {
-                return false
-            }
-        }
-        return false
-    }
-
     private fun mapShowStatus(
         rawStatus: String?,
         playableCount: Int,
@@ -604,48 +873,6 @@ object KhoPhimParser {
                 }
             }
         }
-    }
-
-    private fun buildDetailTags(
-        quality: String?,
-        isSeries: Boolean,
-        playableEpisodeCount: Int,
-        episodeTotal: Int?,
-        movieTypes: List<String>,
-        countries: List<String>,
-        genres: List<String>,
-        extraTags: List<String>,
-    ): List<String> {
-        val out = ArrayList<String>(12)
-        val seen = HashSet<String>()
-
-        fun addTag(raw: String?) {
-            val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return
-            val key = NguonCParser.foldVietnameseAscii(clean)
-            if (key.isNotEmpty() && seen.add(key)) {
-                out.add(clean)
-            }
-        }
-
-        quality?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { addTag(it) }
-        if (isSeries) {
-            when {
-                episodeTotal != null && episodeTotal > 0 && playableEpisodeCount > 0 ->
-                    addTag("$playableEpisodeCount/$episodeTotal tập")
-                episodeTotal != null && episodeTotal > 0 ->
-                    addTag("$episodeTotal tập")
-                playableEpisodeCount > 0 ->
-                    addTag("$playableEpisodeCount tập")
-            }
-        }
-        for (c in countries) addTag(c)
-        for (g in genres) addTag(g)
-        for (mt in movieTypes) {
-            val f = NguonCParser.foldVietnameseAscii(mt)
-            if (f != "phim le" && f != "phim bo") addTag(mt)
-        }
-        for (t in extraTags) addTag(t)
-        return out
     }
 
     private fun buildActorAndDirectorList(
@@ -680,12 +907,11 @@ object KhoPhimParser {
             if (seen.add("act:${name.lowercase(Locale.ROOT)}")) {
                 val img = normalizeImageUrl(p.imageUrlB2, TmdbImageSize.AVATAR, baseUrl)
                     ?: normalizeImageUrl(p.imageUrl, TmdbImageSize.AVATAR, baseUrl)
-                val role = p.character?.trim()?.takeIf { it.isNotEmpty() }
+                val role = NguonCParser.cleanCharacterRoleName(p.character)
                 candidates.add(Candidate(name, role, img, isDirector = false, index = idx))
             }
         }
 
-        // Keep directors with photos & main cast with photos first so Cloudstream's horizontal cast row looks rich
         return candidates
             .sortedWith(
                 compareBy<Candidate> { it.imageUrl == null }
@@ -730,15 +956,5 @@ object KhoPhimParser {
                     this.year = yr
                 }
             }
-    }
-
-    private fun parseIsoDateEpochMs(rawDate: String?): Long? {
-        val datePart = rawDate?.trim()?.let { ISO_DATE_ONLY_REGEX.find(it)?.groupValues?.getOrNull(1) } ?: return null
-        return runCatching {
-            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }
-            sdf.parse(datePart)?.time
-        }.getOrNull()
     }
 }

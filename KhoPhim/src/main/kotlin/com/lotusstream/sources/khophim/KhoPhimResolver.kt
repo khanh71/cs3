@@ -964,13 +964,8 @@ class KhoPhimResolver(
         }
 
         internal fun formatLanguageDisplayName(rawLanguage: String?): String {
-            val cleaned = rawLanguage?.trim()?.takeIf { it.isNotEmpty() } ?: return "Phụ đề"
-            return when (NguonCParser.classifyServerKind(cleaned)) {
-                NguonCParser.AudioServerKind.LONG_TIENG -> "Lồng tiếng"
-                NguonCParser.AudioServerKind.THUYET_MINH -> "Thuyết minh"
-                NguonCParser.AudioServerKind.PHU_DE -> "Phụ đề"
-                else -> NguonCParser.normalizeServerDisplayName(cleaned)
-            }
+            val cleaned = rawLanguage?.trim()?.takeIf { it.isNotEmpty() } ?: return "Phụ Đề"
+            return NguonCParser.normalizeServerDisplayName(cleaned)
         }
 
         private suspend fun extractSubtitlesFromHtmlAndData(

@@ -16,6 +16,7 @@ class KhoPhimPlugin : Plugin() {
 
     private var activeApi: KhoPhimApi? = null
     private var activeResolver: KhoPhimResolver? = null
+    private var activeEnricher: KhoPhimEnricher? = null
     private var activeProvider: KhoPhimProvider? = null
 
     override fun load(context: Context) {
@@ -25,10 +26,12 @@ class KhoPhimPlugin : Plugin() {
 
         val api = KhoPhimApi()
         val resolver = KhoPhimResolver(siteUrl = api.siteUrl)
-        val provider = KhoPhimProvider(api = api, resolver = resolver)
+        val enricher = KhoPhimEnricher()
+        val provider = KhoPhimProvider(api = api, resolver = resolver, enricher = enricher)
 
         activeApi = api
         activeResolver = resolver
+        activeEnricher = enricher
         activeProvider = provider
 
         openSettings = { activityCtx ->
@@ -44,9 +47,11 @@ class KhoPhimPlugin : Plugin() {
         KhoPhimStreamProxy.stop()
         LocalHlsProxy.stop()
         activeProvider?.close()
+        activeEnricher?.close()
         activeResolver?.close()
         activeApi?.close()
         activeProvider = null
+        activeEnricher = null
         activeResolver = null
         activeApi = null
     }

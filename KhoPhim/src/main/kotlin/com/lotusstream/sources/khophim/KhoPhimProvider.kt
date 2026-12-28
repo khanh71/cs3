@@ -21,6 +21,8 @@ import com.lotusstream.adapter.FilmSourceAdapter
 import com.lotusstream.sources.khophim.KhoPhimParser.buildKhoPhimLoadResponse
 import com.lotusstream.sources.khophim.KhoPhimParser.mapKhoPhimSearchResponses
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 /**
  * Independent Cloudstream Extension Provider for KhoPhim (`https://khophim.top` / `https://kp.streamhub.solutions/publisher`).
@@ -32,6 +34,7 @@ import kotlinx.coroutines.CancellationException
 class KhoPhimProvider(
     val api: KhoPhimApi = KhoPhimApi(),
     val resolver: KhoPhimResolver = KhoPhimResolver(siteUrl = api.siteUrl),
+    val enricher: KhoPhimEnricher = KhoPhimEnricher(),
 ) : MainAPI(), FilmSourceAdapter {
 
     override val sourceId: String = KhoPhimParser.SOURCE_ID
@@ -81,7 +84,6 @@ class KhoPhimProvider(
             requestedPage = safePage,
             mappedItemCount = mapped.size,
         )
-        // Avoid doubling initial 8-catalog homepage load; prefetch next page only once user scrolls to page >= 2
         if (hasNext && safePage >= 2) {
             api.prefetchCatalogPage(request.data, safePage + 1, request.name)
         }
@@ -131,8 +133,26 @@ class KhoPhimProvider(
     override suspend fun load(url: String): LoadResponse? {
         val detail = api.getMovieDetail(url) ?: return null
         val rawMovieId = detail.rawMovieId ?: detail.fallbackId ?: return null
-        val episodes = api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty()
-        return buildKhoPhimLoadResponse(detail, episodes)
+
+        // Fetch KhoPhim episodes and external TMDB/Cinemeta metadata concurrently for minimal load() latency
+        val preliminaryIsSeries = KhoPhimParser.classifyDetailIsSeries(detail, emptyList())
+        val (episodes, initialEnriched) = coroutineScope {
+            val epsDeferred = async { api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty() }
+            val enrichDeferred = async {
+                if (preliminaryIsSeries) null else enricher.fetchEnrichedMeta(detail, emptyList(), isSeries = false)
+            }
+            epsDeferred.await() to enrichDeferred.await()
+        }
+
+        val sortedEpisodes = KhoPhimParser.sortEpisodesDeterministically(episodes)
+        val finalIsSeries = KhoPhimParser.classifyDetailIsSeries(detail, sortedEpisodes)
+        val enrichedMeta = if (!finalIsSeries && initialEnriched != null) {
+            initialEnriched
+        } else {
+            enricher.fetchEnrichedMeta(detail, sortedEpisodes, isSeries = finalIsSeries)
+        }
+
+        return buildKhoPhimLoadResponse(detail, sortedEpisodes, enrichedMeta)
     }
 
     override suspend fun loadLinks(
@@ -156,11 +176,10 @@ class KhoPhimProvider(
                 )
             }
 
-            // Fallback if direct embed/stream URL was passed into loadLinks
             if (data.startsWith("http://", ignoreCase = true) || data.startsWith("https://", ignoreCase = true)) {
                 return resolver.resolveSingleEmbedOrDirectUrl(
                     providerName = name,
-                    serverLabel = "Phụ đề",
+                    serverLabel = "Phụ Đề",
                     embedUrl = data.trim(),
                     playUrl = null,
                     qualityHint = null,
@@ -179,13 +198,13 @@ class KhoPhimProvider(
         }
     }
 
-    // Unused FilmSourceAdapter methods (KhoPhimProvider drives its own dedicated KhoPhimApi + KhoPhimParser directly)
     override suspend fun getFilmsByCatalog(endpointPath: String, page: Int): NguonCListResponse? = null
     override suspend fun searchFilms(keyword: String, page: Int): NguonCListResponse? = null
     override suspend fun getFilmDetail(slugOrUrl: String): NguonCDetailResponse? = null
     override fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse? = null
 
     override fun close() {
+        enricher.close()
         resolver.close()
         api.close()
     }
