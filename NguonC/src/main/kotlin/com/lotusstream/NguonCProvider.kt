@@ -115,12 +115,11 @@ class NguonCProvider(
         catalogPath: String,
         targetPage: Int,
     ): PreparedCatalogPageCache.PreparedPage? {
-        val response = api.getFilmsByEndpointPath(catalogPath, targetPage, recordHints = false) ?: return null
+        val response = api.getFilmsByEndpointPath(catalogPath, targetPage, recordHints = true) ?: return null
         val mapped = mapDistinctSearchResponses(
             items = response.items,
             fromSearch = false,
             catalogPath = catalogPath,
-            hintSink = api,
         )
         val hasNext = NguonCParser.hasNextPage(
             paginate = response.paginate,
@@ -174,11 +173,10 @@ class NguonCProvider(
         query: String,
         targetPage: Int,
     ): PreparedCatalogPageCache.PreparedPage? {
-        val response = api.searchFilms(query, page = targetPage, recordHints = false) ?: return null
+        val response = api.searchFilms(query, page = targetPage, recordHints = true) ?: return null
         val mapped = mapDistinctSearchResponses(
             items = response.items,
             fromSearch = true,
-            hintSink = api,
         )
         val hasNext = NguonCParser.hasNextPage(
             paginate = response.paginate,
@@ -212,10 +210,18 @@ class NguonCProvider(
 
     override suspend fun load(url: String): LoadResponse? {
         api.prewarmExternalMetaBySlug(url)
-        val detail = api.getFilmDetail(url)?.movie ?: return null
-        val preparsed = NguonCParser.preparseDetail(detail)
-        val externalMeta = api.fetchExternalMeta(detail, preparsed.isSeries, preparsed)
-        return toLoadResponse(detail, externalMeta, preparsed)
+        val bundle = api.getFilmDetailBundle(url) ?: return null
+        val detail = bundle.detailResponse.movie ?: return null
+        val refs = bundle.externalRefs
+        val preparsed = NguonCParser.preparseDetail(detail, tmdbTypeHint = refs.tmdbType)
+        val externalMeta = api.fetchExternalMeta(detail, preparsed.isSeries, preparsed, refs)
+        return toLoadResponse(
+            detail = detail,
+            externalMeta = externalMeta,
+            preparsed = preparsed,
+            tmdbId = refs.tmdbId,
+            imdbId = refs.imdbId,
+        )
     }
 
     override suspend fun loadLinks(
@@ -314,10 +320,10 @@ class NguonCProvider(
         return emittedAny
     }
 
-    private fun deduplicateSourcesPreservingPriority(sources: List<NguonCServerSource>): List<NguonCServerSource> {
+    private fun deduplicateSourcesPreservingPriority(sources: List<FilmServerSource>): List<FilmServerSource> {
         if (sources.size <= 1) return sources
         val seenKeys = HashSet<String>(sources.size * 2)
-        val unique = ArrayList<NguonCServerSource>(sources.size)
+        val unique = ArrayList<FilmServerSource>(sources.size)
         for (src in sources) {
             val embedNorm = src.embed?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val m3u8Norm = src.m3u8?.trim()?.lowercase(Locale.ROOT).orEmpty()

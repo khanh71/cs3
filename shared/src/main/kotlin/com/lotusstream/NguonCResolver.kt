@@ -1,5 +1,7 @@
 package com.lotusstream
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
+import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
@@ -153,7 +155,7 @@ class NguonCResolver(
         providerName: String,
         movieSlug: String,
         qualityHint: String?,
-        source: NguonCServerSource,
+        source: FilmServerSource,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
@@ -858,3 +860,42 @@ class NguonCResolver(
         }
     }
 }
+
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class StreamCBootstrapSeed(
+    @JsonProperty("api") val api: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class StreamCBootstrapEnvelope(
+    @JsonProperty("format") val format: String? = null,
+    @JsonProperty("iv") val iv: String? = null,
+    @JsonProperty("data") val data: String? = null,
+    @JsonProperty("video") val video: String? = null,
+    @JsonProperty("turnstileEnabled") val turnstileEnabled: Boolean? = null,
+    @JsonProperty("preissued") val preissued: StreamCPreissued? = null,
+    @JsonProperty("tracks") val tracks: List<StreamCSubtitleTrack>? = null,
+    @JsonProperty("subtitles") val subtitles: List<StreamCSubtitleTrack>? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class StreamCPreissued(
+    @JsonProperty("playlist") val playlist: String? = null,
+    @JsonProperty("playlistFormat") val playlistFormat: String? = null,
+    @JsonProperty("issuedAt") val issuedAt: Long? = null,
+    @JsonProperty("expiresAt") val expiresAt: Long? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class StreamCSubtitleTrack(
+    @JsonProperty("file") val file: String? = null,
+    @JsonProperty("label") val label: String? = null,
+    @JsonProperty("kind") val kind: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class StreamCLegacyObf(
+    @JsonProperty("sUb") val sub: String? = null,
+    @JsonProperty("hD") val hd: String? = null,
+)

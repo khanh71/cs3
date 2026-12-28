@@ -8,11 +8,11 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lotusstream.FilmServerSource
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCParser
 import com.lotusstream.NguonCResolver
-import com.lotusstream.NguonCServerSource
 import com.lotusstream.adapter.SourceStreamResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -95,7 +95,7 @@ class KKPhimStreamResolver(
         }
     }
 
-    override fun canHandle(source: NguonCServerSource): Boolean {
+    override fun canHandle(source: FilmServerSource): Boolean {
         return !source.m3u8.isNullOrBlank() || !source.embed.isNullOrBlank()
     }
 
@@ -103,7 +103,7 @@ class KKPhimStreamResolver(
         providerName: String,
         movieSlug: String,
         qualityHint: String?,
-        source: NguonCServerSource,
+        source: FilmServerSource,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean = resolveAndEmit(
@@ -120,7 +120,7 @@ class KKPhimStreamResolver(
         providerName: String,
         movieSlug: String,
         qualityHint: String?,
-        source: NguonCServerSource,
+        source: FilmServerSource,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,

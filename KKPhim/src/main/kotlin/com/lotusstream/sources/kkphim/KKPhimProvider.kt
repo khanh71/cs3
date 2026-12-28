@@ -1,14 +1,17 @@
 package com.lotusstream.sources.kkphim
 
+import com.lagradost.cloudstream3.LoadResponse
 import com.lotusstream.NguonCApi
+import com.lotusstream.NguonCParser
+import com.lotusstream.NguonCParser.toLoadResponse
 import com.lotusstream.adapter.AdapterBackedProvider
 
 /**
  * Cloudstream Provider for KKPhim (`https://kkphim1.com` / `https://phimapi.com`).
  *
- * Built strictly on the Source Adapter architecture (`SOURCE_ADAPTER_GUIDE.md`), sharing 100% of
- * `NguonCParser`, `LocalHlsProxy /poster` badge rendering, TMDB/Cinemeta metadata enrichment,
- * server priority ordering, and ExoPlayer playback experience with `NguonCProvider`.
+ * Preserves KKPhim-specific detail metadata (`tmdb.vote_average`, `tmdb.vote_count`, `trailer_url`,
+ * `actor`, `director`) directly from `/phim/{slug}` and skips external TMDB/Cinemeta HTTP requests
+ * for single movies (`Phim lẻ`) that already supply rating, synopsis, cast, and images.
  */
 class KKPhimProvider(
     val kkPhimAdapter: KKPhimAdapter = KKPhimAdapter(),
@@ -18,4 +21,57 @@ class KKPhimProvider(
     adapter = kkPhimAdapter,
     streamResolver = kkPhimResolver,
     enrichmentApi = enrichmentApi,
-)
+) {
+    override suspend fun load(url: String): LoadResponse? {
+        val bundle = kkPhimAdapter.getFilmDetailBundle(url) ?: return null
+        val detail = bundle.detailResponse.movie ?: return null
+        val extra = bundle.extra
+        val preparsed = NguonCParser.preparseDetail(detail, tmdbTypeHint = extra.tmdbType)
+
+        val apiScore = extra.voteAverage?.takeIf {
+            it in 0.1..10.0 && (extra.voteCount == null || extra.voteCount > 0)
+        }
+        val hasDescription = NguonCParser.cleanHtmlDescription(detail.description) != null
+        val hasActors = extra.actors.isNotEmpty()
+        val hasImages = !detail.thumbUrl.isNullOrBlank() || !detail.posterUrl.isNullOrBlank()
+
+        val skipExternalEnrichment = !preparsed.isSeries &&
+            apiScore != null &&
+            hasDescription &&
+            hasActors &&
+            hasImages
+
+        val externalMeta = if (skipExternalEnrichment) {
+            null
+        } else {
+            enrichmentApi.fetchExternalMeta(
+                detail = detail,
+                isSeries = preparsed.isSeries,
+                preparsed = preparsed,
+                externalRefs = NguonCParser.SourceExternalRefs(
+                    tmdbId = extra.tmdbId,
+                    tmdbType = extra.tmdbType,
+                    tmdbSeason = extra.tmdbSeason,
+                    imdbId = extra.imdbId,
+                    knownScoreOutOf10 = apiScore,
+                ),
+            )
+        }
+
+        val fallbackActors = NguonCParser.buildActorDataFromNames(
+            actors = extra.actors,
+            directors = extra.directors,
+        )
+
+        return toLoadResponse(
+            detail = detail,
+            externalMeta = externalMeta,
+            preparsed = preparsed,
+            tmdbId = extra.tmdbId,
+            imdbId = extra.imdbId,
+            trailerUrl = extra.trailerUrl,
+            fallbackScoreOutOf10 = apiScore,
+            extraActors = fallbackActors,
+        )
+    }
+}

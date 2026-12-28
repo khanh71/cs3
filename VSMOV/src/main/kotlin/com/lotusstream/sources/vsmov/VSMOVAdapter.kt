@@ -10,16 +10,14 @@ import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
 import com.lagradost.cloudstream3.utils.httpsify
 import com.lotusstream.FastHttpClient
 import com.lotusstream.NguonCApi
-import com.lotusstream.NguonCDetailResponse
-import com.lotusstream.NguonCEpisodeItem
-import com.lotusstream.NguonCEpisodeServer
-import com.lotusstream.NguonCFilmItem
-import com.lotusstream.NguonCImdbInfo
-import com.lotusstream.NguonCListResponse
-import com.lotusstream.NguonCMovieDetail
-import com.lotusstream.NguonCPaginate
+import com.lotusstream.FilmDetailResponse
+import com.lotusstream.FilmEpisodeItem
+import com.lotusstream.FilmEpisodeServer
+import com.lotusstream.FilmItem
+import com.lotusstream.FilmListResponse
+import com.lotusstream.FilmDetail
+import com.lotusstream.FilmPaginate
 import com.lotusstream.NguonCParser
-import com.lotusstream.NguonCTmdbInfo
 import com.lotusstream.adapter.FilmSourceAdapter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -100,11 +98,24 @@ class VSMOVAdapter(
         val status: String? = null,
     )
 
+    data class VSMOVExtraDetail(
+        val tmdbId: Int? = null,
+        val tmdbType: String? = null,
+        val tmdbSeason: Int? = null,
+        val imdbId: String? = null,
+        val voteAverage: Double? = null,
+        val voteCount: Int? = null,
+        val trailerUrl: String? = null,
+        val actors: List<String> = emptyList(),
+        val directors: List<String> = emptyList(),
+    )
+
     data class ParsedDetailBundle(
-        val detailResponse: NguonCDetailResponse,
-        /** Map of `"${normalizedServerName}|${episodeSlug}|${embedUrl}"` -> API-provided subtitle tracks (if any). */
+        val detailResponse: FilmDetailResponse,
+        /** Map of `"${episodeSlug}|${embedOrM3u8Url}"` -> API-provided subtitle tracks (if any). */
         val apiSubtitlesBySourceKey: Map<String, List<VSMOVSubtitleTrackDto>>,
         val movieLevelSubtitles: List<VSMOVSubtitleTrackDto>,
+        val extra: VSMOVExtraDetail = VSMOVExtraDetail(),
     )
 
     private class CacheEntry(
@@ -152,7 +163,7 @@ class VSMOVAdapter(
             .getOrElse { URLEncoder.encode(segment, "UTF-8").replace("+", "%20") }
     }
 
-    override suspend fun getFilmsByCatalog(endpointPath: String, page: Int): NguonCListResponse? {
+    override suspend fun getFilmsByCatalog(endpointPath: String, page: Int): FilmListResponse? {
         val cleanPath = endpointPath.trim('/').removePrefix("api/")
         if (cleanPath.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
@@ -165,7 +176,7 @@ class VSMOVAdapter(
     }
 
     /** `GET /api/danh-sach/phim-moi-cap-nhat?page={page}` (fixed 24 items/page per VSMOV docs). */
-    suspend fun getLatestFilms(page: Int = 1): NguonCListResponse? {
+    suspend fun getLatestFilms(page: Int = 1): FilmListResponse? {
         val safePage = page.coerceAtLeast(1)
         return getListResponseCached("$apiBaseUrl/danh-sach/phim-moi-cap-nhat?page=$safePage", LIST_CACHE_TTL_MS)
     }
@@ -175,14 +186,14 @@ class VSMOVAdapter(
         catalogSlug: String? = null,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val cleanSlug = catalogSlug?.trim('/').orEmpty()
         val path = if (cleanSlug.isEmpty()) "danh-sach" else "danh-sach/${encodePathSegment(cleanSlug)}"
         return getFilteredList(path, page, filters)
     }
 
     /** `GET /api/danh-sach/subteam?page={page}&limit={limit}` */
-    suspend fun getSubteamFilms(page: Int = 1, filters: FilterOptions? = null): NguonCListResponse? {
+    suspend fun getSubteamFilms(page: Int = 1, filters: FilterOptions? = null): FilmListResponse? {
         return getCatalogFilms("subteam", page, filters)
     }
 
@@ -196,7 +207,7 @@ class VSMOVAdapter(
         genreSlug: String,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val cleanSlug = genreSlug.trim('/')
         if (cleanSlug.isBlank()) return null
         return getFilteredList("the-loai/${encodePathSegment(cleanSlug)}", page, filters)
@@ -212,7 +223,7 @@ class VSMOVAdapter(
         countrySlug: String,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val cleanSlug = countrySlug.trim('/')
         if (cleanSlug.isBlank()) return null
         return getFilteredList("quoc-gia/${encodePathSegment(cleanSlug)}", page, filters)
@@ -228,7 +239,7 @@ class VSMOVAdapter(
         year: Int,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         if (year !in 1900..2100) return null
         return getFilteredList("nam/$year", page, filters)
     }
@@ -243,7 +254,7 @@ class VSMOVAdapter(
         code: String,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val cleanCode = code.trim()
         if (cleanCode.isBlank()) return null
         return getFilteredList("code/${encodePathSegment(cleanCode)}", page, filters)
@@ -254,7 +265,7 @@ class VSMOVAdapter(
         return fetchTaxonomyList("$apiBaseUrl/dien-vien")
     }
 
-    override suspend fun searchFilms(keyword: String, page: Int): NguonCListResponse? {
+    override suspend fun searchFilms(keyword: String, page: Int): FilmListResponse? {
         return searchFilms(keyword, page, limit = DEFAULT_PAGE_LIMIT)
     }
 
@@ -262,7 +273,7 @@ class VSMOVAdapter(
         keyword: String,
         page: Int = 1,
         limit: Int = DEFAULT_PAGE_LIMIT,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val normalized = keyword.trim().replace(WHITESPACE_REGEX, " ")
         if (normalized.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
@@ -272,7 +283,7 @@ class VSMOVAdapter(
         return getListResponseCached(url, SEARCH_CACHE_TTL_MS)
     }
 
-    override suspend fun getFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
+    override suspend fun getFilmDetail(slugOrUrl: String): FilmDetailResponse? {
         return getFilmDetailBundle(slugOrUrl)?.detailResponse
     }
 
@@ -284,7 +295,7 @@ class VSMOVAdapter(
         return parseCachedDetailBundle(entry)
     }
 
-    override fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
+    override fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse? {
         val slug = extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
         val encodedSlug = encodePathSegment(slug)
         val url = "$apiBaseUrl/phim/$encodedSlug"
@@ -366,7 +377,7 @@ class VSMOVAdapter(
         basePath: String,
         page: Int,
         filters: FilterOptions?,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val safePage = page.coerceAtLeast(1)
         val effectiveFilters = filters ?: FilterOptions(limit = DEFAULT_PAGE_LIMIT)
         val querySuffix = buildFilterQuerySuffix(
@@ -392,11 +403,11 @@ class VSMOVAdapter(
         return sb.toString()
     }
 
-    private fun parseCachedList(entry: CacheEntry?): NguonCListResponse? {
+    private fun parseCachedList(entry: CacheEntry?): FilmListResponse? {
         if (entry == null) return null
-        (entry.parsed as? NguonCListResponse)?.let { return it }
+        (entry.parsed as? FilmListResponse)?.let { return it }
         synchronized(entry) {
-            (entry.parsed as? NguonCListResponse)?.let { return it }
+            (entry.parsed as? FilmListResponse)?.let { return it }
             val raw = entry.body ?: return null
             return parseListJson(raw, imageCdnUrl)?.also {
                 entry.parsed = it
@@ -411,7 +422,7 @@ class VSMOVAdapter(
         synchronized(entry) {
             (entry.parsed as? ParsedDetailBundle)?.let { return it }
             val raw = entry.body ?: return null
-            return parseDetailBundleJson(raw, imageCdnUrl)?.also {
+            return parseDetailBundleJson(raw, imageCdnUrl, siteUrl)?.also {
                 entry.parsed = it
                 entry.body = null
             }
@@ -421,7 +432,7 @@ class VSMOVAdapter(
     private suspend fun getListResponseCached(
         url: String,
         ttlMs: Long,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         if (httpFetcher != null) {
             return parseCachedList(getJsonEntryCached(url, ttlMs))
         }
@@ -482,7 +493,7 @@ class VSMOVAdapter(
         return parseCachedList(immediateHit ?: deferred?.await())
     }
 
-    private suspend fun fetchListStreamWithSingleRetry(url: String): NguonCListResponse? {
+    private suspend fun fetchListStreamWithSingleRetry(url: String): FilmListResponse? {
         var attempt = 0
         while (attempt < MAX_ATTEMPTS) {
             attempt++
@@ -746,8 +757,16 @@ class VSMOVAdapter(
             }
         }
 
+        private fun parseAnyDouble(value: Any?): Double? {
+            return when (value) {
+                null -> null
+                is Number -> value.toDouble()
+                is String -> value.trim().toDoubleOrNull()
+                else -> value.toString().trim().toDoubleOrNull()
+            }
+        }
+
         private class StreamRawVsmovItem(
-            val id: String?,
             val slug: String,
             val name: String,
             val originName: String?,
@@ -758,8 +777,6 @@ class VSMOVAdapter(
             val quality: String?,
             val language: String?,
             val year: Any?,
-            val tmdb: NguonCTmdbInfo?,
-            val imdb: NguonCImdbInfo?,
         )
 
         private data class StreamVsmovPag(
@@ -772,7 +789,7 @@ class VSMOVAdapter(
         internal fun parseListStream(
             inputStream: InputStream,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): NguonCListResponse? {
+        ): FilmListResponse? {
             return try {
                 NguonCParser.mapper.factory.createParser(inputStream).use { p ->
                     parseListStream(p, defaultCdnUrl)
@@ -786,7 +803,7 @@ class VSMOVAdapter(
         internal fun parseListJson(
             json: String?,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): NguonCListResponse? {
+        ): FilmListResponse? {
             if (json.isNullOrBlank()) return null
             return try {
                 NguonCParser.mapper.factory.createParser(json).use { p ->
@@ -806,7 +823,7 @@ class VSMOVAdapter(
         internal fun parseListStream(
             p: JsonParser,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): NguonCListResponse? {
+        ): FilmListResponse? {
             if (p.nextToken() != JsonToken.START_OBJECT) return null
 
             var statusOk = true
@@ -870,7 +887,7 @@ class VSMOVAdapter(
             val currentPage = rawPag?.currentPage?.takeIf { it > 0 } ?: 1
 
             val paginate = if (rawPag != null) {
-                NguonCPaginate(
+                FilmPaginate(
                     currentPage = currentPage,
                     totalPage = totalPages,
                     totalItems = totalItems,
@@ -880,30 +897,27 @@ class VSMOVAdapter(
                 null
             }
 
-            val mappedItems = ArrayList<NguonCFilmItem>(rawItems.size)
+            val mappedItems = ArrayList<FilmItem>(rawItems.size)
             for (r in rawItems) {
                 val verticalPoster = resolveImageUrlString(r.rawThumbUrl, cdnBase)
                 val horizontalBackdrop = resolveImageUrlString(r.rawPosterUrl, cdnBase)
                 mappedItems.add(
-                    NguonCFilmItem(
-                        id = r.id,
-                        name = r.name,
+                    FilmItem(
                         slug = r.slug,
+                        name = r.name,
                         originalName = r.originName,
                         thumbUrl = verticalPoster ?: horizontalBackdrop,
                         posterUrl = horizontalBackdrop ?: verticalPoster,
+                        year = r.year,
+                        quality = r.quality,
                         totalEpisodes = r.inferredTotalEps,
                         currentEpisode = r.currentEpisode,
-                        quality = r.quality,
                         language = r.language,
-                        year = r.year,
-                        tmdb = r.tmdb,
-                        imdb = r.imdb,
                     )
                 )
             }
 
-            return NguonCListResponse(
+            return FilmListResponse(
                 status = "success",
                 message = message ?: msg,
                 paginate = paginate,
@@ -959,7 +973,6 @@ class VSMOVAdapter(
         }
 
         private fun parseSingleStreamVsmovItem(p: JsonParser): StreamRawVsmovItem? {
-            var id: String? = null
             var name: String? = null
             var originName: String? = null
             var slug: String? = null
@@ -972,17 +985,11 @@ class VSMOVAdapter(
             var quality: String? = null
             var lang: String? = null
             var year: Any? = null
-            var tmdbId: Int? = null
-            var tmdbType: String? = null
-            var tmdbSeason: Int? = null
-            var hasTmdbObj = false
-            var imdbId: String? = null
 
             while (p.nextToken() != JsonToken.END_OBJECT) {
                 val f = p.currentName ?: continue
                 val t = p.nextToken() ?: break
                 when (f) {
-                    "_id" -> id = NguonCParser.readTrimmedScalar(p, t)
                     "name" -> name = NguonCParser.readTrimmedScalar(p, t)
                     "origin_name" -> originName = NguonCParser.readTrimmedScalar(p, t)
                     "slug" -> slug = NguonCParser.readTrimmedScalar(p, t)
@@ -995,48 +1002,12 @@ class VSMOVAdapter(
                     "quality" -> quality = NguonCParser.readTrimmedScalar(p, t)
                     "lang" -> lang = NguonCParser.readTrimmedScalar(p, t)
                     "year" -> year = FastHttpClient.readYearOrRawScalar(p, t)
-                    "tmdb" -> {
-                        if (t == JsonToken.START_OBJECT) {
-                            hasTmdbObj = true
-                            while (p.nextToken() != JsonToken.END_OBJECT) {
-                                val tf = p.currentName ?: continue
-                                val tt = p.nextToken() ?: break
-                                when (tf) {
-                                    "id" -> tmdbId = FastHttpClient.readNullableInt(p, tt)
-                                    "type" -> tmdbType = NguonCParser.readTrimmedScalar(p, tt)
-                                    "season" -> tmdbSeason = FastHttpClient.readNullableInt(p, tt)
-                                    else -> if (tt == JsonToken.START_OBJECT || tt == JsonToken.START_ARRAY) p.skipChildren()
-                                }
-                            }
-                        } else if (t == JsonToken.START_ARRAY) {
-                            p.skipChildren()
-                        }
-                    }
-                    "imdb" -> {
-                        if (t == JsonToken.START_OBJECT) {
-                            while (p.nextToken() != JsonToken.END_OBJECT) {
-                                val inf = p.currentName ?: continue
-                                val intok = p.nextToken() ?: break
-                                if (inf == "id") {
-                                    imdbId = NguonCParser.readTrimmedScalar(p, intok)
-                                } else if (intok == JsonToken.START_OBJECT || intok == JsonToken.START_ARRAY) {
-                                    p.skipChildren()
-                                }
-                            }
-                        } else if (t == JsonToken.START_ARRAY) {
-                            p.skipChildren()
-                        }
-                    }
                     else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
                 }
             }
 
             val cleanSlug = slug ?: return null
             val cleanName = name ?: originName ?: return null
-
-            val tmdbDto = if (hasTmdbObj) VSMOVTmdbDto(id = tmdbId, type = tmdbType, season = tmdbSeason) else null
-            val tmdbInfo = mapTmdbInfo(tmdbDto, type)
-            val imdbInfo = if (imdbId != null && imdbId.startsWith("tt", ignoreCase = true)) NguonCImdbInfo(id = imdbId) else null
 
             val normalizedType = type?.lowercase(Locale.ROOT).orEmpty()
             val explicitTotalEps = NguonCParser.parsePositiveInt(episodeTotal)
@@ -1047,7 +1018,6 @@ class VSMOVAdapter(
             }
 
             return StreamRawVsmovItem(
-                id = id,
                 slug = cleanSlug,
                 name = cleanName,
                 originName = originName,
@@ -1058,19 +1028,19 @@ class VSMOVAdapter(
                 quality = quality,
                 language = lang,
                 year = year,
-                tmdb = tmdbInfo,
-                imdb = imdbInfo,
             )
         }
 
         internal fun parseDetailJson(
             json: String?,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): NguonCDetailResponse? = parseDetailBundleJson(json, defaultCdnUrl)?.detailResponse
+            siteBaseUrl: String = DEFAULT_SITE_URL,
+        ): FilmDetailResponse? = parseDetailBundleJson(json, defaultCdnUrl, siteBaseUrl)?.detailResponse
 
         internal fun parseDetailBundleJson(
             json: String?,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
+            siteBaseUrl: String = DEFAULT_SITE_URL,
         ): ParsedDetailBundle? {
             if (json.isNullOrBlank()) return null
             return try {
@@ -1090,14 +1060,16 @@ class VSMOVAdapter(
                 val mappedServers = mapServers(rawServers, subsBySourceKey)
 
                 val mappedDetail = mapToMovieDetail(rawMovie, mappedServers, cdnBase) ?: return null
+                val extra = extractExtraDetail(rawMovie, siteBaseUrl)
                 ParsedDetailBundle(
-                    detailResponse = NguonCDetailResponse(
+                    detailResponse = FilmDetailResponse(
                         status = "success",
                         message = env.message ?: env.msg,
                         movie = mappedDetail,
                     ),
                     apiSubtitlesBySourceKey = subsBySourceKey,
                     movieLevelSubtitles = movieLevelSubs,
+                    extra = extra,
                 )
             } catch (e: Exception) {
                 logError(e)
@@ -1105,10 +1077,40 @@ class VSMOVAdapter(
             }
         }
 
+        internal fun extractExtraDetail(
+            dto: VSMOVMovieDto,
+            siteBaseUrl: String = DEFAULT_SITE_URL,
+        ): VSMOVExtraDetail {
+            val tmdbId = parseAnyInt(dto.tmdb?.id)?.takeIf { it > 0 }
+            val tmdbType = resolveTmdbType(dto.tmdb?.type, dto.type)
+            val tmdbSeason = parseAnyInt(dto.tmdb?.season)?.takeIf { it > 0 }
+            val imdbId = dto.imdb?.id?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+
+            val rawVoteCount = parseAnyInt(dto.tmdb?.voteCount)
+            val rawVoteAvg = parseAnyDouble(dto.tmdb?.voteAverage)?.takeIf {
+                it in 0.1..10.0 && (rawVoteCount ?: 1) > 0
+            }
+            val trailerUrl = NguonCParser.normalizeHttpUrl(jsonNodeAsCleanString(dto.trailerUrl), siteBaseUrl)
+            val actors = cleanPeopleList(dto.actor)
+            val directors = cleanPeopleList(dto.director)
+
+            return VSMOVExtraDetail(
+                tmdbId = tmdbId,
+                tmdbType = tmdbType,
+                tmdbSeason = tmdbSeason,
+                imdbId = imdbId,
+                voteAverage = rawVoteAvg,
+                voteCount = rawVoteCount,
+                trailerUrl = trailerUrl,
+                actors = actors,
+                directors = directors,
+            )
+        }
+
         internal fun mapToFilmItem(
             dto: VSMOVMovieDto,
             cdnBaseUrl: String,
-        ): NguonCFilmItem? {
+        ): FilmItem? {
             val slug = dto.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val name = dto.name?.trim()?.takeIf { it.isNotEmpty() }
                 ?: dto.originName?.trim()?.takeIf { it.isNotEmpty() }
@@ -1120,8 +1122,6 @@ class VSMOVAdapter(
             val verticalPoster = resolveImageUrl(dto.thumbUrl, cdnBaseUrl)
             val horizontalBackdrop = resolveImageUrl(dto.posterUrl, cdnBaseUrl)
 
-            val tmdbInfo = mapTmdbInfo(dto.tmdb, dto.type)
-            val imdbInfo = mapImdbInfo(dto.imdb)
             val normalizedType = dto.type?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val explicitTotalEps = NguonCParser.parsePositiveInt(dto.episodeTotal)
             val inferredTotalEps: Any? = when {
@@ -1130,34 +1130,27 @@ class VSMOVAdapter(
                 else -> dto.episodeTotal
             }
 
-            return NguonCFilmItem(
-                id = dto.id?.toString(),
-                name = name,
+            return FilmItem(
                 slug = slug,
+                name = name,
                 originalName = dto.originName?.trim()?.takeIf { it.isNotEmpty() },
                 thumbUrl = verticalPoster ?: horizontalBackdrop,
                 posterUrl = horizontalBackdrop ?: verticalPoster,
-                created = dto.created?.time,
-                modified = dto.modified?.time,
                 description = dto.content,
-                totalEpisodes = inferredTotalEps,
-                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
+                year = dto.year,
                 time = dto.time,
                 quality = dto.quality,
+                totalEpisodes = inferredTotalEps,
+                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
                 language = dto.lang?.trim()?.takeIf { it.isNotEmpty() },
-                director = joinCleanPeople(dto.director),
-                casts = joinCleanPeople(dto.actor),
-                year = dto.year,
-                tmdb = tmdbInfo,
-                imdb = imdbInfo,
             )
         }
 
         internal fun mapToMovieDetail(
             dto: VSMOVMovieDto,
-            mappedServers: List<NguonCEpisodeServer>,
+            mappedServers: List<FilmEpisodeServer>,
             cdnBaseUrl: String,
-        ): NguonCMovieDetail? {
+        ): FilmDetail? {
             val slug = dto.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val name = dto.name?.trim()?.takeIf { it.isNotEmpty() }
                 ?: dto.originName?.trim()?.takeIf { it.isNotEmpty() }
@@ -1165,8 +1158,7 @@ class VSMOVAdapter(
 
             val verticalPoster = resolveImageUrl(dto.thumbUrl, cdnBaseUrl)
             val horizontalBackdrop = resolveImageUrl(dto.posterUrl, cdnBaseUrl)
-            val tmdbInfo = mapTmdbInfo(dto.tmdb, dto.type)
-            val imdbInfo = mapImdbInfo(dto.imdb)
+            val resolvedTmdbType = resolveTmdbType(dto.tmdb?.type, dto.type)
 
             val normalizedType = dto.type?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val explicitTotalEps = NguonCParser.parsePositiveInt(dto.episodeTotal)
@@ -1177,40 +1169,34 @@ class VSMOVAdapter(
                 else -> dto.episodeTotal
             }
 
-            val categoryMap = buildCategoryMap(
+            val formats = buildFormatNames(
                 rawType = normalizedType,
-                genres = dto.category.orEmpty(),
-                countries = dto.country.orEmpty(),
-                year = dto.year,
                 explicitTotalEps = explicitTotalEps,
                 episodeCurrent = dto.episodeCurrent,
                 maxItemsInAnyServer = maxItemsInAnyServer,
-                tmdbType = tmdbInfo?.type,
+                tmdbType = resolvedTmdbType,
             )
+            val genres = cleanDistinctLabels(dto.category.orEmpty().mapNotNull { it.name })
+            val countries = cleanDistinctLabels(dto.country.orEmpty().mapNotNull { it.name })
 
-            return NguonCMovieDetail(
-                id = dto.id?.toString(),
-                name = name,
+            return FilmDetail(
                 slug = slug,
+                name = name,
                 originalName = dto.originName?.trim()?.takeIf { it.isNotEmpty() },
                 thumbUrl = verticalPoster ?: horizontalBackdrop,
                 posterUrl = horizontalBackdrop ?: verticalPoster,
-                created = dto.created?.time,
-                modified = dto.modified?.time,
                 description = dto.content,
-                totalEpisodes = inferredTotalEps,
-                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
+                year = dto.year,
                 time = dto.time,
                 quality = dto.quality,
-                language = dto.lang?.trim()?.takeIf { it.isNotEmpty() },
-                director = joinCleanPeople(dto.director),
+                totalEpisodes = inferredTotalEps,
+                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
+                genres = genres,
+                countries = countries,
+                formats = formats,
                 casts = joinCleanPeople(dto.actor),
-                year = dto.year,
-                category = null,
-                tmdb = tmdbInfo,
-                imdb = imdbInfo,
+                director = joinCleanPeople(dto.director),
                 episodes = mappedServers,
-                parsedCategories = categoryMap,
             )
         }
 
@@ -1232,14 +1218,14 @@ class VSMOVAdapter(
         private fun mapServers(
             servers: List<VSMOVServerDto>,
             subsOut: MutableMap<String, List<VSMOVSubtitleTrackDto>>,
-        ): List<NguonCEpisodeServer> {
+        ): List<FilmEpisodeServer> {
             if (servers.isEmpty()) return emptyList()
-            val mapped = ArrayList<NguonCEpisodeServer>(servers.size)
+            val mapped = ArrayList<FilmEpisodeServer>(servers.size)
             for (srv in servers) {
                 val cleanServerName = normalizeVsmovServerName(srv.serverName)
                 val episodes = srv.serverData.orEmpty()
                 if (episodes.isEmpty()) continue
-                val items = ArrayList<NguonCEpisodeItem>(episodes.size)
+                val items = ArrayList<FilmEpisodeItem>(episodes.size)
                 for (ep in episodes) {
                     val embed = VSMOVStreamResolver.normalizeHttpCandidate(
                         jsonNodeAsCleanString(ep.linkEmbed) ?: jsonNodeAsCleanString(ep.embed)
@@ -1257,9 +1243,9 @@ class VSMOVAdapter(
                     }
 
                     items.add(
-                        NguonCEpisodeItem(
-                            name = epName,
-                            slug = epSlug,
+                        FilmEpisodeItem(
+                            episodeName = epName,
+                            episodeSlug = epSlug,
                             embed = embed,
                             m3u8 = m3u8,
                         )
@@ -1267,7 +1253,7 @@ class VSMOVAdapter(
                 }
                 if (items.isNotEmpty()) {
                     mapped.add(
-                        NguonCEpisodeServer(
+                        FilmEpisodeServer(
                             serverName = cleanServerName,
                             items = items,
                         )
@@ -1324,33 +1310,26 @@ class VSMOVAdapter(
             }
         }
 
-        private fun buildCategoryMap(
+        private fun cleanDistinctLabels(values: List<String>): List<String> {
+            if (values.isEmpty()) return emptyList()
+            val out = ArrayList<String>(values.size)
+            for (raw in values) {
+                val v = raw.trim()
+                if (v.isNotEmpty() && !out.contains(v)) {
+                    out.add(v)
+                }
+            }
+            return out
+        }
+
+        private fun buildFormatNames(
             rawType: String,
-            genres: List<VSMOVTaxonomyItem>,
-            countries: List<VSMOVTaxonomyItem>,
-            year: Any?,
             explicitTotalEps: Int?,
             episodeCurrent: String?,
             maxItemsInAnyServer: Int,
             tmdbType: String?,
-        ): Map<String, List<String>> {
-            val out = LinkedHashMap<String, List<String>>(4)
-
-            fun addGroup(groupName: String, values: List<String>) {
-                if (values.isEmpty()) return
-                val cleanValues = ArrayList<String>(values.size)
-                for (raw in values) {
-                    val v = raw.trim()
-                    if (v.isNotEmpty() && !cleanValues.contains(v)) {
-                        cleanValues.add(v)
-                    }
-                }
-                if (cleanValues.isNotEmpty()) {
-                    out[groupName] = cleanValues
-                }
-            }
-
-            val formatNames = when (rawType) {
+        ): List<String> {
+            return when (rawType) {
                 "single" -> listOf("Phim lẻ")
                 "series" -> listOf("Phim bộ")
                 "tvshows" -> listOf("TV Shows", "Phim bộ")
@@ -1370,14 +1349,6 @@ class VSMOVAdapter(
                 }
                 else -> emptyList()
             }
-
-            addGroup("Định dạng", formatNames)
-            if (genres.isNotEmpty()) addGroup("Thể loại", genres.mapNotNull { it.name })
-            if (countries.isNotEmpty()) addGroup("Quốc gia", countries.mapNotNull { it.name })
-            NguonCParser.parseYear(year)?.let { y ->
-                out["Năm"] = listOf(y.toString())
-            }
-            return out
         }
 
         private fun resolveCurrentEpisodeStatus(
@@ -1394,38 +1365,37 @@ class VSMOVAdapter(
             }
         }
 
-        private fun mapTmdbInfo(dto: VSMOVTmdbDto?, filmType: String?): NguonCTmdbInfo? {
-            if (dto == null && filmType.isNullOrBlank()) return null
-            val parsedId = parseAnyInt(dto?.id)?.takeIf { it > 0 }
-            val resolvedType = dto?.type?.trim()?.lowercase(Locale.ROOT)?.takeIf { it == "movie" || it == "tv" }
+        private fun resolveTmdbType(rawTmdbType: String?, filmType: String?): String? {
+            return rawTmdbType?.trim()?.lowercase(Locale.ROOT)?.takeIf { it == "movie" || it == "tv" }
                 ?: when (filmType?.trim()?.lowercase(Locale.ROOT)) {
                     "single" -> "movie"
                     "series", "tvshows" -> "tv"
                     else -> null
                 }
-            val parsedSeason = parseAnyInt(dto?.season)?.takeIf { it > 0 }
-            if (parsedId == null && resolvedType == null && parsedSeason == null) return null
-            return NguonCTmdbInfo(
-                id = parsedId,
-                type = resolvedType,
-                season = parsedSeason,
-            )
         }
 
-        private fun mapImdbInfo(dto: VSMOVImdbDto?): NguonCImdbInfo? {
-            val id = dto?.id?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) } ?: return null
-            return NguonCImdbInfo(id = id)
+        private fun cleanPeopleList(people: List<String>?): List<String> {
+            if (people.isNullOrEmpty()) return emptyList()
+            val out = ArrayList<String>(people.size)
+            val seen = HashSet<String>(people.size * 2)
+            for (raw in people) {
+                for (part in raw.split(',', ';')) {
+                    val clean = part.trim()
+                    if (clean.isNotEmpty() &&
+                        !clean.equals("Đang cập nhật", ignoreCase = true) &&
+                        !clean.equals("N/A", ignoreCase = true) &&
+                        !clean.equals("null", ignoreCase = true) &&
+                        seen.add(clean.lowercase(Locale.ROOT))
+                    ) {
+                        out.add(clean)
+                    }
+                }
+            }
+            return out
         }
 
         private fun joinCleanPeople(people: List<String>?): String? {
-            if (people.isNullOrEmpty()) return null
-            val cleaned = people.map { it.trim() }.filter {
-                it.isNotEmpty() &&
-                    !it.equals("Đang cập nhật", ignoreCase = true) &&
-                    !it.equals("N/A", ignoreCase = true) &&
-                    !it.equals("null", ignoreCase = true)
-            }
-            return cleaned.takeIf { it.isNotEmpty() }?.joinToString(", ")
+            return cleanPeopleList(people).takeIf { it.isNotEmpty() }?.joinToString(", ")
         }
     }
 }

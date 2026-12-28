@@ -175,7 +175,7 @@ data class VSMOVSubtitleTrackDto(
 )
 
 /**
- * Extended link payload for VSMOV playback, backwards-compatible with [com.lotusstream.NguonCLinkPayload]
+ * Extended link payload for VSMOV playback, backwards-compatible with [com.lotusstream.FilmLinkPayload]
  * while preserving per-source API subtitles (if present) and distinguishing tab-selected episode
  * clicks from movie-level play requests.
  */

@@ -15,14 +15,14 @@ import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lotusstream.FilmDetailResponse
+import com.lotusstream.FilmListResponse
+import com.lotusstream.FilmServerSource
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
-import com.lotusstream.NguonCDetailResponse
-import com.lotusstream.NguonCListResponse
 import com.lotusstream.NguonCParser
 import com.lotusstream.NguonCParser.mapDistinctSearchResponses
 import com.lotusstream.NguonCParser.toLoadResponse
-import com.lotusstream.NguonCServerSource
 import com.lotusstream.PreparedCatalogPageCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
@@ -31,7 +31,7 @@ import java.util.Locale
 
 /**
  * Contract for catalog listing, search, and film detail retrieval.
- * Normalizes source-specific schemas into shared DTOs ([NguonCListResponse] / [NguonCDetailResponse]).
+ * Normalizes source-specific schemas into shared DTOs ([FilmListResponse] / [FilmDetailResponse]).
  */
 interface FilmSourceAdapter {
     val sourceId: String
@@ -39,10 +39,10 @@ interface FilmSourceAdapter {
     val siteUrl: String
     val catalogPaths: List<Pair<String, String>>
 
-    suspend fun getFilmsByCatalog(endpointPath: String, page: Int): NguonCListResponse?
-    suspend fun searchFilms(keyword: String, page: Int): NguonCListResponse?
-    suspend fun getFilmDetail(slugOrUrl: String): NguonCDetailResponse?
-    fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse?
+    suspend fun getFilmsByCatalog(endpointPath: String, page: Int): FilmListResponse?
+    suspend fun searchFilms(keyword: String, page: Int): FilmListResponse?
+    suspend fun getFilmDetail(slugOrUrl: String): FilmDetailResponse?
+    fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse?
 
     /** Optional fire-and-forget warm-up of the next page (must share in-flight/TTL cache with normal calls). */
     fun prefetchCatalogPage(endpointPath: String, page: Int) {}
@@ -58,13 +58,13 @@ interface FilmSourceAdapter {
  * Contract for source-specific stream resolution (direct M3U8, custom HLS proxy/filtering, or embed fallback).
  */
 interface SourceStreamResolver {
-    fun canHandle(source: NguonCServerSource): Boolean
+    fun canHandle(source: FilmServerSource): Boolean
 
     suspend fun resolveAndEmit(
         providerName: String,
         movieSlug: String,
         qualityHint: String?,
-        source: NguonCServerSource,
+        source: FilmServerSource,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean
@@ -73,7 +73,7 @@ interface SourceStreamResolver {
         providerName: String,
         movieSlug: String,
         qualityHint: String?,
-        source: NguonCServerSource,
+        source: FilmServerSource,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
@@ -170,7 +170,6 @@ open class AdapterBackedProvider(
             items = response.items,
             fromSearch = false,
             catalogPath = catalogPath,
-            hintSink = enrichmentApi,
         )
         val hasNext = NguonCParser.hasNextPage(
             paginate = response.paginate,
@@ -228,7 +227,6 @@ open class AdapterBackedProvider(
         val mapped = mapDistinctSearchResponses(
             items = response.items,
             fromSearch = true,
-            hintSink = enrichmentApi,
         )
         val hasNext = NguonCParser.hasNextPage(
             paginate = response.paginate,
@@ -367,10 +365,10 @@ open class AdapterBackedProvider(
         return emittedAny
     }
 
-    private fun deduplicateSourcesPreservingPriority(sources: List<NguonCServerSource>): List<NguonCServerSource> {
+    private fun deduplicateSourcesPreservingPriority(sources: List<FilmServerSource>): List<FilmServerSource> {
         if (sources.size <= 1) return sources
         val seenKeys = HashSet<String>(sources.size * 2)
-        val unique = ArrayList<NguonCServerSource>(sources.size)
+        val unique = ArrayList<FilmServerSource>(sources.size)
         for (src in sources) {
             val m3u8Norm = src.m3u8?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val embedNorm = src.embed?.trim()?.lowercase(Locale.ROOT).orEmpty()

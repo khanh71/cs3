@@ -14,9 +14,9 @@ import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lotusstream.FilmDetailResponse
+import com.lotusstream.FilmListResponse
 import com.lotusstream.LocalHlsProxy
-import com.lotusstream.NguonCDetailResponse
-import com.lotusstream.NguonCListResponse
 import com.lotusstream.PreparedCatalogPageCache
 import com.lotusstream.adapter.FilmSourceAdapter
 import com.lotusstream.sources.khophim.KhoPhimParser.buildKhoPhimLoadResponsePrepared
@@ -193,9 +193,29 @@ class KhoPhimProvider(
         val detail = api.getMovieDetail(url) ?: return null
         val rawMovieId = detail.rawMovieId ?: detail.fallbackId ?: return null
 
-        // Run KhoPhim `/episodes` AND external TMDB/Cinemeta enrichment concurrently for BOTH movies and TV series,
-        // preparing and sorting episode specs once across the entire load() pipeline.
         val preliminaryIsSeries = KhoPhimParser.classifyDetailIsSeries(detail, emptyList())
+
+        // Fast-path for Phim lẻ: when KhoPhim's detail endpoint already provides vote_average, actors,
+        // backdrop_url, description, and duration, skip KhoPhimEnricher completely (zero TMDB/Cinemeta HTTP calls).
+        if (!preliminaryIsSeries && KhoPhimParser.hasCompleteMovieMetadata(detail)) {
+            val rawEps = api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty()
+            val preparedEpisodes = KhoPhimParser.prepareSortedEpisodes(rawEps)
+            val finalIsSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, preparedEpisodes)
+            val enrichedMeta = if (finalIsSeries) {
+                enricher.fetchEnrichedMetaPrepared(detail, preparedEpisodes, isSeries = true)
+            } else {
+                null
+            }
+            return buildKhoPhimLoadResponsePrepared(
+                detail = detail,
+                preparedEpisodes = preparedEpisodes,
+                isSeries = finalIsSeries,
+                enrichedMeta = enrichedMeta,
+            )
+        }
+
+        // Run KhoPhim `/episodes` AND external TMDB/Cinemeta enrichment concurrently,
+        // preparing and sorting episode specs once across the entire load() pipeline.
         val (preparedEpisodes, finalPair) = coroutineScope {
             val preparedEpsDeferred = async {
                 val rawEps = api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty()
@@ -263,10 +283,10 @@ class KhoPhimProvider(
         }
     }
 
-    override suspend fun getFilmsByCatalog(endpointPath: String, page: Int): NguonCListResponse? = null
-    override suspend fun searchFilms(keyword: String, page: Int): NguonCListResponse? = null
-    override suspend fun getFilmDetail(slugOrUrl: String): NguonCDetailResponse? = null
-    override fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse? = null
+    override suspend fun getFilmsByCatalog(endpointPath: String, page: Int): FilmListResponse? = null
+    override suspend fun searchFilms(keyword: String, page: Int): FilmListResponse? = null
+    override suspend fun getFilmDetail(slugOrUrl: String): FilmDetailResponse? = null
+    override fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse? = null
 
     override fun close() {
         pageCache.close()

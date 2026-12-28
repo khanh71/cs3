@@ -10,16 +10,14 @@ import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
 import com.lagradost.cloudstream3.utils.httpsify
 import com.lotusstream.FastHttpClient
 import com.lotusstream.NguonCApi
-import com.lotusstream.NguonCDetailResponse
-import com.lotusstream.NguonCEpisodeItem
-import com.lotusstream.NguonCEpisodeServer
-import com.lotusstream.NguonCFilmItem
-import com.lotusstream.NguonCImdbInfo
-import com.lotusstream.NguonCListResponse
-import com.lotusstream.NguonCMovieDetail
-import com.lotusstream.NguonCPaginate
+import com.lotusstream.FilmDetailResponse
+import com.lotusstream.FilmEpisodeItem
+import com.lotusstream.FilmEpisodeServer
+import com.lotusstream.FilmItem
+import com.lotusstream.FilmListResponse
+import com.lotusstream.FilmDetail
+import com.lotusstream.FilmPaginate
 import com.lotusstream.NguonCParser
-import com.lotusstream.NguonCTmdbInfo
 import com.lotusstream.adapter.FilmSourceAdapter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -95,6 +93,23 @@ class KKPhimAdapter(
         val limit: Int? = null,
     )
 
+    data class KKPhimExtraDetail(
+        val tmdbId: Int? = null,
+        val tmdbType: String? = null,
+        val tmdbSeason: Int? = null,
+        val imdbId: String? = null,
+        val voteAverage: Double? = null,
+        val voteCount: Int? = null,
+        val trailerUrl: String? = null,
+        val actors: List<String> = emptyList(),
+        val directors: List<String> = emptyList(),
+    )
+
+    data class ParsedDetailBundle(
+        val detailResponse: FilmDetailResponse,
+        val extra: KKPhimExtraDetail,
+    )
+
     private class CacheEntry(
         @Volatile var body: String?,
         val expiresAtMs: Long,
@@ -140,7 +155,7 @@ class KKPhimAdapter(
             .getOrElse { URLEncoder.encode(segment, "UTF-8").replace("+", "%20") }
     }
 
-    override suspend fun getFilmsByCatalog(endpointPath: String, page: Int): NguonCListResponse? {
+    override suspend fun getFilmsByCatalog(endpointPath: String, page: Int): FilmListResponse? {
         val cleanPath = endpointPath.trim('/')
         if (cleanPath.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
@@ -158,13 +173,13 @@ class KKPhimAdapter(
         typeSlug: String,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val cleanType = typeSlug.trim('/')
         val basePath = if (cleanType.isEmpty()) "v1/api/danh-sach" else "v1/api/danh-sach/$cleanType"
         return getFilteredList(basePath, page, filters)
     }
 
-    suspend fun getLatestFilms(page: Int = 1): NguonCListResponse? {
+    suspend fun getLatestFilms(page: Int = 1): FilmListResponse? {
         val safePage = page.coerceAtLeast(1)
         return getListResponseCached("$apiBaseUrl/danh-sach/phim-moi-cap-nhat-v3?page=$safePage", LIST_CACHE_TTL_MS)
     }
@@ -173,7 +188,7 @@ class KKPhimAdapter(
         genreSlug: String,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val cleanSlug = genreSlug.trim('/')
         if (cleanSlug.isBlank()) return null
         return getFilteredList("v1/api/the-loai/$cleanSlug", page, filters)
@@ -183,7 +198,7 @@ class KKPhimAdapter(
         countrySlug: String,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val cleanSlug = countrySlug.trim('/')
         if (cleanSlug.isBlank()) return null
         return getFilteredList("v1/api/quoc-gia/$cleanSlug", page, filters)
@@ -193,7 +208,7 @@ class KKPhimAdapter(
         year: Int,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         if (year !in 1900..2100) return null
         return getFilteredList("v1/api/nam/$year", page, filters)
     }
@@ -214,7 +229,7 @@ class KKPhimAdapter(
         }.getOrDefault(emptyList())
     }
 
-    override suspend fun searchFilms(keyword: String, page: Int): NguonCListResponse? {
+    override suspend fun searchFilms(keyword: String, page: Int): FilmListResponse? {
         return searchFilms(keyword, page, filters = null)
     }
 
@@ -230,7 +245,7 @@ class KKPhimAdapter(
         keyword: String,
         page: Int = 1,
         filters: FilterOptions? = null,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val normalized = keyword.trim().replace(WHITESPACE_REGEX, " ")
         if (normalized.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
@@ -241,20 +256,28 @@ class KKPhimAdapter(
         return getListResponseCached(url, SEARCH_CACHE_TTL_MS)
     }
 
-    override suspend fun getFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
+    override suspend fun getFilmDetail(slugOrUrl: String): FilmDetailResponse? {
+        return getFilmDetailBundle(slugOrUrl)?.detailResponse
+    }
+
+    suspend fun getFilmDetailBundle(slugOrUrl: String): ParsedDetailBundle? {
         val slug = extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
         val encodedSlug = encodePathSegment(slug)
         val primaryUrl = "$apiBaseUrl/phim/$encodedSlug"
         val primaryEntry = getJsonEntryCached(primaryUrl, DETAIL_CACHE_TTL_MS)
-        parseCachedDetail(primaryEntry)?.let { return it }
+        parseCachedDetailBundle(primaryEntry)?.let { return it }
 
         // Fallback to v1 detail endpoint if primary endpoint returned empty/unmatched envelope
         val fallbackUrl = "$apiBaseUrl/v1/api/phim/$encodedSlug"
         val fallbackEntry = getJsonEntryCached(fallbackUrl, DETAIL_CACHE_TTL_MS)
-        return parseCachedDetail(fallbackEntry)
+        return parseCachedDetailBundle(fallbackEntry)
     }
 
-    override fun getCachedFilmDetail(slugOrUrl: String): NguonCDetailResponse? {
+    override fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse? {
+        return getCachedFilmDetailBundle(slugOrUrl)?.detailResponse
+    }
+
+    fun getCachedFilmDetailBundle(slugOrUrl: String): ParsedDetailBundle? {
         val slug = extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
         val encodedSlug = encodePathSegment(slug)
         val primaryUrl = "$apiBaseUrl/phim/$encodedSlug"
@@ -274,7 +297,7 @@ class KKPhimAdapter(
                 null
             }
         } ?: return null
-        return parseCachedDetail(cachedEntry)
+        return parseCachedDetailBundle(cachedEntry)
     }
 
     fun clearCache() {
@@ -314,7 +337,7 @@ class KKPhimAdapter(
         basePath: String,
         page: Int,
         filters: FilterOptions?,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         val safePage = page.coerceAtLeast(1)
         val querySuffix = buildFilterQuerySuffix(filters)
         val url = "$apiBaseUrl/${basePath.trim('/')}?page=$safePage$querySuffix"
@@ -338,11 +361,11 @@ class KKPhimAdapter(
         return sb.toString()
     }
 
-    private fun parseCachedList(entry: CacheEntry?): NguonCListResponse? {
+    private fun parseCachedList(entry: CacheEntry?): FilmListResponse? {
         if (entry == null) return null
-        (entry.parsed as? NguonCListResponse)?.let { return it }
+        (entry.parsed as? FilmListResponse)?.let { return it }
         synchronized(entry) {
-            (entry.parsed as? NguonCListResponse)?.let { return it }
+            (entry.parsed as? FilmListResponse)?.let { return it }
             val raw = entry.body ?: return null
             return parseListJson(raw, imageCdnUrl)?.also {
                 entry.parsed = it
@@ -351,13 +374,13 @@ class KKPhimAdapter(
         }
     }
 
-    private fun parseCachedDetail(entry: CacheEntry?): NguonCDetailResponse? {
+    private fun parseCachedDetailBundle(entry: CacheEntry?): ParsedDetailBundle? {
         if (entry == null) return null
-        (entry.parsed as? NguonCDetailResponse)?.let { return it }
+        (entry.parsed as? ParsedDetailBundle)?.let { return it }
         synchronized(entry) {
-            (entry.parsed as? NguonCDetailResponse)?.let { return it }
+            (entry.parsed as? ParsedDetailBundle)?.let { return it }
             val raw = entry.body ?: return null
-            return parseDetailJson(raw, imageCdnUrl)?.also {
+            return parseDetailBundleJson(raw, imageCdnUrl, siteUrl)?.also {
                 entry.parsed = it
                 entry.body = null // Release raw JSON string once parsed to cut heap usage
             }
@@ -367,7 +390,7 @@ class KKPhimAdapter(
     private suspend fun getListResponseCached(
         url: String,
         ttlMs: Long,
-    ): NguonCListResponse? {
+    ): FilmListResponse? {
         if (httpFetcher != null) {
             return parseCachedList(getJsonEntryCached(url, ttlMs))
         }
@@ -428,7 +451,7 @@ class KKPhimAdapter(
         return parseCachedList(immediateHit ?: deferred?.await())
     }
 
-    private suspend fun fetchListStreamWithSingleRetry(url: String): NguonCListResponse? {
+    private suspend fun fetchListStreamWithSingleRetry(url: String): FilmListResponse? {
         var attempt = 0
         while (attempt < MAX_ATTEMPTS) {
             attempt++
@@ -704,7 +727,6 @@ class KKPhimAdapter(
         }
 
         private class StreamRawKKItem(
-            val id: String?,
             val slug: String,
             val name: String,
             val resolvedOriginName: String?,
@@ -715,14 +737,12 @@ class KKPhimAdapter(
             val quality: String?,
             val language: String?,
             val year: Any?,
-            val tmdb: NguonCTmdbInfo?,
-            val imdb: NguonCImdbInfo?,
         )
 
         internal fun parseListStream(
             inputStream: InputStream,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): NguonCListResponse? {
+        ): FilmListResponse? {
             return try {
                 NguonCParser.mapper.factory.createParser(inputStream).use { p ->
                     parseListStream(p, defaultCdnUrl)
@@ -736,7 +756,7 @@ class KKPhimAdapter(
         internal fun parseListJson(
             json: String?,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): NguonCListResponse? {
+        ): FilmListResponse? {
             if (json.isNullOrBlank()) return null
             return try {
                 NguonCParser.mapper.factory.createParser(json).use { p ->
@@ -756,7 +776,7 @@ class KKPhimAdapter(
         internal fun parseListStream(
             p: JsonParser,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): NguonCListResponse? {
+        ): FilmListResponse? {
             if (p.nextToken() != JsonToken.START_OBJECT) return null
 
             var statusOk = true
@@ -831,7 +851,7 @@ class KKPhimAdapter(
                 }
 
             val paginate = if (rawPag != null) {
-                NguonCPaginate(
+                FilmPaginate(
                     currentPage = rawPag.currentPage?.takeIf { it > 0 } ?: 1,
                     totalPage = totalPages,
                     totalItems = totalItems,
@@ -841,30 +861,27 @@ class KKPhimAdapter(
                 null
             }
 
-            val mappedItems = ArrayList<NguonCFilmItem>(rawItems.size)
+            val mappedItems = ArrayList<FilmItem>(rawItems.size)
             for (r in rawItems) {
                 val verticalPoster = resolveImageUrl(r.rawPosterUrl, cdnBase)
                 val horizontalBackdrop = resolveImageUrl(r.rawThumbUrl, cdnBase)
                 mappedItems.add(
-                    NguonCFilmItem(
-                        id = r.id,
-                        name = r.name,
+                    FilmItem(
                         slug = r.slug,
+                        name = r.name,
                         originalName = r.resolvedOriginName,
                         thumbUrl = verticalPoster ?: horizontalBackdrop,
                         posterUrl = horizontalBackdrop ?: verticalPoster,
+                        year = r.year,
+                        quality = r.quality,
                         totalEpisodes = r.inferredTotalEps,
                         currentEpisode = r.currentEpisode,
-                        quality = r.quality,
                         language = r.language,
-                        year = r.year,
-                        tmdb = r.tmdb,
-                        imdb = r.imdb,
                     )
                 )
             }
 
-            return NguonCListResponse(
+            return FilmListResponse(
                 status = "success",
                 message = message ?: msg,
                 paginate = paginate,
@@ -920,7 +937,6 @@ class KKPhimAdapter(
         }
 
         private fun parseSingleStreamKKItem(p: JsonParser): StreamRawKKItem? {
-            var id: String? = null
             var name: String? = null
             var slug: String? = null
             var originName: String? = null
@@ -934,18 +950,13 @@ class KKPhimAdapter(
             var quality: String? = null
             var lang: String? = null
             var year: Any? = null
-            var tmdbId: String? = null
             var tmdbType: String? = null
-            var tmdbSeason: Int? = null
-            var hasTmdbObj = false
-            var imdbId: String? = null
             var lastEpServers: ArrayList<String>? = null
 
             while (p.nextToken() != JsonToken.END_OBJECT) {
                 val f = p.currentName ?: continue
                 val t = p.nextToken() ?: break
                 when (f) {
-                    "_id" -> id = NguonCParser.readTrimmedScalar(p, t)
                     "name" -> name = NguonCParser.readTrimmedScalar(p, t)
                     "slug" -> slug = NguonCParser.readTrimmedScalar(p, t)
                     "origin_name" -> originName = NguonCParser.readTrimmedScalar(p, t)
@@ -974,29 +985,12 @@ class KKPhimAdapter(
                     "year" -> year = FastHttpClient.readYearOrRawScalar(p, t)
                     "tmdb" -> {
                         if (t == JsonToken.START_OBJECT) {
-                            hasTmdbObj = true
                             while (p.nextToken() != JsonToken.END_OBJECT) {
                                 val tf = p.currentName ?: continue
                                 val tt = p.nextToken() ?: break
-                                when (tf) {
-                                    "id" -> tmdbId = NguonCParser.readTrimmedScalar(p, tt)
-                                    "type" -> tmdbType = NguonCParser.readTrimmedScalar(p, tt)
-                                    "season" -> tmdbSeason = FastHttpClient.readNullableInt(p, tt)
-                                    else -> if (tt == JsonToken.START_OBJECT || tt == JsonToken.START_ARRAY) p.skipChildren()
-                                }
-                            }
-                        } else if (t == JsonToken.START_ARRAY) {
-                            p.skipChildren()
-                        }
-                    }
-                    "imdb" -> {
-                        if (t == JsonToken.START_OBJECT) {
-                            while (p.nextToken() != JsonToken.END_OBJECT) {
-                                val inf = p.currentName ?: continue
-                                val intok = p.nextToken() ?: break
-                                if (inf == "id") {
-                                    imdbId = NguonCParser.readTrimmedScalar(p, intok)
-                                } else if (intok == JsonToken.START_OBJECT || intok == JsonToken.START_ARRAY) {
+                                if (tf == "type") {
+                                    tmdbType = NguonCParser.readTrimmedScalar(p, tt)
+                                } else if (tt == JsonToken.START_OBJECT || tt == JsonToken.START_ARRAY) {
                                     p.skipChildren()
                                 }
                             }
@@ -1038,10 +1032,7 @@ class KKPhimAdapter(
             val cleanSlug = slug ?: return null
             val cleanName = name ?: originName ?: return null
 
-            val tmdbDto = if (hasTmdbObj) KKPhimTmdbDto(id = tmdbId, type = tmdbType, season = tmdbSeason) else null
-            val tmdbInfo = mapTmdbInfo(tmdbDto, type)
-            val imdbInfo = if (imdbId != null && imdbId.startsWith("tt", ignoreCase = true)) NguonCImdbInfo(id = imdbId) else null
-
+            val resolvedTmdbType = resolveTmdbType(tmdbType, type)
             val normalizedType = type?.lowercase(Locale.ROOT).orEmpty()
             val explicitTotalEps = NguonCParser.parsePositiveInt(episodeTotal)
             val inferredTotalEps: Any? = when {
@@ -1049,7 +1040,7 @@ class KKPhimAdapter(
                 normalizedType == "single" -> 1
                 normalizedType == "hoathinh" &&
                     episodeCurrent?.equals("Full", ignoreCase = true) == true &&
-                    tmdbInfo?.type != "tv" -> 1
+                    resolvedTmdbType != "tv" -> 1
                 else -> episodeTotal
             }
 
@@ -1058,7 +1049,6 @@ class KKPhimAdapter(
                 ?: altNames?.firstOrNull { !it.equals(cleanName, ignoreCase = true) }
 
             return StreamRawKKItem(
-                id = id,
                 slug = cleanSlug,
                 name = cleanName,
                 resolvedOriginName = resolvedOriginName,
@@ -1069,15 +1059,20 @@ class KKPhimAdapter(
                 quality = quality,
                 language = languageLabel,
                 year = year,
-                tmdb = tmdbInfo,
-                imdb = imdbInfo,
             )
         }
 
         internal fun parseDetailJson(
             json: String?,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): NguonCDetailResponse? {
+            siteBaseUrl: String = DEFAULT_SITE_URL,
+        ): FilmDetailResponse? = parseDetailBundleJson(json, defaultCdnUrl, siteBaseUrl)?.detailResponse
+
+        internal fun parseDetailBundleJson(
+            json: String?,
+            defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
+            siteBaseUrl: String = DEFAULT_SITE_URL,
+        ): ParsedDetailBundle? {
             if (json.isNullOrBlank()) return null
             return try {
                 val env = NguonCParser.mapper.readValue<KKPhimDetailEnvelope>(json)
@@ -1092,10 +1087,14 @@ class KKPhimAdapter(
                     ?: rawMovie.episodes.orEmpty()
 
                 val mappedDetail = mapToMovieDetail(rawMovie, rawServers, cdnBase) ?: return null
-                NguonCDetailResponse(
-                    status = "success",
-                    message = env.message ?: env.msg,
-                    movie = mappedDetail,
+                val extra = extractExtraDetail(rawMovie, siteBaseUrl)
+                ParsedDetailBundle(
+                    detailResponse = FilmDetailResponse(
+                        status = "success",
+                        message = env.message ?: env.msg,
+                        movie = mappedDetail,
+                    ),
+                    extra = extra,
                 )
             } catch (e: Exception) {
                 logError(e)
@@ -1103,10 +1102,45 @@ class KKPhimAdapter(
             }
         }
 
+        internal fun extractExtraDetail(
+            dto: KKPhimMovieDto,
+            siteBaseUrl: String = DEFAULT_SITE_URL,
+        ): KKPhimExtraDetail {
+            val tmdbId = dto.tmdb?.id?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+            val tmdbType = resolveTmdbType(dto.tmdb?.type, dto.type)
+            val tmdbSeason = dto.tmdb?.season?.takeIf { it > 0 }
+            val imdbId = dto.imdb?.id?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+
+            val tmdbVoteAvg = dto.tmdb?.voteAverage?.takeIf {
+                it in 0.1..10.0 && (dto.tmdb.voteCount ?: 1) > 0
+            }
+            val imdbVoteAvg = dto.imdb?.voteAverage?.takeIf {
+                it in 0.1..10.0 && (dto.imdb.voteCount ?: 1) > 0
+            }
+            val resolvedVoteAvg = tmdbVoteAvg ?: imdbVoteAvg
+            val resolvedVoteCount = if (tmdbVoteAvg != null) dto.tmdb.voteCount else dto.imdb?.voteCount
+
+            val trailerUrl = NguonCParser.normalizeHttpUrl(dto.trailerUrl, siteBaseUrl)
+            val actors = cleanPeopleList(dto.actor)
+            val directors = cleanPeopleList(dto.director)
+
+            return KKPhimExtraDetail(
+                tmdbId = tmdbId,
+                tmdbType = tmdbType,
+                tmdbSeason = tmdbSeason,
+                imdbId = imdbId,
+                voteAverage = resolvedVoteAvg,
+                voteCount = resolvedVoteCount,
+                trailerUrl = trailerUrl,
+                actors = actors,
+                directors = directors,
+            )
+        }
+
         internal fun mapToFilmItem(
             dto: KKPhimMovieDto,
             cdnBaseUrl: String,
-        ): NguonCFilmItem? {
+        ): FilmItem? {
             val slug = dto.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val name = dto.name?.trim()?.takeIf { it.isNotEmpty() }
                 ?: dto.originName?.trim()?.takeIf { it.isNotEmpty() }
@@ -1118,8 +1152,7 @@ class KKPhimAdapter(
             val verticalPoster = resolveImageUrl(dto.posterUrl, cdnBaseUrl)
             val horizontalBackdrop = resolveImageUrl(dto.thumbUrl, cdnBaseUrl)
 
-            val tmdbInfo = mapTmdbInfo(dto.tmdb, dto.type)
-            val imdbInfo = mapImdbInfo(dto.imdb)
+            val resolvedTmdbType = resolveTmdbType(dto.tmdb?.type, dto.type)
             val normalizedType = dto.type?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val explicitTotalEps = NguonCParser.parsePositiveInt(dto.episodeTotal)
             val inferredTotalEps: Any? = when {
@@ -1127,7 +1160,7 @@ class KKPhimAdapter(
                 normalizedType == "single" -> 1
                 normalizedType == "hoathinh" &&
                     dto.episodeCurrent?.trim()?.equals("Full", ignoreCase = true) == true &&
-                    tmdbInfo?.type != "tv" -> 1
+                    resolvedTmdbType != "tv" -> 1
                 else -> dto.episodeTotal
             }
 
@@ -1143,26 +1176,19 @@ class KKPhimAdapter(
                     .map { it.trim() }
                     .firstOrNull { it.isNotEmpty() && !it.equals(name, ignoreCase = true) }
 
-            return NguonCFilmItem(
-                id = dto.id,
-                name = name,
+            return FilmItem(
                 slug = slug,
+                name = name,
                 originalName = resolvedOriginName,
                 thumbUrl = verticalPoster ?: horizontalBackdrop,
                 posterUrl = horizontalBackdrop ?: verticalPoster,
-                created = dto.created?.time,
-                modified = dto.modified?.time,
                 description = dto.content,
-                totalEpisodes = inferredTotalEps,
-                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
+                year = dto.year,
                 time = dto.time,
                 quality = dto.quality,
+                totalEpisodes = inferredTotalEps,
+                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
                 language = languageLabel,
-                director = joinCleanPeople(dto.director),
-                casts = joinCleanPeople(dto.actor),
-                year = dto.year,
-                tmdb = tmdbInfo,
-                imdb = imdbInfo,
             )
         }
 
@@ -1170,7 +1196,7 @@ class KKPhimAdapter(
             dto: KKPhimMovieDto,
             servers: List<KKPhimServerDto>,
             cdnBaseUrl: String,
-        ): NguonCMovieDetail? {
+        ): FilmDetail? {
             val slug = dto.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val name = dto.name?.trim()?.takeIf { it.isNotEmpty() }
                 ?: dto.originName?.trim()?.takeIf { it.isNotEmpty() }
@@ -1179,8 +1205,7 @@ class KKPhimAdapter(
             val verticalPoster = resolveImageUrl(dto.posterUrl, cdnBaseUrl)
             val horizontalBackdrop = resolveImageUrl(dto.thumbUrl, cdnBaseUrl)
             val mappedServers = mapServers(servers)
-            val tmdbInfo = mapTmdbInfo(dto.tmdb, dto.type)
-            val imdbInfo = mapImdbInfo(dto.imdb)
+            val resolvedTmdbType = resolveTmdbType(dto.tmdb?.type, dto.type)
 
             val normalizedType = dto.type?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val explicitTotalEps = NguonCParser.parsePositiveInt(dto.episodeTotal)
@@ -1191,45 +1216,39 @@ class KKPhimAdapter(
                 else -> dto.episodeTotal
             }
 
-            val categoryMap = buildCategoryMap(
+            val formats = buildFormatNames(
                 rawType = normalizedType,
-                genres = dto.category.orEmpty(),
-                countries = dto.country.orEmpty(),
-                year = dto.year,
                 explicitTotalEps = explicitTotalEps,
                 episodeCurrent = dto.episodeCurrent,
                 maxItemsInAnyServer = maxItemsInAnyServer,
-                tmdbType = tmdbInfo?.type,
+                tmdbType = resolvedTmdbType,
             )
+            val genres = cleanDistinctLabels(dto.category.orEmpty().mapNotNull { it.name })
+            val countries = cleanDistinctLabels(dto.country.orEmpty().mapNotNull { it.name })
 
             val resolvedOriginName = dto.originName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: dto.alternativeNames.orEmpty()
                     .map { it.trim() }
                     .firstOrNull { it.isNotEmpty() && !it.equals(name, ignoreCase = true) }
 
-            return NguonCMovieDetail(
-                id = dto.id,
-                name = name,
+            return FilmDetail(
                 slug = slug,
+                name = name,
                 originalName = resolvedOriginName,
                 thumbUrl = verticalPoster ?: horizontalBackdrop,
                 posterUrl = horizontalBackdrop ?: verticalPoster,
-                created = dto.created?.time,
-                modified = dto.modified?.time,
                 description = dto.content,
-                totalEpisodes = inferredTotalEps,
-                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
+                year = dto.year,
                 time = dto.time,
                 quality = dto.quality,
-                language = dto.lang,
-                director = joinCleanPeople(dto.director),
+                totalEpisodes = inferredTotalEps,
+                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
+                genres = genres,
+                countries = countries,
+                formats = formats,
                 casts = joinCleanPeople(dto.actor),
-                year = dto.year,
-                category = null,
-                tmdb = tmdbInfo,
-                imdb = imdbInfo,
+                director = joinCleanPeople(dto.director),
                 episodes = mappedServers,
-                parsedCategories = categoryMap,
             )
         }
 
@@ -1258,21 +1277,21 @@ class KKPhimAdapter(
             return cleaned
         }
 
-        private fun mapServers(servers: List<KKPhimServerDto>): List<NguonCEpisodeServer> {
+        private fun mapServers(servers: List<KKPhimServerDto>): List<FilmEpisodeServer> {
             if (servers.isEmpty()) return emptyList()
-            val mapped = ArrayList<NguonCEpisodeServer>(servers.size)
+            val mapped = ArrayList<FilmEpisodeServer>(servers.size)
             for (srv in servers) {
                 val episodes = srv.serverData.orEmpty()
                 if (episodes.isEmpty()) continue
-                val items = ArrayList<NguonCEpisodeItem>(episodes.size)
+                val items = ArrayList<FilmEpisodeItem>(episodes.size)
                 for (ep in episodes) {
                     val m3u8 = normalizePlaybackUrl(ep.linkM3u8)
                     val embed = normalizePlaybackUrl(ep.linkEmbed)
                     if (m3u8 == null && embed == null) continue
                     items.add(
-                        NguonCEpisodeItem(
-                            name = ep.name?.trim(),
-                            slug = ep.slug?.trim(),
+                        FilmEpisodeItem(
+                            episodeName = ep.name?.trim(),
+                            episodeSlug = ep.slug?.trim(),
                             embed = embed,
                             m3u8 = m3u8,
                         )
@@ -1280,7 +1299,7 @@ class KKPhimAdapter(
                 }
                 if (items.isNotEmpty()) {
                     mapped.add(
-                        NguonCEpisodeServer(
+                        FilmEpisodeServer(
                             serverName = normalizeKKPhimServerName(srv.serverName, srv.isAi),
                             items = items,
                         )
@@ -1290,33 +1309,26 @@ class KKPhimAdapter(
             return mapped
         }
 
-        private fun buildCategoryMap(
+        private fun cleanDistinctLabels(values: List<String>): List<String> {
+            if (values.isEmpty()) return emptyList()
+            val out = ArrayList<String>(values.size)
+            for (raw in values) {
+                val v = raw.trim()
+                if (v.isNotEmpty() && !out.contains(v)) {
+                    out.add(v)
+                }
+            }
+            return out
+        }
+
+        private fun buildFormatNames(
             rawType: String,
-            genres: List<KKPhimTaxonomyItem>,
-            countries: List<KKPhimTaxonomyItem>,
-            year: Any?,
             explicitTotalEps: Int?,
             episodeCurrent: String?,
             maxItemsInAnyServer: Int,
             tmdbType: String?,
-        ): Map<String, List<String>> {
-            val out = LinkedHashMap<String, List<String>>(4)
-
-            fun addGroup(groupName: String, values: List<String>) {
-                if (values.isEmpty()) return
-                val cleanValues = ArrayList<String>(values.size)
-                for (raw in values) {
-                    val v = raw.trim()
-                    if (v.isNotEmpty() && !cleanValues.contains(v)) {
-                        cleanValues.add(v)
-                    }
-                }
-                if (cleanValues.isNotEmpty()) {
-                    out[groupName] = cleanValues
-                }
-            }
-
-            val formatNames = when (rawType) {
+        ): List<String> {
+            return when (rawType) {
                 "single" -> listOf("Phim lẻ")
                 "series" -> listOf("Phim bộ")
                 "tvshows" -> listOf("TV Shows", "Phim bộ")
@@ -1336,15 +1348,6 @@ class KKPhimAdapter(
                 }
                 else -> emptyList()
             }
-
-            addGroup("Định dạng", formatNames)
-            if (genres.isNotEmpty()) addGroup("Thể loại", genres.mapNotNull { it.name })
-            if (countries.isNotEmpty()) addGroup("Quốc gia", countries.mapNotNull { it.name })
-            NguonCParser.parseYear(year)?.let { y ->
-                out["Năm"] = listOf(y.toString())
-            }
-
-            return out
         }
 
         private fun resolveCurrentEpisodeStatus(
@@ -1360,37 +1363,37 @@ class KKPhimAdapter(
             }
         }
 
-        private fun mapTmdbInfo(dto: KKPhimTmdbDto?, filmType: String?): NguonCTmdbInfo? {
-            if (dto == null && filmType.isNullOrBlank()) return null
-            val parsedId = dto?.id?.trim()?.toIntOrNull()?.takeIf { it > 0 }
-            val resolvedType = dto?.type?.trim()?.lowercase(Locale.ROOT)?.takeIf { it == "movie" || it == "tv" }
+        private fun resolveTmdbType(rawTmdbType: String?, filmType: String?): String? {
+            return rawTmdbType?.trim()?.lowercase(Locale.ROOT)?.takeIf { it == "movie" || it == "tv" }
                 ?: when (filmType?.trim()?.lowercase(Locale.ROOT)) {
                     "single" -> "movie"
                     "series", "tvshows" -> "tv"
                     else -> null
                 }
-            if (parsedId == null && resolvedType == null && dto?.season == null) return null
-            return NguonCTmdbInfo(
-                id = parsedId,
-                type = resolvedType,
-                season = dto?.season?.takeIf { it > 0 },
-            )
         }
 
-        private fun mapImdbInfo(dto: KKPhimImdbDto?): NguonCImdbInfo? {
-            val id = dto?.id?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) } ?: return null
-            return NguonCImdbInfo(id = id)
+        private fun cleanPeopleList(people: List<String>?): List<String> {
+            if (people.isNullOrEmpty()) return emptyList()
+            val out = ArrayList<String>(people.size)
+            val seen = HashSet<String>(people.size * 2)
+            for (raw in people) {
+                for (part in raw.split(',', ';')) {
+                    val clean = part.trim()
+                    if (clean.isNotEmpty() &&
+                        !clean.equals("Đang cập nhật", ignoreCase = true) &&
+                        !clean.equals("N/A", ignoreCase = true) &&
+                        !clean.equals("null", ignoreCase = true) &&
+                        seen.add(clean.lowercase(Locale.ROOT))
+                    ) {
+                        out.add(clean)
+                    }
+                }
+            }
+            return out
         }
 
         private fun joinCleanPeople(people: List<String>?): String? {
-            if (people.isNullOrEmpty()) return null
-            val cleaned = people.map { it.trim() }.filter {
-                it.isNotEmpty() &&
-                    !it.equals("Đang cập nhật", ignoreCase = true) &&
-                    !it.equals("N/A", ignoreCase = true) &&
-                    !it.equals("null", ignoreCase = true)
-            }
-            return cleaned.takeIf { it.isNotEmpty() }?.joinToString(", ")
+            return cleanPeopleList(people).takeIf { it.isNotEmpty() }?.joinToString(", ")
         }
     }
 }

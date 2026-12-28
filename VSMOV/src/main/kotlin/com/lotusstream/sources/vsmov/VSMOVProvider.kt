@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTMDbId
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.SearchResponse
@@ -27,12 +28,11 @@ import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lotusstream.FilmDetail
+import com.lotusstream.FilmItem
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
-import com.lotusstream.NguonCFilmItem
-import com.lotusstream.NguonCMovieDetail
 import com.lotusstream.NguonCParser
-import com.lotusstream.NguonCServerSource
 import com.lotusstream.PreparedCatalogPageCache
 import com.lotusstream.adapter.AdapterBackedProvider
 import kotlinx.coroutines.CancellationException
@@ -114,7 +114,6 @@ class VSMOVProvider(
             items = response.items,
             fromSearch = false,
             catalogPath = catalogPath,
-            hintSink = enrichmentApi,
         )
         val hasNext = NguonCParser.hasNextPage(
             paginate = response.paginate,
@@ -168,7 +167,6 @@ class VSMOVProvider(
         val mapped = mapVsmovSearchResponses(
             items = response.items,
             fromSearch = true,
-            hintSink = enrichmentApi,
         )
         val hasNext = NguonCParser.hasNextPage(
             paginate = response.paginate,
@@ -179,16 +177,41 @@ class VSMOVProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        enrichmentApi.prewarmExternalMetaBySlug(
-            url,
-            sourceSiteUrl = vsmovAdapter.siteUrl,
-            sourceApiBaseUrl = vsmovAdapter.apiBaseUrl,
-        )
         val bundle = vsmovAdapter.getFilmDetailBundle(url) ?: return null
         val detail = bundle.detailResponse.movie ?: return null
-        val preparsed = NguonCParser.preparseDetail(detail)
-        val externalMeta = enrichmentApi.fetchExternalMeta(detail, preparsed.isSeries, preparsed)
-        return buildVsmovLoadResponse(detail, bundle, externalMeta, preparsed)
+        val extra = bundle.extra
+        val preparsed = NguonCParser.preparseDetail(detail, tmdbTypeHint = extra.tmdbType)
+
+        val apiScore = extra.voteAverage?.takeIf {
+            it in 0.1..10.0 && (extra.voteCount == null || extra.voteCount > 0)
+        }
+        val hasDescription = NguonCParser.cleanHtmlDescription(detail.description) != null
+        val hasActors = extra.actors.isNotEmpty()
+        val hasImages = !detail.thumbUrl.isNullOrBlank() || !detail.posterUrl.isNullOrBlank()
+
+        val skipExternalEnrichment = !preparsed.isSeries &&
+            apiScore != null &&
+            hasDescription &&
+            hasActors &&
+            hasImages
+
+        val externalMeta = if (skipExternalEnrichment) {
+            null
+        } else {
+            enrichmentApi.fetchExternalMeta(
+                detail = detail,
+                isSeries = preparsed.isSeries,
+                preparsed = preparsed,
+                externalRefs = NguonCParser.SourceExternalRefs(
+                    tmdbId = extra.tmdbId,
+                    tmdbType = extra.tmdbType,
+                    tmdbSeason = extra.tmdbSeason,
+                    imdbId = extra.imdbId,
+                    knownScoreOutOf10 = apiScore,
+                ),
+            )
+        }
+        return buildVsmovLoadResponse(detail, bundle, externalMeta, preparsed, apiScore)
     }
 
     override suspend fun loadLinks(
@@ -299,10 +322,9 @@ class VSMOVProvider(
     }
 
     private fun mapVsmovSearchResponses(
-        items: List<NguonCFilmItem>?,
+        items: List<FilmItem>?,
         fromSearch: Boolean,
         catalogPath: String? = null,
-        hintSink: NguonCApi? = null,
     ): List<SearchResponse> {
         if (items.isNullOrEmpty()) return emptyList()
         val mainUrlClean = mainUrl.trimEnd('/')
@@ -312,7 +334,6 @@ class VSMOVProvider(
         val catalogIsSeriesForParser = catalogIsSeries || catalogPath?.contains("tv-shows", ignoreCase = true) == true
         val seenSlugs = HashSet<String>(items.size * 2)
         val result = ArrayList<SearchResponse>(items.size)
-        val collectedHints = if (hintSink != null) ArrayList<Pair<String, NguonCApi.FilmDetailHint>>(items.size) else null
         var proxyPort = -1
 
         for (item in items) {
@@ -335,9 +356,7 @@ class VSMOVProvider(
             val itemUrl = "$mainUrlClean/phim/$slug"
             val verticalPoster = NguonCParser.resolveVerticalPoster(
                 item.thumbUrl,
-                item.thumbUrlWebp,
                 item.posterUrl,
-                item.posterUrlWebp,
                 baseUrl = mainUrlClean,
             )
             val parsedYear = NguonCParser.parseYear(item.year)
@@ -350,22 +369,6 @@ class VSMOVProvider(
                 catalogIsSeries = catalogIsSeriesForParser,
             )
             val isSeries = parserIsSeries || (!catalogIsMovie && catalogIsSeries)
-
-            if (collectedHints != null) {
-                val tmdbId = item.tmdb?.id?.takeIf { it > 0 }
-                val imdbId = item.imdb?.id?.trim()?.takeIf { NguonCParser.isValidImdbIdFast(it) }
-                if (tmdbId != null || imdbId != null) {
-                    collectedHints.add(
-                        slugLower to NguonCApi.FilmDetailHint(
-                            tmdbId = tmdbId,
-                            tmdbType = item.tmdb?.type?.trim()?.lowercase(Locale.ROOT),
-                            tmdbSeason = item.tmdb?.season?.takeIf { it > 0 },
-                            imdbId = imdbId,
-                            likelyIsSeries = parserIsSeries,
-                        )
-                    )
-                }
-            }
 
             // Only render server/trailer badge overlay when list item genuinely includes language or episode status;
             // lazily start LocalHlsProxy ONLY if at least one card actually needs a rendered badge!
@@ -410,70 +413,50 @@ class VSMOVProvider(
             result.add(card)
         }
 
-        if (hintSink != null && !collectedHints.isNullOrEmpty()) {
-            hintSink.recordPrecomputedHints(collectedHints)
-        }
         return result
     }
 
     private suspend fun buildVsmovLoadResponse(
-        detail: NguonCMovieDetail,
+        detail: FilmDetail,
         bundle: VSMOVAdapter.ParsedDetailBundle,
-        externalMeta: NguonCParser.ExternalMeta,
+        externalMeta: NguonCParser.ExternalMeta?,
         state: NguonCParser.PreparsedDetail,
+        apiScoreOutOf10: Double? = null,
     ): LoadResponse? {
         val slug = detail.slug?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val title = NguonCParser.formatDetailTitle(detail.name, detail.originalName) ?: return null
         val canonicalUrl = fixUrlNull("/phim/$slug") ?: "$mainUrl/phim/$slug"
+        val extra = bundle.extra
 
         val verticalPoster = NguonCParser.resolveVerticalPoster(
             detail.thumbUrl,
-            detail.thumbUrlWebp,
             detail.posterUrl,
-            detail.posterUrlWebp,
             baseUrl = mainUrl,
         )
         val horizontalBackdrop = NguonCParser.resolveHorizontalBackdrop(
             detail.posterUrl,
-            detail.posterUrlWebp,
             detail.thumbUrl,
-            detail.thumbUrlWebp,
             baseUrl = mainUrl,
         )
 
         val yearValue = NguonCParser.parseYear(detail.year)
-            ?: state.categoryYears.firstNotNullOfOrNull { NguonCParser.parseYear(it) }
-
-        val isAnime = state.genres.any {
-            val l = it.lowercase(Locale.ROOT)
-            l.contains("hoạt hình") || l.contains("hoat hinh") || l.contains("anime")
-        } || state.formats.any {
-            it.contains("Hoạt hình", ignoreCase = true)
-        }
-
-        val isAsianDrama = !isAnime && state.countries.any { c ->
-            val l = c.lowercase(Locale.ROOT)
-            l.contains("hàn quốc") || l.contains("trung quốc") || l.contains("nhật bản") ||
-                l.contains("thái lan") || l.contains("đài loan") || l.contains("hồng kông") ||
-                l == "china" || l == "korea" || l == "japan"
-        }
-
-        val durationMinutes = NguonCParser.resolveNormalizedDurationMinutes(
-            rawTime = detail.time,
-            tmdbDurationMinutes = externalMeta.durationMinutes,
-            isSeries = state.isSeries,
-        )
-        val contentRatingValue = externalMeta.contentRating
+        val durationMinutes = NguonCParser.parseDurationMinutes(detail.time)
+        val contentRatingValue = externalMeta?.contentRating
             ?: NguonCParser.extractNormalizedContentRating(media = null, genres = state.genres)
         val tags = NguonCParser.extractGenreTagsOnly(state.genres)
         val plot = NguonCParser.cleanHtmlDescription(detail.description)
-        val actorDataList = externalMeta.actors.takeIf { it.isNotEmpty() }
-            ?: buildFallbackActors(detail.casts)
-        val scoreValue = externalMeta.scoreOutOf10
-            ?.takeIf { it in 0.1..10.0 }
-            ?.let { Score.from10(it) }
-        val imdbId = detail.imdb?.id?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
-        val tmdbId = detail.tmdb?.id?.takeIf { it > 0 }?.toString()
+        val actorDataList = NguonCParser.mergeActorAndDirectorData(
+            externalActors = externalMeta?.actors.orEmpty(),
+            extraActors = NguonCParser.buildActorDataFromNames(extra.actors, extra.directors),
+            castsCsv = detail.casts,
+            directorCsv = detail.director,
+        )
+        val resolvedScore = externalMeta?.scoreOutOf10?.takeIf { it in 0.1..10.0 }
+            ?: apiScoreOutOf10?.takeIf { it in 0.1..10.0 }
+        val scoreValue = resolvedScore?.let { Score.from10(it) }
+        val imdbId = extra.imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+        val tmdbId = extra.tmdbId?.takeIf { it > 0 }?.toString()
+        val trailerUrl = NguonCParser.normalizeHttpUrl(extra.trailerUrl, mainUrl)
 
         fun toVsmovSource(section: NguonCParser.ServerSeasonSection, epEntry: NguonCParser.ServerEpisodeEntry): VSMOVServerSource {
             val src = epEntry.source
@@ -500,9 +483,8 @@ class VSMOVProvider(
             )
         }
 
-        // 1. Phim lẻ (!isSeries): ALWAYS map to MovieLoadResponse (never fabricate fake episodes even with 2+ servers)
+        // 1. Phim lẻ (!isSeries): ALWAYS map to MovieLoadResponse (TvType.Movie)
         if (!state.isSeries) {
-            val movieType = if (isAnime) TvType.AnimeMovie else TvType.Movie
             val totalMovieSources = state.serverSeasons.sumOf { it.episodes.size }
             val allMovieSources = ArrayList<VSMOVServerSource>(totalMovieSources)
             for (section in state.serverSeasons) {
@@ -522,7 +504,7 @@ class VSMOVProvider(
             return newMovieLoadResponse(
                 name = title,
                 url = canonicalUrl,
-                type = movieType,
+                type = TvType.Movie,
                 dataUrl = payloadJson,
             ) {
                 this.posterUrl = verticalPoster
@@ -537,36 +519,45 @@ class VSMOVProvider(
                 this.actors = actorDataList.takeIf { it.isNotEmpty() }
                 if (imdbId != null) addImdbId(imdbId)
                 if (tmdbId != null) addTMDbId(tmdbId)
+                if (trailerUrl != null) addTrailer(trailerUrl)
             }
         }
 
-        // 2. Phim bộ (isSeries): Pre-compute each VSMOVServerSource and its JSON fragment ONCE (instead of twice + O(S^2 * N)
-        //    Jackson reflection calls) while keeping sorted server tabs and sibling-server subtitle continuity intact.
+        // 2. Phim bộ (isSeries -> TvType.TvSeries): Each episode embeds only its own server source by default
+        //    (avoiding O(S^2 * N) cross-server JSON duplication across every tab). Only when a "4K" server tab
+        //    has no API subtitles of its own do we attach at most 1 sibling Vietsub source for subtitle continuity.
         data class PreparedSectionEpisode(
             val seasonNumber: Int,
+            val is4kWithoutApiSubs: Boolean,
             val epEntry: NguonCParser.ServerEpisodeEntry,
             val canonicalKey: String,
             val sourceJson: String,
         )
 
+        val hasAny4kSection = state.serverSeasons.any { it.rawServerName.trim().equals("4K", ignoreCase = true) }
         val totalEpEntries = state.serverSeasons.sumOf { it.episodes.size }
         val preparedEntries = ArrayList<PreparedSectionEpisode>(totalEpEntries)
-        val sourceJsonsByCanonicalKey = LinkedHashMap<String, ArrayList<String>>()
+        val firstVietsubJsonByKey = if (hasAny4kSection) HashMap<String, String>() else null
         val srcBuilder = StringBuilder(256)
 
         for (section in state.serverSeasons) {
             val seasonNum = section.seasonNumber
+            val is4kSection = section.rawServerName.trim().equals("4K", ignoreCase = true)
+            val isVietsubSection = !is4kSection && section.kind == NguonCParser.AudioServerKind.PHU_DE
             for (epEntry in section.episodes) {
                 val source = toVsmovSource(section, epEntry)
                 srcBuilder.setLength(0)
                 appendVsmovServerSourceJson(srcBuilder, source)
                 val sourceJson = srcBuilder.toString()
 
-                val canonicalKey = canonicalEpisodeMatchKey(epEntry)
-                sourceJsonsByCanonicalKey.getOrPut(canonicalKey) { ArrayList(3) }.add(sourceJson)
+                val canonicalKey = if (hasAny4kSection) canonicalEpisodeMatchKey(epEntry) else ""
+                if (firstVietsubJsonByKey != null && isVietsubSection && !firstVietsubJsonByKey.containsKey(canonicalKey)) {
+                    firstVietsubJsonByKey[canonicalKey] = sourceJson
+                }
                 preparedEntries.add(
                     PreparedSectionEpisode(
                         seasonNumber = seasonNum,
+                        is4kWithoutApiSubs = is4kSection && source.apiSubtitles.isEmpty(),
                         epEntry = epEntry,
                         canonicalKey = canonicalKey,
                         sourceJson = sourceJson,
@@ -575,35 +566,39 @@ class VSMOVProvider(
             }
         }
 
-        val fallbackEpisodePoster = externalMeta.backdropUrl ?: horizontalBackdrop
+        val fallbackEpisodePoster = externalMeta?.backdropUrl ?: horizontalBackdrop
         val csEpisodes = ArrayList<Episode>(totalEpEntries)
-        val episodesByNumber = externalMeta.episodesByNumber
-        val payloadBuilder = StringBuilder(512)
+        val episodesByNumber = externalMeta?.episodesByNumber
+        val payloadBuilder = StringBuilder(384)
         payloadBuilder.append("{\"movieSlug\":")
         NguonCParser.appendJsonQuoted(payloadBuilder, slug)
         payloadBuilder.append(",\"quality\":")
         NguonCParser.appendJsonNullableString(payloadBuilder, detail.quality)
-        payloadBuilder.append(",\"preserveLeadingSource\":true,\"sources\":[")
         val prefixLength = payloadBuilder.length
 
         for (prep in preparedEntries) {
             val epEntry = prep.epEntry
             val primaryJson = prep.sourceJson
-            val siblingJsons = sourceJsonsByCanonicalKey[prep.canonicalKey].orEmpty()
+            val fallbackVietsubJson = if (prep.is4kWithoutApiSubs) {
+                firstVietsubJsonByKey?.get(prep.canonicalKey)?.takeIf { it != primaryJson }
+            } else {
+                null
+            }
 
             payloadBuilder.setLength(prefixLength)
-            payloadBuilder.append(primaryJson)
-            for (i in siblingJsons.indices) {
-                val sibJson = siblingJsons[i]
-                if (sibJson != primaryJson) {
-                    payloadBuilder.append(',').append(sibJson)
-                }
+            if (fallbackVietsubJson != null) {
+                payloadBuilder.append(",\"preserveLeadingSource\":true,\"sources\":[")
+                    .append(primaryJson)
+                    .append(',')
+                    .append(fallbackVietsubJson)
+                    .append("]}")
+            } else {
+                payloadBuilder.append(",\"sources\":[").append(primaryJson).append("]}")
             }
-            payloadBuilder.append("]}")
             val payloadJson = payloadBuilder.toString()
 
             val epNum = epEntry.spec.episodeNumber
-            val epMeta = if (epNum != null) episodesByNumber[epNum] else null
+            val epMeta = if (epNum != null && episodesByNumber != null) episodesByNumber[epNum] else null
 
             csEpisodes.add(
                 newEpisode(data = payloadJson) {
@@ -635,16 +630,10 @@ class VSMOVProvider(
             SeasonData(season = section.seasonNumber, name = label)
         }
 
-        val resolvedSeriesType = when {
-            isAnime -> TvType.Anime
-            isAsianDrama -> TvType.AsianDrama
-            else -> TvType.TvSeries
-        }
-
         return newTvSeriesLoadResponse(
             name = title,
             url = canonicalUrl,
-            type = resolvedSeriesType,
+            type = TvType.TvSeries,
             episodes = csEpisodes,
         ) {
             this.posterUrl = verticalPoster
@@ -661,6 +650,7 @@ class VSMOVProvider(
             this.actors = actorDataList.takeIf { it.isNotEmpty() }
             if (imdbId != null) addImdbId(imdbId)
             if (tmdbId != null) addTMDbId(tmdbId)
+            if (trailerUrl != null) addTrailer(trailerUrl)
         }
     }
 
@@ -669,12 +659,12 @@ class VSMOVProvider(
         quality: String?,
         sources: List<VSMOVServerSource>,
     ): String {
-        val sb = StringBuilder(160 + sources.size * 220)
+        val sb = StringBuilder(160 + sources.size * 200)
         sb.append("{\"movieSlug\":")
         NguonCParser.appendJsonQuoted(sb, movieSlug)
         sb.append(",\"quality\":")
         NguonCParser.appendJsonNullableString(sb, quality)
-        sb.append(",\"preserveLeadingSource\":false,\"sources\":[")
+        sb.append(",\"sources\":[")
         for (i in sources.indices) {
             if (i > 0) sb.append(',')
             appendVsmovServerSourceJson(sb, sources[i])
@@ -686,8 +676,10 @@ class VSMOVProvider(
     private fun appendVsmovServerSourceJson(sb: StringBuilder, src: VSMOVServerSource) {
         sb.append("{\"serverName\":")
         NguonCParser.appendJsonQuoted(sb, src.serverName)
-        sb.append(",\"rawServerName\":")
-        NguonCParser.appendJsonQuoted(sb, src.rawServerName)
+        if (src.rawServerName != src.serverName) {
+            sb.append(",\"rawServerName\":")
+            NguonCParser.appendJsonQuoted(sb, src.rawServerName)
+        }
         sb.append(",\"episodeName\":")
         NguonCParser.appendJsonQuoted(sb, src.episodeName)
         sb.append(",\"episodeSlug\":")
@@ -696,10 +688,8 @@ class VSMOVProvider(
         NguonCParser.appendJsonNullableString(sb, src.embed)
         sb.append(",\"m3u8\":")
         NguonCParser.appendJsonNullableString(sb, src.m3u8)
-        sb.append(",\"apiSubtitles\":")
-        if (src.apiSubtitles.isEmpty()) {
-            sb.append("[]")
-        } else {
+        if (src.apiSubtitles.isNotEmpty()) {
+            sb.append(",\"apiSubtitles\":")
             sb.append(NguonCParser.mapper.writeValueAsString(src.apiSubtitles))
         }
         sb.append('}')
@@ -713,23 +703,6 @@ class VSMOVProvider(
         } else {
             "label:${epEntry.spec.canonicalLabel.lowercase(Locale.ROOT)}"
         }
-    }
-
-    private fun buildFallbackActors(casts: String?): List<ActorData> {
-        if (casts.isNullOrBlank()) return emptyList()
-        val seen = HashSet<String>()
-        val out = ArrayList<ActorData>()
-        for (raw in casts.split(',', ';', '/')) {
-            val clean = raw.trim()
-            if (clean.isNotEmpty() &&
-                !clean.equals("Đang cập nhật", ignoreCase = true) &&
-                !clean.equals("N/A", ignoreCase = true) &&
-                seen.add(clean.lowercase(Locale.ROOT))
-            ) {
-                out.add(ActorData(actor = Actor(clean)))
-            }
-        }
-        return out
     }
 
     companion object {

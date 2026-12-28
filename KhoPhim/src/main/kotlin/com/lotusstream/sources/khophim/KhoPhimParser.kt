@@ -716,6 +716,17 @@ object KhoPhimParser {
             detail.directors?.any { !it.name?.trim().isNullOrEmpty() } == true
     }
 
+    internal fun hasCompleteMovieMetadata(detail: KhoPhimMovieDetailDto): Boolean {
+        val hasVoteAverage = (detail.voteAverage ?: 0.0) in 0.1..10.0
+        if (!hasVoteAverage) return false
+        val hasActors = detail.actors?.any { !it.name?.trim().isNullOrEmpty() } == true
+        if (!hasActors) return false
+        if (extractJsonString(detail.backdropUrl) == null) return false
+        if (cleanKhoPhimDescription(detail.description) == null) return false
+        if (NguonCParser.parseDurationMinutes(detail.duration) == null) return false
+        return true
+    }
+
     internal fun classifyDetailIsSeriesPrepared(
         detail: KhoPhimMovieDetailDto,
         preparedEpisodes: List<PreparedKhoPhimEpisode>,
@@ -797,27 +808,7 @@ object KhoPhimParser {
             countryNamesToExclude = countryNames,
         )
 
-        val isAnime = effectiveGenres.any {
-            val f = NguonCParser.foldVietnameseAscii(it)
-            f.contains("hoat hinh") || f.contains("anime")
-        } || movieTypeNames.any {
-            NguonCParser.foldVietnameseAscii(it).contains("hoat hinh")
-        }
-
-        val isAsianDrama = !isAnime && countryNames.any { c ->
-            when (NguonCParser.foldVietnameseAscii(c)) {
-                "han quoc", "trung quoc", "nhat ban", "thai lan", "dai loan", "hong kong" -> true
-                else -> false
-            }
-        }
-
-        val scheduleRuntime = detail.schedule?.episodes
-            ?.firstNotNullOfOrNull { it.runtime?.takeIf { r -> r in 1..600 } }
-        val durationMinutes = NguonCParser.resolveNormalizedDurationMinutes(
-            rawTime = detail.duration,
-            tmdbDurationMinutes = enrichedMeta?.durationMinutes ?: scheduleRuntime,
-            isSeries = isSeries,
-        )
+        val durationMinutes = NguonCParser.parseDurationMinutes(detail.duration)
 
         // Standardized Vietnamese Age Rating (P, K, T13, T16, T18)
         val contentRating = enrichedMeta?.contentRating
@@ -830,9 +821,8 @@ object KhoPhimParser {
         val imdbId = enrichedMeta?.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
         val tmdbId = enrichedMeta?.tmdbId?.takeIf { it > 0 }?.toString()
 
-        // 1. Phim lẻ (!isSeries): Strictly MovieLoadResponse with zero fake episodes
+        // 1. Phim lẻ (!isSeries): Strictly MovieLoadResponse (TvType.Movie) with zero fake episodes
         if (!isSeries) {
-            val movieType = if (isAnime) TvType.AnimeMovie else TvType.Movie
             val playableMovieEpisode = preparedEpisodes.firstOrNull { prep ->
                 prep.dto.sources.orEmpty().any { !it.embedUrl.isNullOrBlank() || extractJsonString(it.playUrl) != null }
             }?.dto
@@ -856,7 +846,7 @@ object KhoPhimParser {
             return newMovieLoadResponse(
                 name = title,
                 url = canonicalUrl,
-                type = movieType,
+                type = TvType.Movie,
                 dataUrl = payloadJson,
             ) {
                 this.posterUrl = verticalPoster
@@ -1005,16 +995,10 @@ object KhoPhimParser {
             }
         }
 
-        val resolvedSeriesType = when {
-            isAnime -> TvType.Anime
-            isAsianDrama -> TvType.AsianDrama
-            else -> TvType.TvSeries
-        }
-
         return newTvSeriesLoadResponse(
             name = title,
             url = canonicalUrl,
-            type = resolvedSeriesType,
+            type = TvType.TvSeries,
             episodes = csEpisodes,
         ) {
             this.posterUrl = verticalPoster

@@ -12,10 +12,10 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.httpsify
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lotusstream.FilmServerSource
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCParser
 import com.lotusstream.NguonCResolver
-import com.lotusstream.NguonCServerSource
 import com.lotusstream.adapter.SourceStreamResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -155,7 +155,7 @@ class VSMOVStreamResolver(
         streamCFallbackResolver = null
     }
 
-    override fun canHandle(source: NguonCServerSource): Boolean {
+    override fun canHandle(source: FilmServerSource): Boolean {
         return !source.embed.isNullOrBlank() || !source.m3u8.isNullOrBlank()
     }
 
@@ -167,7 +167,7 @@ class VSMOVStreamResolver(
         providerName: String,
         movieSlug: String,
         qualityHint: String?,
-        source: NguonCServerSource,
+        source: FilmServerSource,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean = resolveAndEmit(
@@ -184,7 +184,7 @@ class VSMOVStreamResolver(
         providerName: String,
         movieSlug: String,
         qualityHint: String?,
-        source: NguonCServerSource,
+        source: FilmServerSource,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
@@ -300,7 +300,7 @@ class VSMOVStreamResolver(
                 providerName = providerName,
                 movieSlug = movieSlug,
                 qualityHint = qualityHint,
-                source = NguonCServerSource(
+                source = FilmServerSource(
                     serverName = source.serverName,
                     episodeName = source.episodeName,
                     episodeSlug = source.episodeSlug,
