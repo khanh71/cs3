@@ -596,7 +596,12 @@ object NguonCParser {
         var tmdbId = 0
         var tmdbType: String? = null
         var tmdbSeason = 0
+        var tmdbVoteAvg = -1.0
+        var tmdbVoteCount = -1
         var rawImdbId: String? = null
+        var imdbVoteAvg = -1.0
+        var imdbVoteCount = -1
+        var topVoteAvg = -1.0
 
         while (p.nextToken() != JsonToken.END_OBJECT) {
             val f = p.currentName ?: continue
@@ -637,6 +642,7 @@ object NguonCParser {
                 "current_episode" -> currentEpisode = readTrimmedScalar(p, t)
                 "quality" -> quality = readTrimmedScalar(p, t)
                 "language" -> language = readTrimmedScalar(p, t)
+                "vote_average" -> topVoteAvg = FastHttpClient.readScoreDoubleOrNeg(p, t)
                 "tmdb" -> {
                     if (t == JsonToken.START_OBJECT) {
                         while (p.nextToken() != JsonToken.END_OBJECT) {
@@ -646,6 +652,8 @@ object NguonCParser {
                                 "id" -> tmdbId = FastHttpClient.readNullableInt(p, tt) ?: 0
                                 "type" -> tmdbType = readTrimmedScalar(p, tt)
                                 "season" -> tmdbSeason = FastHttpClient.readNullableInt(p, tt) ?: 0
+                                "vote_average" -> tmdbVoteAvg = FastHttpClient.readScoreDoubleOrNeg(p, tt)
+                                "vote_count" -> tmdbVoteCount = FastHttpClient.readNullableInt(p, tt) ?: -1
                                 else -> skipIfContainer(p, tt)
                             }
                         }
@@ -654,14 +662,17 @@ object NguonCParser {
                     }
                 }
                 "imdb" -> {
-                    if (hintCollector != null && tmdbId <= 0 && t == JsonToken.START_OBJECT) {
+                    val needImdbId = hintCollector != null && tmdbId <= 0
+                    val hasTmdbScore = tmdbVoteAvg in 0.1..10.0 && tmdbVoteCount != 0
+                    if ((needImdbId || !hasTmdbScore) && t == JsonToken.START_OBJECT) {
                         while (p.nextToken() != JsonToken.END_OBJECT) {
                             val imf = p.currentName ?: continue
                             val imt = p.nextToken() ?: break
-                            if (imf == "id") {
-                                rawImdbId = readTrimmedScalar(p, imt)
-                            } else {
-                                skipIfContainer(p, imt)
+                            when (imf) {
+                                "id" -> if (needImdbId) rawImdbId = readTrimmedScalar(p, imt) else skipIfContainer(p, imt)
+                                "vote_average" -> imdbVoteAvg = FastHttpClient.readScoreDoubleOrNeg(p, imt)
+                                "vote_count" -> imdbVoteCount = FastHttpClient.readNullableInt(p, imt) ?: -1
+                                else -> skipIfContainer(p, imt)
                             }
                         }
                     } else {
@@ -676,6 +687,8 @@ object NguonCParser {
         val keptOriginName = if (includeOriginName) originalName else null
         val singleVerticalPoster = thumbUrlWebp ?: thumbUrl ?: fallbackPosterWebp ?: fallbackPoster
         val cleanTmdbType = tmdbType?.lowercase(Locale.ROOT)?.takeIf { it == "tv" || it == "movie" }
+        val resolvedScore = resolveApiVoteScore(tmdbVoteAvg, tmdbVoteCount, imdbVoteAvg, imdbVoteCount)
+            ?: scoreFrom10Fast(topVoteAvg)
 
         val item = FilmItem(
             slug = slug,
@@ -689,6 +702,7 @@ object NguonCParser {
             currentEpisode = currentEpisode,
             language = language,
             tmdbType = cleanTmdbType,
+            score = resolvedScore,
         )
 
         if (hintCollector != null && !slug.isNullOrBlank() && (tmdbId > 0 || !rawImdbId.isNullOrEmpty())) {
@@ -1395,14 +1409,93 @@ object NguonCParser {
         return null
     }
 
+    /** Flyweight pool of 100 pre-allocated `Score` instances (`0.1`..`10.0` at 0.1 resolution) for zero-allocation list mapping. */
+    private val SCORE_TENTHS_POOL: Array<Score?> = Array(101) { tenths ->
+        if (tenths == 0) null else Score.from10(tenths / 10.0)
+    }
+
+    fun scoreFrom10Fast(value: Double): Score? {
+        if (value.isNaN() || value < 0.1 || value > 10.0) return null
+        val tenths = ((value * 10.0) + 0.5).toInt()
+        return if (tenths in 1..100) SCORE_TENTHS_POOL[tenths] else null
+    }
+
+    fun resolveApiVoteScore(
+        tmdbVoteAvg: Double,
+        tmdbVoteCount: Int = -1,
+        imdbVoteAvg: Double = -1.0,
+        imdbVoteCount: Int = -1,
+    ): Score? {
+        if (tmdbVoteCount != 0) {
+            scoreFrom10Fast(tmdbVoteAvg)?.let { return it }
+        }
+        if (imdbVoteCount != 0) {
+            scoreFrom10Fast(imdbVoteAvg)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Zero-allocation, zero-Regex check for theater-cam releases (`CAM`, `HDCAM`, `HD-CAM`, `CAMRIP`, `HDTC`, `HDTS`).
+     */
+    fun hasCamQualityFast(quality: String?, currentEpisode: String? = null): Boolean {
+        return containsCamTokenFast(quality) || containsCamTokenFast(currentEpisode)
+    }
+
+    internal fun containsCamTokenFast(text: String?): Boolean {
+        if (text == null) return false
+        val len = text.length
+        if (len < 3) return false
+        var i = 0
+        val limit = len - 3
+        while (i <= limit) {
+            val c0 = text[i].code or 0x20
+            if ((c0 == 'c'.code || c0 == 'h'.code) && (i == 0 || !isRegexWordChar(text[i - 1]))) {
+                if (c0 == 'c'.code) {
+                    if ((text[i + 1].code or 0x20) == 'a'.code &&
+                        (text[i + 2].code or 0x20) == 'm'.code
+                    ) {
+                        val after3 = i + 3
+                        if (after3 == len || !isRegexWordChar(text[after3])) return true
+                        if (after3 + 3 <= len &&
+                            (text[after3].code or 0x20) == 'r'.code &&
+                            (text[after3 + 1].code or 0x20) == 'i'.code &&
+                            (text[after3 + 2].code or 0x20) == 'p'.code &&
+                            (after3 + 3 == len || !isRegexWordChar(text[after3 + 3]))
+                        ) {
+                            return true
+                        }
+                    }
+                } else if (i + 4 <= len && (text[i + 1].code or 0x20) == 'd'.code) {
+                    val c2 = text[i + 2].code or 0x20
+                    if (c2 == 't'.code) {
+                        val c3 = text[i + 3].code or 0x20
+                        if ((c3 == 'c'.code || c3 == 's'.code) &&
+                            (i + 4 == len || !isRegexWordChar(text[i + 4]))
+                        ) {
+                            return true
+                        }
+                    } else if (c2 == 'c'.code &&
+                        i + 5 <= len &&
+                        (text[i + 3].code or 0x20) == 'a'.code &&
+                        (text[i + 4].code or 0x20) == 'm'.code &&
+                        (i + 5 == len || !isRegexWordChar(text[i + 5]))
+                    ) {
+                        return true
+                    }
+                }
+            }
+            i++
+        }
+        return false
+    }
+
     /**
      * Only return a SearchQuality when the film is a CAM / theater-rip release.
      * Standard qualities (HD, FHD, 4K, WebDL, BluRay, SD) return null so no quality badge is shown on the poster.
      */
     fun parseSearchQuality(quality: String?, currentEpisode: String? = null): SearchQuality? {
-        val hasCandidate = (quality != null && mayContainCamQuality(quality)) ||
-            (currentEpisode != null && mayContainCamQuality(currentEpisode))
-        if (!hasCandidate) return null
+        if (!hasCamQualityFast(quality, currentEpisode)) return null
         val combined = when {
             quality.isNullOrBlank() -> currentEpisode!!.trim()
             currentEpisode.isNullOrBlank() -> quality.trim()
@@ -1414,12 +1507,6 @@ object NguonCParser {
             CAM_REGEX.containsMatchIn(combined) -> SearchQuality.Cam
             else -> null
         }
-    }
-
-    private fun mayContainCamQuality(text: String): Boolean {
-        return text.contains("cam", ignoreCase = true) ||
-            text.contains("hdtc", ignoreCase = true) ||
-            text.contains("hdts", ignoreCase = true)
     }
 
     fun foldVietnameseAscii(input: String?): String {
@@ -1593,6 +1680,8 @@ object NguonCParser {
     private const val BADGE_BIT_THUYET_MINH = 2
     private const val BADGE_BIT_PHU_DE = 4
     private const val BADGE_BIT_TRAILER = 8
+    const val BADGE_BIT_CAM = 16
+    const val BADGE_BIT_NO_AUDIO = 32
     const val BADGE_MASK_TRAILER = BADGE_BIT_TRAILER
 
     private val BADGE_LIST_BY_MASK: Array<List<PosterBadge>> = Array(16) { mask ->
@@ -1619,30 +1708,49 @@ object NguonCParser {
         }
     }
 
-    fun normalizeBadgeMask(rawMask: Int): Int {
+    private fun normalizeAudioPart(rawMask: Int): Int {
         val masked = rawMask and 0x0F
         return if (masked == 0 || (masked and BADGE_BIT_TRAILER) != 0) BADGE_BIT_TRAILER else masked
     }
 
-    fun badgesFromMask(mask: Int): List<PosterBadge> = BADGE_LIST_BY_MASK[normalizeBadgeMask(mask)]
+    fun normalizeBadgeMask(rawMask: Int): Int {
+        val camBit = rawMask and BADGE_BIT_CAM
+        if ((rawMask and BADGE_BIT_NO_AUDIO) != 0) {
+            return if (camBit != 0) (BADGE_BIT_NO_AUDIO or BADGE_BIT_CAM) else 0
+        }
+        return normalizeAudioPart(rawMask) or camBit
+    }
 
-    fun badgeHeaderFromMask(mask: Int): String = BADGE_HEADER_BY_MASK[normalizeBadgeMask(mask)]
+    fun hasCamBadge(mask: Int): Boolean = (mask and BADGE_BIT_CAM) != 0
+
+    fun badgesFromMask(mask: Int): List<PosterBadge> {
+        if ((mask and BADGE_BIT_NO_AUDIO) != 0) return emptyList()
+        return BADGE_LIST_BY_MASK[normalizeAudioPart(mask)]
+    }
+
+    fun badgeHeaderFromMask(mask: Int): String {
+        if ((mask and BADGE_BIT_NO_AUDIO) != 0) return ""
+        return BADGE_HEADER_BY_MASK[normalizeAudioPart(mask)]
+    }
 
     /**
-     * Zero-allocation bitmask computation for list-level poster badges (`Lồng tiếng`, `Thuyết minh`, `Phụ đề`, `Trailer`).
-     * Allows `/poster` URLs and caches to share identical canonical keys regardless of raw episode text variations.
+     * Zero-allocation bitmask computation for list-level poster badges (`Lồng tiếng`, `Thuyết minh`, `Phụ đề`, `Trailer`)
+     * plus optional bottom-center `CAM` quality bit (`BADGE_BIT_CAM`).
      */
     fun computePosterBadgeMask(
         language: String?,
         currentEpisode: String?,
+        isCam: Boolean = false,
     ): Int {
-        return computePosterBadgeMaskFromFoldedCur(language, foldVietnameseAscii(currentEpisode))
+        return computePosterBadgeMaskFromFoldedCur(language, foldVietnameseAscii(currentEpisode), isCam = isCam)
     }
 
     internal fun computePosterBadgeMaskFromFoldedCur(
         language: String?,
         foldedCur: String,
+        isCam: Boolean = false,
     ): Int {
+        val camBit = if (isCam) BADGE_BIT_CAM else 0
         if (foldedCur.isEmpty() ||
             foldedCur.contains("trailer") ||
             foldedCur.contains("sap chieu") ||
@@ -1651,7 +1759,7 @@ object NguonCParser {
             foldedCur == "0" ||
             matchesZeroEpisodeCurrentFast(foldedCur)
         ) {
-            return BADGE_BIT_TRAILER
+            return BADGE_BIT_TRAILER or camBit
         }
 
         val foldedLang = foldVietnameseAscii(language)
@@ -1672,9 +1780,10 @@ object NguonCParser {
 
         if (mask == 0) {
             val hasPlayableMarker = foldedCur.contains("full") || hasSeriesCurrentEpisodeMarkerFolded(foldedCur)
-            return if (hasPlayableMarker) BADGE_BIT_PHU_DE else BADGE_BIT_TRAILER
+            val fallbackAudio = if (hasPlayableMarker) BADGE_BIT_PHU_DE else BADGE_BIT_TRAILER
+            return fallbackAudio or camBit
         }
-        return mask
+        return mask or camBit
     }
 
     /** Zero-allocation match for `^tap\s*0+(?:$|[^\p{L}\p{N}.])`. */
@@ -2832,7 +2941,7 @@ object NguonCParser {
         }
         val verticalPoster = normalizeHttpUrl(item.thumbUrl, mainUrlClean)
             ?: normalizeHttpUrl(item.posterUrl, mainUrlClean)
-        val searchQuality = parseSearchQuality(item.quality, item.currentEpisode)
+        val isCam = hasCamQualityFast(item.quality, item.currentEpisode)
         val foldedCur = foldVietnameseAscii(item.currentEpisode)
         val isSeries = isSeriesFromListItemWithFoldedCur(
             item = item,
@@ -2842,10 +2951,11 @@ object NguonCParser {
             tmdbTypeHint = item.tmdbType,
         )
 
-        val badgeMask = computePosterBadgeMaskFromFoldedCur(item.language, foldedCur)
+        val badgeMask = computePosterBadgeMaskFromFoldedCur(item.language, foldedCur, isCam = isCam)
         val badgedPosterUrl = verticalPoster?.let { rawUrl ->
             PosterBadgeOverlay.buildPosterUrl(rawPosterUrl = rawUrl, badgeMask = badgeMask)
         }
+        val itemScore = item.score
 
         return if (isSeries) {
             newAnimeSearchResponse(
@@ -2856,7 +2966,7 @@ object NguonCParser {
             ) {
                 this.posterUrl = badgedPosterUrl
                 this.posterHeaders = posterHeaders
-                this.quality = searchQuality
+                this.score = itemScore
             }
         } else {
             newMovieSearchResponse(
@@ -2867,7 +2977,7 @@ object NguonCParser {
             ) {
                 this.posterUrl = badgedPosterUrl
                 this.posterHeaders = posterHeaders
-                this.quality = searchQuality
+                this.score = itemScore
             }
         }
     }

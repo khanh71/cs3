@@ -80,6 +80,7 @@ class VSMOVAdapter(
         "quoc-gia/trung-quoc" to "Phim Trung Quốc",
         "quoc-gia/han-quoc" to "Phim Hàn Quốc",
         "quoc-gia/au-my" to "Phim Âu Mỹ",
+        "danh-sach/chieu-rap" to "Phim chiếu rạp",
     )
 
     /**
@@ -787,10 +788,12 @@ class VSMOVAdapter(
             val name: String,
             val originName: String?,
             val rawVerticalUrl: String?,
+            val quality: String?,
             val tmdbId: Int,
             val tmdbType: String?,
             val tmdbSeason: Int,
             val rawImdbId: String?,
+            val score: com.lagradost.cloudstream3.Score?,
         )
 
         private data class StreamVsmovPag(
@@ -939,7 +942,9 @@ class VSMOVAdapter(
                     thumbUrl = singleVerticalPoster,
                     posterUrl = null,
                     year = null,
+                    quality = r.quality,
                     tmdbType = r.tmdbType,
+                    score = r.score,
                 )
                 mappedItems.add(item)
 
@@ -1043,10 +1048,15 @@ class VSMOVAdapter(
             var slug: String? = null
             var thumbUrl: String? = null
             var fallbackPosterUrl: String? = null
+            var quality: String? = null
             var tmdbId = 0
             var tmdbType: String? = null
             var tmdbSeason = 0
+            var tmdbVoteAvg = -1.0
+            var tmdbVoteCount = -1
             var rawImdbId: String? = null
+            var imdbVoteAvg = -1.0
+            var imdbVoteCount = -1
 
             while (p.nextToken() != JsonToken.END_OBJECT) {
                 val f = p.currentName ?: continue
@@ -1070,6 +1080,7 @@ class VSMOVAdapter(
                             skipIfContainer(p, t)
                         }
                     }
+                    "quality" -> quality = NguonCParser.readTrimmedScalar(p, t)
                     "tmdb" -> {
                         if (t == JsonToken.START_OBJECT) {
                             while (p.nextToken() != JsonToken.END_OBJECT) {
@@ -1079,6 +1090,8 @@ class VSMOVAdapter(
                                     "id" -> tmdbId = FastHttpClient.readNullableInt(p, tt) ?: 0
                                     "type" -> tmdbType = NguonCParser.readTrimmedScalar(p, tt)
                                     "season" -> tmdbSeason = FastHttpClient.readNullableInt(p, tt) ?: 0
+                                    "vote_average" -> tmdbVoteAvg = FastHttpClient.readScoreDoubleOrNeg(p, tt)
+                                    "vote_count" -> tmdbVoteCount = FastHttpClient.readNullableInt(p, tt) ?: -1
                                     else -> skipIfContainer(p, tt)
                                 }
                             }
@@ -1087,14 +1100,17 @@ class VSMOVAdapter(
                         }
                     }
                     "imdb" -> {
-                        if (collectHints && tmdbId <= 0 && t == JsonToken.START_OBJECT) {
+                        val needImdbId = collectHints && tmdbId <= 0
+                        val hasTmdbScore = tmdbVoteAvg in 0.1..10.0 && tmdbVoteCount != 0
+                        if ((needImdbId || !hasTmdbScore) && t == JsonToken.START_OBJECT) {
                             while (p.nextToken() != JsonToken.END_OBJECT) {
                                 val imf = p.currentName ?: continue
                                 val imt = p.nextToken() ?: break
-                                if (imf == "id") {
-                                    rawImdbId = NguonCParser.readTrimmedScalar(p, imt)
-                                } else {
-                                    skipIfContainer(p, imt)
+                                when (imf) {
+                                    "id" -> if (needImdbId) rawImdbId = NguonCParser.readTrimmedScalar(p, imt) else skipIfContainer(p, imt)
+                                    "vote_average" -> imdbVoteAvg = FastHttpClient.readScoreDoubleOrNeg(p, imt)
+                                    "vote_count" -> imdbVoteCount = FastHttpClient.readNullableInt(p, imt) ?: -1
+                                    else -> skipIfContainer(p, imt)
                                 }
                             }
                         } else {
@@ -1115,10 +1131,12 @@ class VSMOVAdapter(
                 name = cleanName,
                 originName = keptOriginName,
                 rawVerticalUrl = thumbUrl ?: fallbackPosterUrl,
+                quality = quality,
                 tmdbId = tmdbId,
                 tmdbType = cleanTmdbType,
                 tmdbSeason = tmdbSeason,
                 rawImdbId = rawImdbId,
+                score = NguonCParser.resolveApiVoteScore(tmdbVoteAvg, tmdbVoteCount, imdbVoteAvg, imdbVoteCount),
             )
         }
 

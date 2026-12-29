@@ -113,7 +113,7 @@ class KhoPhimApi(
     private val inFlightPagedRequests = HashMap<String, FastHttpClient.CoalescedFlight<KhoPhimPagedMoviesResponse?>>()
     private val inFlightEpisodes = HashMap<Long, FastHttpClient.CoalescedFlight<List<KhoPhimEpisodeDto>?>>()
 
-    // Matches the 8 parallel homepage catalogs so all 8 rows multiplex in 1 single HTTP/2 wave
+    // Matches all 9 parallel homepage catalogs so all 9 rows multiplex in 1 single HTTP/2 wave
     private val requestGate = Semaphore(MAX_CONCURRENT_API_REQUESTS)
 
     @Volatile
@@ -1009,7 +1009,7 @@ class KhoPhimApi(
         private const val REQUEST_TIMEOUT_SECONDS = 15L
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 450L
-        private const val MAX_CONCURRENT_API_REQUESTS = 8
+        private const val MAX_CONCURRENT_API_REQUESTS = 9
         private const val MAX_CACHE_ENTRIES = 64
         private const val MAX_EPISODE_BURST_ENTRIES = 24
         private const val MAX_MOVIE_ID_HINTS = 512

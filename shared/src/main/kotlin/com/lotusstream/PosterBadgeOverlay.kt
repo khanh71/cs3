@@ -61,12 +61,18 @@ object PosterBadgeOverlay {
     // identical across all 4 plugin PathClassLoaders and disjoint from 0x7F****** AAPT resource IDs.
     internal const val LOTUS_BADGE_VIEW_TAG = 0x7E4C5453
 
-    internal const val INTERCEPTOR_MARKER_PREFIX = "lotus_poster_badge_interceptor:"
+    internal const val INTERCEPTOR_MARKER_PREFIX = "lotus_poster_badge_v2_interceptor:"
+    private const val LEGACY_V1_INTERCEPTOR_PREFIX = "lotus_poster_badge_interceptor:"
     private const val ENGINE_INTERCEPTOR_CLASS_NAME = "coil3.intercept.EngineInterceptor"
 
     // Reference Cloudstream card width in dp (standard ~110dp poster card)
     private const val REF_CARD_WIDTH_DP = 110f
-    private const val BASE_INSET_DP = 4.5f
+    // Matches Cloudstream @style/SearchBox (layout_marginTop=1dp, layout_marginLeft=1dp) so top-left
+    // audio pills sit flush against the top/left edge at the exact level of top-right native Score.
+    internal const val EDGE_INSET_DP = 1.0f
+    internal const val BOTTOM_CAM_INSET_DP = 1.5f
+    internal const val CAM_BADGE_LABEL = "CAM"
+    private const val CAM_PILL_COLOR = 0xF618181B.toInt()
     private const val BASE_PILL_HEIGHT_DP = 16.5f
     private const val BASE_TEXT_SIZE_DP = 9.5f
     private const val BASE_MIN_TEXT_SIZE_DP = 6.5f
@@ -139,8 +145,10 @@ object PosterBadgeOverlay {
                 val updatedRegistry = rebuildComponentRegistry(
                     base = baseRegistry,
                     filterInterceptor = { candidate ->
+                        val candStr = candidate.toString()
                         candidate !== existingOwned &&
-                            candidate.toString() != marker &&
+                            candStr != marker &&
+                            !candStr.startsWith(LEGACY_V1_INTERCEPTOR_PREFIX) &&
                             candidate.javaClass.classLoader !== myClassLoader
                     },
                     appendInterceptor = newInterceptor,
@@ -239,6 +247,7 @@ object PosterBadgeOverlay {
         if (!isHttp || hookFailedOnIncompatibleHost) return rawPosterUrl
 
         val normalizedMask = NguonCParser.normalizeBadgeMask(badgeMask)
+        if (normalizedMask == 0) return rawPosterUrl
         val existingHash = rawPosterUrl.indexOf('#')
         val basePart = if (existingHash >= 0) rawPosterUrl.substring(0, existingHash) else rawPosterUrl
         return StringBuilder(basePart.length + 16)
@@ -454,7 +463,10 @@ object PosterBadgeOverlay {
                 return chain.proceed()
             }
 
-            if (imageView == null) {
+            if (imageView == null || parsed.badgeMask == 0) {
+                if (imageView != null && imageView.getTag(LOTUS_BADGE_VIEW_TAG) != null) {
+                    runOnMainThread { clearBadgeOverlay(imageView) }
+                }
                 val strippedRequest = request.newBuilder()
                     .data(parsed.cleanUrl)
                     .build()
@@ -523,6 +535,7 @@ object PosterBadgeOverlay {
         private val imageViewRef = WeakReference(imageView)
         private val expectedDrawableRef = WeakReference(expectedDrawable)
         private val badges: List<NguonCParser.PosterBadge> = NguonCParser.badgesFromMask(badgeMask)
+        internal val hasCamBadge: Boolean = NguonCParser.hasCamBadge(badgeMask)
 
         private val pillCount = badges.size
         private val pillColors = IntArray(pillCount) { idx ->
@@ -538,6 +551,11 @@ object PosterBadgeOverlay {
         private val pillTextWidths = FloatArray(pillCount)
         private val pillWidths = FloatArray(pillCount)
         private val pillBaselines = FloatArray(pillCount)
+
+        private var camTextSize = 0f
+        private var camTextWidth = 0f
+        private var camPillWidth = 0f
+        private var camBaseline = 0f
 
         private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -559,6 +577,7 @@ object PosterBadgeOverlay {
         private val pillRect = RectF()
         private val shadowRect = RectF()
         private val borderRect = RectF()
+        private val fontMetricsBuf = Paint.FontMetrics()
 
         private var cachedWidth = -1
         private var cachedHeight = -1
@@ -568,10 +587,14 @@ object PosterBadgeOverlay {
         private var cachedPadBottom = -1
         private var cachedDensity = -1f
 
-        private var rightAnchorX = 0f
-        private var minLeftX = 0f
+        private var contentLeftX = 0f
+        private var contentTopY = 0f
+        private var availWidth = 0f
+        private var leftAnchorX = 0f
+        private var maxRightX = 0f
         private var startTopY = 0f
         private var maxBottomY = 0f
+        private var bottomCamY = 0f
         private var pillHeight = 0f
         private var cornerRadius = 0f
         private var gapY = 0f
@@ -582,13 +605,73 @@ object PosterBadgeOverlay {
 
         override fun toString(): String = "lotus_poster_badge_drawable:$badgeMask"
 
+        internal data class PillBox(
+            val left: Float,
+            val top: Float,
+            val right: Float,
+            val bottom: Float,
+        )
+
+        internal data class DebugBadgeLayout(
+            val topLeftPills: List<PillBox>,
+            val bottomCenterCamPill: PillBox?,
+        )
+
+        internal fun computeLayoutForBounds(
+            w: Int,
+            h: Int,
+            density: Float,
+            padL: Int = 0,
+            padT: Int = 0,
+            padR: Int = 0,
+            padB: Int = 0,
+        ): DebugBadgeLayout {
+            ensureMetricsRaw(w, h, density, padL, padT, padR, padB)
+            val topPills = ArrayList<PillBox>(pillCount)
+            var curY = startTopY
+            for (i in 0 until pillCount) {
+                if (i > 0 && curY + pillHeight > maxBottomY) break
+                val label = badges[i].displayText
+                if (label.isEmpty()) continue
+                val pillW = pillWidths[i]
+                val leftX = leftAnchorX
+                val rightX = (leftX + pillW).coerceAtMost(maxRightX)
+                topPills.add(PillBox(leftX, curY, rightX, curY + pillHeight))
+                curY += pillHeight + gapY
+            }
+            val camRect = if (hasCamBadge && camPillWidth > 0f) {
+                val camLeft = (contentLeftX + (availWidth - camPillWidth) * 0.5f).coerceAtLeast(leftAnchorX)
+                val camRight = (camLeft + camPillWidth).coerceAtMost(maxRightX)
+                val camTop = (bottomCamY - pillHeight).coerceAtLeast(contentTopY)
+                PillBox(camLeft, camTop, camRight, bottomCamY)
+            } else {
+                null
+            }
+            return DebugBadgeLayout(topLeftPills = topPills, bottomCenterCamPill = camRect)
+        }
+
         private fun ensureMetrics(view: ImageView, w: Int, h: Int) {
             val density = view.resources?.displayMetrics?.density?.takeIf { it > 0f } ?: 2.75f
-            val padL = view.paddingLeft
-            val padT = view.paddingTop
-            val padR = view.paddingRight
-            val padB = view.paddingBottom
+            ensureMetricsRaw(
+                w = w,
+                h = h,
+                density = density,
+                padL = view.paddingLeft,
+                padT = view.paddingTop,
+                padR = view.paddingRight,
+                padB = view.paddingBottom,
+            )
+        }
 
+        private fun ensureMetricsRaw(
+            w: Int,
+            h: Int,
+            density: Float,
+            padL: Int,
+            padT: Int,
+            padR: Int,
+            padB: Int,
+        ) {
             if (w == cachedWidth &&
                 h == cachedHeight &&
                 padL == cachedPadLeft &&
@@ -608,7 +691,8 @@ object PosterBadgeOverlay {
             cachedPadBottom = padB
             cachedDensity = density
 
-            if (bounds.width() != w || bounds.height() != h) {
+            val curBounds: Rect? = bounds
+            if (curBounds == null || curBounds.width() != w || curBounds.height() != h) {
                 setBounds(0, 0, w, h)
             }
 
@@ -619,20 +703,32 @@ object PosterBadgeOverlay {
             val availW = (contentRight - contentLeft).coerceAtLeast(1f)
             val availH = (contentBottom - contentTop).coerceAtLeast(1f)
 
-            // Scale smoothly with actual ImageView card width while anchored to dp density
+            contentLeftX = contentLeft
+            contentTopY = contentTop
+            availWidth = availW
+
+            // Scale pill dimensions smoothly with actual ImageView card width while keeping edge inset
+            // pinned to Cloudstream's 1dp native badge margin (flush near top/left edges).
             val refWidthPx = REF_CARD_WIDTH_DP * density
             val cardScale = (availW / refWidthPx).coerceIn(0.72f, 1.45f)
             val unit = density * cardScale
 
-            val inset = kotlin.math.round(BASE_INSET_DP * unit).coerceAtLeast(2f)
-            rightAnchorX = contentRight - inset
-            minLeftX = contentLeft + inset
-            startTopY = contentTop + inset
-            maxBottomY = contentTop + availH * 0.85f
+            val edgeInset = kotlin.math.round(EDGE_INSET_DP * density).coerceAtLeast(1f)
+            val bottomInset = kotlin.math.round(BOTTOM_CAM_INSET_DP * density).coerceAtLeast(1f)
+            leftAnchorX = contentLeft + edgeInset
+            maxRightX = (contentRight - edgeInset).coerceAtLeast(leftAnchorX + 1f)
+            startTopY = contentTop + edgeInset
+            bottomCamY = (contentBottom - bottomInset).coerceAtLeast(startTopY + 1f)
 
             pillHeight = kotlin.math.round(BASE_PILL_HEIGHT_DP * unit).coerceAtLeast(14f)
             cornerRadius = pillHeight * 0.5f
             gapY = kotlin.math.round(BASE_GAP_Y_DP * unit).coerceAtLeast(2f)
+            maxBottomY = if (hasCamBadge) {
+                (bottomCamY - pillHeight - gapY).coerceAtLeast(startTopY + pillHeight)
+            } else {
+                contentTop + availH * 0.85f
+            }
+
             val padX = kotlin.math.round(BASE_PAD_X_DP * unit).coerceAtLeast(4f)
             shadowOffset = kotlin.math.round(BASE_SHADOW_OFFSET_DP * unit).coerceAtLeast(1f)
 
@@ -643,7 +739,7 @@ object PosterBadgeOverlay {
 
             val baseTextPx = BASE_TEXT_SIZE_DP * unit
             val minTextPx = BASE_MIN_TEXT_SIZE_DP * unit
-            val maxPillWidth = ((availW - inset * 2f) * 0.94f).coerceAtLeast(pillHeight)
+            val maxPillWidth = ((availW - edgeInset * 2f) * 0.94f).coerceAtLeast(pillHeight)
             val maxTextWidth = (maxPillWidth - padX * 2f).coerceAtLeast(16f)
 
             textPaint.setShadowLayer(0.9f * unit, 0f, 0.5f * unit, 0x88000000.toInt())
@@ -658,12 +754,33 @@ object PosterBadgeOverlay {
                     textPaint.textSize = textSize
                     measured = textPaint.measureText(label)
                 }
-                val fm = textPaint.fontMetrics
+                textPaint.getFontMetrics(fontMetricsBuf)
                 pillTextSizes[i] = textSize
                 pillTextWidths[i] = measured
-                pillWidths[i] = kotlin.math.ceil((measured + padX * 2f).toDouble()).toFloat()
+                val effectiveMeasured = if (measured > 0f) measured else (baseTextPx * label.length * 0.55f)
+                pillWidths[i] = kotlin.math.ceil((effectiveMeasured + padX * 2f).toDouble()).toFloat()
                     .coerceAtMost(maxPillWidth)
-                pillBaselines[i] = pillHeight * 0.5f - (fm.ascent + fm.descent) * 0.5f
+                pillBaselines[i] = pillHeight * 0.5f - (fontMetricsBuf.ascent + fontMetricsBuf.descent) * 0.5f
+            }
+
+            if (hasCamBadge) {
+                var textSize = baseTextPx
+                textPaint.textSize = textSize
+                var measured = textPaint.measureText(CAM_BADGE_LABEL)
+                if (measured > maxTextWidth && measured > 0f) {
+                    textSize = (baseTextPx * (maxTextWidth / measured)).coerceAtLeast(minTextPx)
+                    textPaint.textSize = textSize
+                    measured = textPaint.measureText(CAM_BADGE_LABEL)
+                }
+                textPaint.getFontMetrics(fontMetricsBuf)
+                camTextSize = textSize
+                camTextWidth = measured
+                val effectiveMeasured = if (measured > 0f) measured else (baseTextPx * 2.1f)
+                camPillWidth = kotlin.math.ceil((effectiveMeasured + padX * 2f).toDouble()).toFloat()
+                    .coerceAtMost(maxPillWidth)
+                camBaseline = pillHeight * 0.5f - (fontMetricsBuf.ascent + fontMetricsBuf.descent) * 0.5f
+            } else {
+                camPillWidth = 0f
             }
         }
 
@@ -672,8 +789,41 @@ object PosterBadgeOverlay {
             cachedWidth = -1
         }
 
+        private fun drawPill(
+            canvas: Canvas,
+            leftX: Float,
+            topY: Float,
+            rightX: Float,
+            bottomY: Float,
+            bgColor: Int,
+            label: String,
+            textSize: Float,
+            textWidth: Float,
+            baselineOffset: Float,
+        ) {
+            val pillW = rightX - leftX
+            shadowRect.set(leftX, topY + shadowOffset, rightX, bottomY + shadowOffset)
+            pillRect.set(leftX, topY, rightX, bottomY)
+            borderRect.set(
+                leftX + borderHalfInset,
+                topY + borderHalfInset,
+                rightX - borderHalfInset,
+                bottomY - borderHalfInset,
+            )
+
+            bgPaint.color = bgColor
+            canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
+            canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, bgPaint)
+            canvas.drawRoundRect(borderRect, borderRadius, borderRadius, borderPaint)
+
+            textPaint.textSize = textSize
+            val textX = leftX + (pillW - textWidth) * 0.5f
+            val baselineY = topY + baselineOffset
+            canvas.drawText(label, textX, baselineY, textPaint)
+        }
+
         override fun draw(canvas: Canvas) {
-            if (pillCount == 0) return
+            if (pillCount == 0 && !hasCamBadge) return
             val view = imageViewRef.get() ?: return
             val expected = expectedDrawableRef.get()
             val current = view.drawable
@@ -708,30 +858,42 @@ object PosterBadgeOverlay {
                 if (label.isEmpty()) continue
 
                 val pillW = pillWidths[i]
-                val leftX = (rightAnchorX - pillW).coerceAtLeast(minLeftX)
-                val rightX = leftX + pillW
+                val leftX = leftAnchorX
+                val rightX = (leftX + pillW).coerceAtMost(maxRightX)
                 val bottomY = curY + pillHeight
 
-                shadowRect.set(leftX, curY + shadowOffset, rightX, bottomY + shadowOffset)
-                pillRect.set(leftX, curY, rightX, bottomY)
-                borderRect.set(
-                    leftX + borderHalfInset,
-                    curY + borderHalfInset,
-                    rightX - borderHalfInset,
-                    bottomY - borderHalfInset,
+                drawPill(
+                    canvas = canvas,
+                    leftX = leftX,
+                    topY = curY,
+                    rightX = rightX,
+                    bottomY = bottomY,
+                    bgColor = pillColors[i],
+                    label = label,
+                    textSize = pillTextSizes[i],
+                    textWidth = pillTextWidths[i],
+                    baselineOffset = pillBaselines[i],
                 )
 
-                bgPaint.color = pillColors[i]
-                canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
-                canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, bgPaint)
-                canvas.drawRoundRect(borderRect, borderRadius, borderRadius, borderPaint)
-
-                textPaint.textSize = pillTextSizes[i]
-                val textX = leftX + (pillW - pillTextWidths[i]) * 0.5f
-                val baselineY = curY + pillBaselines[i]
-                canvas.drawText(label, textX, baselineY, textPaint)
-
                 curY += pillHeight + gapY
+            }
+
+            if (hasCamBadge && camPillWidth > 0f) {
+                val camLeftX = (contentLeftX + (availWidth - camPillWidth) * 0.5f).coerceAtLeast(leftAnchorX)
+                val camRightX = (camLeftX + camPillWidth).coerceAtMost(maxRightX)
+                val camTopY = (bottomCamY - pillHeight).coerceAtLeast(contentTopY)
+                drawPill(
+                    canvas = canvas,
+                    leftX = camLeftX,
+                    topY = camTopY,
+                    rightX = camRightX,
+                    bottomY = bottomCamY,
+                    bgColor = CAM_PILL_COLOR,
+                    label = CAM_BADGE_LABEL,
+                    textSize = camTextSize,
+                    textWidth = camTextWidth,
+                    baselineOffset = camBaseline,
+                )
             }
         }
 

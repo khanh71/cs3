@@ -41,10 +41,12 @@ data class KhoPhimMovieListItemDto(
     val imageUrl: String? = null,
     @JsonProperty("year") val year: Any? = null,
     @JsonProperty("quality") val quality: String? = null,
+    @JsonProperty("vote_average") val voteAverage: Double? = null,
     @JsonProperty("has_seasons") val hasSeasons: Boolean? = null,
     @JsonProperty("episode_total") val episodeTotal: Int? = null,
     @JsonProperty("episode_current") val episodeCurrent: Int? = null,
     @JsonProperty("latest_episode") val latestEpisode: String? = null,
+    @Transient val precomputedScore: com.lagradost.cloudstream3.Score? = null,
 ) {
     fun resolvedPosterString(): String? = posterUrl
     fun resolvedThumbString(): String? = thumbUrl

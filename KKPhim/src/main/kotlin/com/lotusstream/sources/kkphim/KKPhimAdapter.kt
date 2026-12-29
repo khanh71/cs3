@@ -80,6 +80,7 @@ class KKPhimAdapter(
         "v1/api/quoc-gia/trung-quoc" to "Phim Trung Quốc",
         "v1/api/quoc-gia/han-quoc" to "Phim Hàn Quốc",
         "v1/api/quoc-gia/au-my" to "Phim Âu Mỹ",
+        "v1/api/danh-sach/phim-chieu-rap" to "Phim chiếu rạp",
     )
 
     data class FilterOptions(
@@ -802,6 +803,7 @@ class KKPhimAdapter(
             val tmdbId: Int,
             val tmdbSeason: Int,
             val rawImdbId: String?,
+            val score: com.lagradost.cloudstream3.Score?,
         )
 
         internal fun parseListStream(
@@ -939,6 +941,7 @@ class KKPhimAdapter(
                     currentEpisode = r.currentEpisode,
                     language = r.language,
                     tmdbType = r.resolvedTmdbType,
+                    score = r.score,
                 )
                 mappedItems.add(item)
 
@@ -1058,7 +1061,11 @@ class KKPhimAdapter(
             var tmdbId = 0
             var tmdbType: String? = null
             var tmdbSeason = 0
+            var tmdbVoteAvg = -1.0
+            var tmdbVoteCount = -1
             var rawImdbId: String? = null
+            var imdbVoteAvg = -1.0
+            var imdbVoteCount = -1
             var firstLastServer: String? = null
             var joinedLastServers: StringBuilder? = null
 
@@ -1108,6 +1115,8 @@ class KKPhimAdapter(
                                     "id" -> tmdbId = FastHttpClient.readNullableInt(p, tt) ?: 0
                                     "type" -> tmdbType = NguonCParser.readTrimmedScalar(p, tt)
                                     "season" -> tmdbSeason = FastHttpClient.readNullableInt(p, tt) ?: 0
+                                    "vote_average" -> tmdbVoteAvg = FastHttpClient.readScoreDoubleOrNeg(p, tt)
+                                    "vote_count" -> tmdbVoteCount = FastHttpClient.readNullableInt(p, tt) ?: -1
                                     else -> skipIfContainer(p, tt)
                                 }
                             }
@@ -1116,14 +1125,17 @@ class KKPhimAdapter(
                         }
                     }
                     "imdb" -> {
-                        if (collectHints && tmdbId <= 0 && t == JsonToken.START_OBJECT) {
+                        val needImdbId = collectHints && tmdbId <= 0
+                        val hasTmdbScore = tmdbVoteAvg in 0.1..10.0 && tmdbVoteCount != 0
+                        if ((needImdbId || !hasTmdbScore) && t == JsonToken.START_OBJECT) {
                             while (p.nextToken() != JsonToken.END_OBJECT) {
                                 val imf = p.currentName ?: continue
                                 val imt = p.nextToken() ?: break
-                                if (imf == "id") {
-                                    rawImdbId = NguonCParser.readTrimmedScalar(p, imt)
-                                } else {
-                                    skipIfContainer(p, imt)
+                                when (imf) {
+                                    "id" -> if (needImdbId) rawImdbId = NguonCParser.readTrimmedScalar(p, imt) else skipIfContainer(p, imt)
+                                    "vote_average" -> imdbVoteAvg = FastHttpClient.readScoreDoubleOrNeg(p, imt)
+                                    "vote_count" -> imdbVoteCount = FastHttpClient.readNullableInt(p, imt) ?: -1
+                                    else -> skipIfContainer(p, imt)
                                 }
                             }
                         } else {
@@ -1205,6 +1217,7 @@ class KKPhimAdapter(
                 tmdbId = tmdbId,
                 tmdbSeason = tmdbSeason,
                 rawImdbId = rawImdbId,
+                score = NguonCParser.resolveApiVoteScore(tmdbVoteAvg, tmdbVoteCount, imdbVoteAvg, imdbVoteCount),
             )
         }
 

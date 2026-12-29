@@ -632,4 +632,98 @@ class NguonCOptimizationTest {
         assertEquals("ok", res2?.items?.single()?.slug)
         api.close()
     }
+
+    @Test
+    fun topLeftFlushBadgesBottomCenterCamAndZeroExternalCallsOnListScore() = runBlocking {
+        // 1. Flyweight Score pool returns identical pre-allocated instances with zero boxing
+        val s1 = NguonCParser.scoreFrom10Fast(7.91)
+        val s2 = NguonCParser.scoreFrom10Fast(7.89)
+        assertNotNull(s1)
+        assertTrue("Flyweight Score pool must reuse identical instance for 7.9", s1 === s2)
+        assertEquals(7.9, s1!!.toDouble(10), 0.05)
+        assertNull(NguonCParser.scoreFrom10Fast(0.0))
+        assertNull(NguonCParser.scoreFrom10Fast(-1.0))
+
+        // 2. Fast zero-Regex CAM detector + bitmask composition
+        assertTrue(NguonCParser.hasCamQualityFast("HDCAM", "Full"))
+        assertTrue(NguonCParser.hasCamQualityFast("HD-CAM", null))
+        assertTrue(NguonCParser.hasCamQualityFast("CamRip", null))
+        assertTrue(NguonCParser.hasCamQualityFast("HD", "Full CAM"))
+        assertTrue(NguonCParser.hasCamQualityFast("HDTC", null))
+        assertTrue(NguonCParser.hasCamQualityFast("HDTS", null))
+        assertFalse(NguonCParser.hasCamQualityFast("FHD", "Full"))
+        assertFalse(NguonCParser.hasCamQualityFast("4K", "Hoàn tất (12/12)"))
+        assertFalse(NguonCParser.hasCamQualityFast("Camera", "Scam"))
+
+        val camPhuDeMask = NguonCParser.computePosterBadgeMask("Vietsub", "Full", isCam = true)
+        assertEquals(20, camPhuDeMask) // PHU_DE(4) | CAM(16)
+        assertTrue(NguonCParser.hasCamBadge(camPhuDeMask))
+        assertEquals(listOf("Phụ đề"), NguonCParser.badgesFromMask(camPhuDeMask).map { it.displayText })
+
+        // 3. Layout geometry verification: top-left pill sits flush at 1dp (3px @ 3.0x), CAM centered at bottom
+        val stubCtx = android.content.ContextWrapper(null)
+        val stubView = android.widget.ImageView(stubCtx)
+        val stubDrawable = object : android.graphics.drawable.Drawable() {
+            override fun draw(canvas: android.graphics.Canvas) {}
+            override fun setAlpha(alpha: Int) {}
+            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.OPAQUE
+        }
+        val overlayDrawable = PosterBadgeOverlay.PosterBadgeDrawable(
+            badgeMask = camPhuDeMask,
+            imageView = stubView,
+            expectedDrawable = stubDrawable,
+        )
+        val layout = overlayDrawable.computeLayoutForBounds(w = 556, h = 938, density = 3.0f)
+        assertEquals(1, layout.topLeftPills.size)
+        val topPill = layout.topLeftPills.single()
+        assertEquals("Top-left pill must sit flush at 1dp (3px @ 3.0x) from top edge", 3f, topPill.top, 0.01f)
+        assertEquals("Top-left pill must sit flush at 1dp (3px @ 3.0x) from left edge", 3f, topPill.left, 0.01f)
+
+        val camRect = layout.bottomCenterCamPill
+        assertNotNull("Bottom-center CAM pill must be present when BADGE_BIT_CAM is set", camRect)
+        assertEquals("CAM pill must be horizontally centered in poster frame", 556f * 0.5f, (camRect!!.left + camRect.right) * 0.5f, 0.6f)
+        assertEquals("CAM pill must sit near bottom edge (1.5dp = 5px @ 3.0x)", 938f - 5f, camRect.bottom, 1.0f)
+
+        // 4. NguonC list/search: omits Phim chiếu rạp 404 row, suppresses native card.quality on CAM, and fires 0 TMDB calls
+        val hitUrls = Collections.synchronizedList(ArrayList<String>())
+        val ncListJson = """
+            {
+              "status": "success",
+              "paginate": {"current_page": 1, "total_page": 1},
+              "items": [
+                {
+                  "name": "Avengers: Ngày Tận Thế",
+                  "original_name": "Avengers: Doomsday",
+                  "slug": "avengers-ngay-tan-the",
+                  "thumb_url_webp": "https://img.nguonc.com/avengers.webp",
+                  "quality": "HDCAM",
+                  "total_episodes": 1,
+                  "current_episode": "Full",
+                  "language": "Vietsub",
+                  "tmdb": {"type": "movie", "id": 1003596}
+                }
+              ]
+            }
+        """.trimIndent()
+        val api = NguonCApi(
+            httpFetcher = { url, _, _ ->
+                hitUrls.add(url)
+                NguonCApi.HttpResult(200, ncListJson)
+            }
+        )
+        val provider = NguonCProvider(api = api)
+        assertEquals("NguonC must keep 8 valid rows without a 404 phim-chieu-rap row", 8, provider.mainPage.size)
+
+        val home = provider.getMainPage(1, MainPageRequest("Phim lẻ", "films/danh-sach/phim-le", false))
+        val card = home.items.single().list.single()
+        assertNull("Native top-left SearchResponse.quality must be null because CAM is drawn at bottom-center", card.quality)
+        assertNull("Score must be null when NguonC API omits vote_average", card.score)
+        assertEquals("https://img.nguonc.com/avengers.webp#lotus_badge=20", card.posterUrl)
+        assertTrue("Must fire ZERO TMDB/IMDb requests on getMainPage: $hitUrls", hitUrls.none { it.contains("themoviedb") || it.contains("cinemeta") })
+
+        provider.close()
+        api.close()
+    }
 }

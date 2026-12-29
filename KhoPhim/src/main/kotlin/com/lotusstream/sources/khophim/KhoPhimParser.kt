@@ -57,6 +57,7 @@ object KhoPhimParser {
         "category/country/trung-quoc" to "Phim Trung Quốc",
         "category/country/han-quoc" to "Phim Hàn Quốc",
         "category/country/au-my" to "Phim Âu Mỹ",
+        "category/movie_type/phim-chieu-rap" to "Phim chiếu rạp",
     )
 
     private val SLUG_PATH_EXTRACT_REGEX = Regex("""/(?:phim|movies)/([^/?#]+)""", RegexOption.IGNORE_CASE)
@@ -491,6 +492,7 @@ object KhoPhimParser {
         var fallbackThumbUrl: String? = null
         var fallbackImageUrl: String? = null
         var quality: String? = null
+        var voteAvg = -1.0
         var hasSeasons: Boolean? = null
         var episodeTotal: Int? = null
         var episodeCurrent: Int? = null
@@ -541,6 +543,7 @@ object KhoPhimParser {
                     }
                 }
                 "quality" -> quality = NguonCParser.readTrimmedScalar(p, t)
+                "vote_average" -> voteAvg = FastHttpClient.readScoreDoubleOrNeg(p, t)
                 "has_seasons" -> hasSeasons = FastHttpClient.readNullableBoolean(p, t)
                 "episode_total" -> episodeTotal = FastHttpClient.readNullableInt(p, t)
                 "episode_current" -> episodeCurrent = FastHttpClient.readNullableInt(p, t)
@@ -567,6 +570,7 @@ object KhoPhimParser {
             episodeTotal = episodeTotal,
             episodeCurrent = episodeCurrent,
             latestEpisode = latestEpisode,
+            precomputedScore = NguonCParser.scoreFrom10Fast(voteAvg),
         )
     }
 
@@ -627,15 +631,22 @@ object KhoPhimParser {
             val languageJoined = joinNonBlankLanguagesFast(item.languages)
             val currentEpMarker = deriveListCurrentEpisodeMarker(item)
             val hasExplicitBadgeData = languageJoined != null || currentEpMarker != null
+            val isCam = NguonCParser.hasCamQualityFast(item.quality, item.latestEpisode)
 
-            val finalPosterUrl = if (verticalPoster != null && hasExplicitBadgeData) {
-                val badgeMask = NguonCParser.computePosterBadgeMask(languageJoined, currentEpMarker)
-                PosterBadgeOverlay.buildPosterUrl(rawPosterUrl = verticalPoster, badgeMask = badgeMask)
-            } else {
-                verticalPoster
+            val finalPosterUrl = when {
+                verticalPoster == null -> null
+                hasExplicitBadgeData -> {
+                    val badgeMask = NguonCParser.computePosterBadgeMask(languageJoined, currentEpMarker, isCam = isCam)
+                    PosterBadgeOverlay.buildPosterUrl(rawPosterUrl = verticalPoster, badgeMask = badgeMask)
+                }
+                isCam -> PosterBadgeOverlay.buildPosterUrl(
+                    rawPosterUrl = verticalPoster,
+                    badgeMask = NguonCParser.BADGE_BIT_NO_AUDIO or NguonCParser.BADGE_BIT_CAM,
+                )
+                else -> verticalPoster
             }
 
-            val searchQuality = NguonCParser.parseSearchQuality(item.quality, item.latestEpisode)
+            val cardScore = item.precomputedScore ?: item.voteAverage?.let { NguonCParser.scoreFrom10Fast(it) }
             val isSeries = classifyListItemIsSeriesFlags(item, catalogIsMovie, catalogIsSeries)
 
             val rawId = item.id
@@ -658,7 +669,7 @@ object KhoPhimParser {
                 ) {
                     this.posterUrl = finalPosterUrl
                     this.posterHeaders = posterHeaders
-                    this.quality = searchQuality
+                    this.score = cardScore
                 }
             } else {
                 newMovieSearchResponse(
@@ -669,7 +680,7 @@ object KhoPhimParser {
                 ) {
                     this.posterUrl = finalPosterUrl
                     this.posterHeaders = posterHeaders
-                    this.quality = searchQuality
+                    this.score = cardScore
                 }
             }
             out.add(card)

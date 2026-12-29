@@ -1,6 +1,7 @@
 package com.lotusstream.sources.vsmov
 
 import com.lagradost.cloudstream3.AnimeSearchResponse
+import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
@@ -547,6 +548,79 @@ class VSMOVOptimizationTest {
         subProvider.close()
         subResolver.close()
         subAdapter.close()
+        enrichment.close()
+    }
+
+    @Test
+    fun vsmovExposesTheatricalRowMapsStringScoresAndNoAudioCamWithoutExternalCalls() = runBlocking {
+        val hitUrls = Collections.synchronizedList(ArrayList<String>())
+        val chieuRapJson = """
+            {
+              "status": true,
+              "items": [
+                {
+                  "_id": 56281,
+                  "name": "Jumanji: Thế Giới Đảo Chiều",
+                  "origin_name": "Jumanji: Open World",
+                  "slug": "jumanji-the-gioi-dao-chieu",
+                  "thumb_url": "https://vsmov.com/storage/images/jumanji.jpg",
+                  "quality": "HDCAM",
+                  "tmdb": {"type": "movie", "id": "1260649", "vote_average": "6.9", "vote_count": 91},
+                  "imdb": {"id": "tt26735127"}
+                },
+                {
+                  "_id": 54710,
+                  "name": "Phim Chưa Đánh Giá",
+                  "origin_name": "Unrated Film",
+                  "slug": "phim-chua-danh-gia",
+                  "thumb_url": "https://vsmov.com/storage/images/unrated.jpg",
+                  "tmdb": {"type": "movie", "id": "326973", "vote_average": "0.0", "vote_count": 0}
+                }
+              ],
+              "pagination": {"totalItems": 2, "totalItemsPerPage": 24, "currentPage": 1, "totalPages": 1}
+            }
+        """.trimIndent()
+
+        val enrichment = NguonCApi(
+            httpFetcher = { url, _, _ ->
+                hitUrls.add(url)
+                NguonCApi.HttpResult(500, "")
+            }
+        )
+        val adapter = VSMOVAdapter(
+            httpFetcher = { url, _, _ ->
+                hitUrls.add(url)
+                NguonCApi.HttpResult(200, chieuRapJson)
+            }
+        )
+        val provider = VSMOVProvider(vsmovAdapter = adapter, enrichmentApi = enrichment)
+
+        assertEquals(9, provider.mainPage.size)
+        val lastRow = provider.mainPage.last()
+        assertEquals("Phim chiếu rạp", lastRow.name)
+        assertEquals("danh-sach/chieu-rap", lastRow.data)
+
+        val homeCards = provider.getMainPage(1, MainPageRequest(lastRow.name, lastRow.data, lastRow.horizontalImages)).items.single().list
+        assertEquals(2, homeCards.size)
+        assertEquals(6.9, homeCards[0].score!!.toDouble(10), 0.05)
+        assertNull(homeCards[0].quality)
+        // BADGE_BIT_NO_AUDIO (32) | BADGE_BIT_CAM (16) = 48 -> draws ONLY bottom-center CAM, zero false top-left Trailer pill!
+        assertEquals("https://vsmov.com/storage/images/jumanji.jpg#lotus_badge=48", homeCards[0].posterUrl)
+        assertTrue(com.lotusstream.NguonCParser.badgesFromMask(48).isEmpty())
+        assertTrue(com.lotusstream.NguonCParser.hasCamBadge(48))
+
+        assertNull(homeCards[1].score)
+        assertEquals("https://vsmov.com/storage/images/unrated.jpg", homeCards[1].posterUrl)
+
+        val searchCards = provider.search("jumanji", 1).items
+        assertEquals(6.9, searchCards[0].score!!.toDouble(10), 0.05)
+        assertTrue(
+            "Must fire ZERO external TMDB/IMDb requests on VSMOV list/search: $hitUrls",
+            hitUrls.none { it.contains("themoviedb") || it.contains("cinemeta") },
+        )
+
+        provider.close()
+        adapter.close()
         enrichment.close()
     }
 }

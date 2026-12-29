@@ -562,4 +562,100 @@ class KKPhimOptimizationTest {
         val discontinuityCount = res.playlist.lineSequence().count { it.trim() == "#EXT-X-DISCONTINUITY" }
         assertEquals(2, discontinuityCount)
     }
+
+    @Test
+    fun kkPhimExposesTheatricalRowMapsSourceApiScoresAndBottomCamWithoutExternalCalls() = runBlocking {
+        val hitUrls = Collections.synchronizedList(ArrayList<String>())
+        val theatricalJson = """
+            {
+              "status": true,
+              "data": {
+                "APP_DOMAIN_CDN_IMAGE": "https://phimimg.com",
+                "items": [
+                  {
+                    "name": "Avengers: Ngày Tận Thế",
+                    "slug": "biet-doi-sieu-anh-hung-5-ngay-tan-the",
+                    "origin_name": "Avengers: Doomsday",
+                    "type": "single",
+                    "poster_url": "uploads/avengers-poster.webp",
+                    "episode_current": "Full",
+                    "quality": "CAM",
+                    "lang": "Vietsub",
+                    "tmdb": {"id": "1003596", "type": "movie", "vote_average": 7.4, "vote_count": 97},
+                    "imdb": {"id": "tt21357150", "vote_average": 0, "vote_count": 0}
+                  },
+                  {
+                    "name": "Phim Chỉ Có Điểm IMDb",
+                    "slug": "phim-chi-co-imdb",
+                    "origin_name": "IMDb Score Only",
+                    "type": "single",
+                    "poster_url": "uploads/imdb-only.webp",
+                    "episode_current": "Full",
+                    "quality": "FHD",
+                    "lang": "Thuyết Minh",
+                    "tmdb": {"id": "9991", "type": "movie", "vote_average": 0, "vote_count": 0},
+                    "imdb": {"id": "tt43515101", "vote_average": 8.1, "vote_count": 1200}
+                  },
+                  {
+                    "name": "Phim Chưa Có Điểm",
+                    "slug": "phim-chua-co-diem",
+                    "type": "single",
+                    "poster_url": "uploads/unrated.webp",
+                    "episode_current": "Trailer",
+                    "quality": "HD",
+                    "lang": "Vietsub",
+                    "tmdb": {"id": "9992", "type": "movie", "vote_average": 0, "vote_count": 0},
+                    "imdb": {"id": null, "vote_average": 0, "vote_count": 0}
+                  }
+                ],
+                "params": {"pagination": {"totalItems": 3, "totalItemsPerPage": 24, "currentPage": 1, "totalPages": 1}}
+              }
+            }
+        """.trimIndent()
+
+        val enrichment = NguonCApi(
+            httpFetcher = { url, _, _ ->
+                hitUrls.add(url)
+                NguonCApi.HttpResult(500, "")
+            }
+        )
+        val adapter = KKPhimAdapter(
+            httpFetcher = { url, _, _ ->
+                hitUrls.add(url)
+                NguonCApi.HttpResult(200, theatricalJson)
+            }
+        )
+        val provider = KKPhimProvider(kkPhimAdapter = adapter, enrichmentApi = enrichment)
+
+        // 1. "Phim chiếu rạp" is the last row on KKPhim homepage
+        assertEquals(9, provider.mainPage.size)
+        val lastRow = provider.mainPage.last()
+        assertEquals("Phim chiếu rạp", lastRow.name)
+        assertEquals("v1/api/danh-sach/phim-chieu-rap", lastRow.data)
+
+        // 2. Homepage & Search map API score directly (TMDB -> IMDb fallback -> null) & encode CAM bit without external HTTP calls
+        val homeResp = provider.getMainPage(1, MainPageRequest(lastRow.name, lastRow.data, lastRow.horizontalImages))
+        val cards = homeResp.items.single().list
+        assertEquals(3, cards.size)
+
+        assertEquals(7.4, cards[0].score!!.toDouble(10), 0.05)
+        assertNull("Native top-left quality must be null when CAM is drawn at bottom-center", cards[0].quality)
+        assertEquals("https://phimimg.com/uploads/avengers-poster.webp#lotus_badge=20", cards[0].posterUrl)
+
+        assertEquals(8.1, cards[1].score!!.toDouble(10), 0.05)
+        assertEquals("https://phimimg.com/uploads/imdb-only.webp#lotus_badge=2", cards[1].posterUrl)
+
+        assertNull(cards[2].score)
+
+        val searchCards = provider.search("avengers", 1).items
+        assertEquals(7.4, searchCards[0].score!!.toDouble(10), 0.05)
+        assertTrue(
+            "Must NEVER call TMDB/IMDb/Cinemeta during getMainPage or search: $hitUrls",
+            hitUrls.none { it.contains("themoviedb") || it.contains("cinemeta") || it.contains("imdb") },
+        )
+
+        provider.close()
+        adapter.close()
+        enrichment.close()
+    }
 }

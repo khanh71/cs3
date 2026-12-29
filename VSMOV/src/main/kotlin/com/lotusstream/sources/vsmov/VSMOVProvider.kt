@@ -445,7 +445,7 @@ class VSMOVProvider(
             val itemUrl = "$mainUrlClean/phim/$slug"
             val verticalPoster = NguonCParser.normalizeHttpUrl(item.thumbUrl, mainUrlClean)
                 ?: NguonCParser.normalizeHttpUrl(item.posterUrl, mainUrlClean)
-            val searchQuality = NguonCParser.parseSearchQuality(item.quality, item.currentEpisode)
+            val isCam = NguonCParser.hasCamQualityFast(item.quality, item.currentEpisode)
             val foldedCur = NguonCParser.foldVietnameseAscii(item.currentEpisode)
             val isSeries = NguonCParser.isSeriesFromListItemWithFoldedCur(
                 item = item,
@@ -455,15 +455,22 @@ class VSMOVProvider(
                 tmdbTypeHint = item.tmdbType,
             )
 
-            // Only attach #lotus_badge=<mask> when list item genuinely includes language or episode status
+            // Only attach audio badges when list item genuinely includes language or episode status
             // (never start LocalHlsProxy or render false "Trailer" badges when VSMOV omits status fields).
             val hasExplicitBadgeFields = !item.language.isNullOrBlank() || !item.currentEpisode.isNullOrBlank()
-            val finalPosterUrl = if (verticalPoster != null && hasExplicitBadgeFields) {
-                val badgeMask = NguonCParser.computePosterBadgeMaskFromFoldedCur(item.language, foldedCur)
-                PosterBadgeOverlay.buildPosterUrl(rawPosterUrl = verticalPoster, badgeMask = badgeMask)
-            } else {
-                verticalPoster
+            val finalPosterUrl = when {
+                verticalPoster == null -> null
+                hasExplicitBadgeFields -> {
+                    val badgeMask = NguonCParser.computePosterBadgeMaskFromFoldedCur(item.language, foldedCur, isCam = isCam)
+                    PosterBadgeOverlay.buildPosterUrl(rawPosterUrl = verticalPoster, badgeMask = badgeMask)
+                }
+                isCam -> PosterBadgeOverlay.buildPosterUrl(
+                    rawPosterUrl = verticalPoster,
+                    badgeMask = NguonCParser.BADGE_BIT_NO_AUDIO or NguonCParser.BADGE_BIT_CAM,
+                )
+                else -> verticalPoster
             }
+            val itemScore = item.score
 
             val card = if (isSeries) {
                 newAnimeSearchResponse(
@@ -474,7 +481,7 @@ class VSMOVProvider(
                 ) {
                     this.posterUrl = finalPosterUrl
                     this.posterHeaders = posterHeaders
-                    this.quality = searchQuality
+                    this.score = itemScore
                 }
             } else {
                 newMovieSearchResponse(
@@ -485,7 +492,7 @@ class VSMOVProvider(
                 ) {
                     this.posterUrl = finalPosterUrl
                     this.posterHeaders = posterHeaders
-                    this.quality = searchQuality
+                    this.score = itemScore
                 }
             }
             result.add(card)

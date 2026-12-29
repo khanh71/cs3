@@ -540,6 +540,67 @@ object FastHttpClient {
         }
     }
 
+    /**
+     * Zero-boxing primitive `Double` reader for API rating fields (`vote_average`).
+     * Returns `-1.0` when null, blank, non-numeric, or a container token.
+     */
+    fun readScoreDoubleOrNeg(p: JsonParser, token: JsonToken? = p.currentToken): Double {
+        return when (token) {
+            null, JsonToken.VALUE_NULL -> -1.0
+            JsonToken.VALUE_NUMBER_FLOAT -> runCatching { p.doubleValue }.getOrDefault(-1.0)
+            JsonToken.VALUE_NUMBER_INT -> runCatching { p.intValue.toDouble() }.getOrDefault(-1.0)
+            JsonToken.VALUE_STRING -> parseFastScoreDecimal(p.text)
+            JsonToken.START_OBJECT, JsonToken.START_ARRAY -> {
+                p.skipChildren()
+                -1.0
+            }
+            else -> -1.0
+        }
+    }
+
+    internal fun parseFastScoreDecimal(raw: String?): Double {
+        if (raw == null) return -1.0
+        val len = raw.length
+        var s = 0
+        while (s < len && raw[s].isWhitespace()) s++
+        var e = len
+        while (e > s && raw[e - 1].isWhitespace()) e--
+        if (s >= e) return -1.0
+
+        var intPart = 0L
+        var fracPart = 0L
+        var fracDiv = 1.0
+        var seenDot = false
+        var seenDigit = false
+
+        for (i in s until e) {
+            val c = raw[i]
+            if (c in '0'..'9') {
+                seenDigit = true
+                val d = (c.code - 48).toLong()
+                if (!seenDot) {
+                    if (intPart > 1000L) return -1.0
+                    intPart = intPart * 10L + d
+                } else if (fracDiv < 1_000_000.0) {
+                    fracPart = fracPart * 10L + d
+                    fracDiv *= 10.0
+                }
+            } else if ((c == '.' || c == ',') && !seenDot) {
+                seenDot = true
+            } else if (c == 'e' || c == 'E' || c == '+' || c == '-') {
+                return raw.substring(s, e).replace(',', '.').toDoubleOrNull() ?: -1.0
+            } else {
+                return -1.0
+            }
+        }
+        if (!seenDigit) return -1.0
+        return if (!seenDot || fracPart == 0L) {
+            intPart.toDouble()
+        } else {
+            intPart.toDouble() + (fracPart.toDouble() / fracDiv)
+        }
+    }
+
     fun readNullableBoolean(p: JsonParser, token: JsonToken? = p.currentToken): Boolean? {
         return when (token) {
             null, JsonToken.VALUE_NULL -> null

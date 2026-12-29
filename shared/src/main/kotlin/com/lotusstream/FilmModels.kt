@@ -49,6 +49,7 @@ data class FilmItem(
     @JsonProperty("current_episode") val currentEpisode: String? = null,
     @JsonProperty("language") val language: String? = null,
     @Transient val tmdbType: String? = null,
+    @Transient val score: com.lagradost.cloudstream3.Score? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)

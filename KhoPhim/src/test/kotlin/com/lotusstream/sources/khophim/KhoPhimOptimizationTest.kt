@@ -741,8 +741,10 @@ class KhoPhimOptimizationTest {
             t.join(500)
         }
 
-        // 4. Negative category slug cache + clearCache() reset + MANDATORY_HOME_CATALOGS fixed spelling
+        // 4. Negative category slug cache + clearCache() reset + MANDATORY_HOME_CATALOGS fixed spelling & Phim chiếu rạp row
+        assertEquals(9, KhoPhimParser.MANDATORY_HOME_CATALOGS.size)
         assertTrue(KhoPhimParser.MANDATORY_HOME_CATALOGS.any { it.first == "category/genre/chuong-trinh-truyen-hinh" })
+        assertEquals("category/movie_type/phim-chieu-rap" to "Phim chiếu rạp", KhoPhimParser.MANDATORY_HOME_CATALOGS.last())
         val catApiHits = Collections.synchronizedList(ArrayList<String>())
         val apiCat = KhoPhimApi(
             explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
@@ -766,5 +768,98 @@ class KhoPhimOptimizationTest {
         apiCat.getMoviesByCategory(KhoPhimApi.CategoryType.GENRE, "khong-ton-tai", page = 1)
         assertEquals("clearCache() must clear resolvedCategorySlugs", 2, catApiHits.count { it.contains("/categories/genre") })
         apiCat.close()
+    }
+
+    @Test
+    fun khoPhimMapsVoteAverageScoreBottomCamAndMultiplexesAll9HomeRowsWithoutExternalCalls() = runBlocking {
+        val hitUrls = Collections.synchronizedList(ArrayList<String>())
+        val activeFlightCount = AtomicInteger(0)
+        val peakFlightCount = AtomicInteger(0)
+
+        val pagedJson = """
+            {
+              "status": "success",
+              "page": 1,
+              "page_size": 24,
+              "total": 2,
+              "items": [
+                {
+                  "item_type": "movie",
+                  "id": 1662,
+                  "slug": "minions-quai-vat",
+                  "title": "Minions and Monsters",
+                  "origin_name": "Minions and Monsters",
+                  "languages": ["Vietsub"],
+                  "poster_url": "https://image.tmdb.org/t/p/original/minions.jpg",
+                  "quality": "CAM",
+                  "vote_average": 6.883,
+                  "has_seasons": false,
+                  "episode_total": 1,
+                  "episode_current": 1,
+                  "latest_episode": "Full"
+                },
+                {
+                  "item_type": "movie",
+                  "id": 1663,
+                  "slug": "unrated-movie",
+                  "title": "Phim Chưa Có Điểm",
+                  "languages": ["Thuyết Minh"],
+                  "poster_url": "https://image.tmdb.org/t/p/original/unrated.jpg",
+                  "quality": "FHD",
+                  "vote_average": 0.0,
+                  "has_seasons": false,
+                  "episode_total": 1,
+                  "episode_current": 1,
+                  "latest_episode": "Full"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val enricher = KhoPhimEnricher(
+            httpFetcher = { url, _, _ ->
+                hitUrls.add(url)
+                NguonCApi.HttpResult(500, "")
+            }
+        )
+        val api = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { url, _, _ ->
+                hitUrls.add(url)
+                val cur = activeFlightCount.incrementAndGet()
+                peakFlightCount.updateAndGet { prev -> maxOf(prev, cur) }
+                delay(35)
+                activeFlightCount.decrementAndGet()
+                NguonCApi.HttpResult(200, pagedJson)
+            }
+        )
+        val provider = KhoPhimProvider(api = api, enricher = enricher)
+        assertEquals(9, provider.mainPage.size)
+        assertEquals("Phim chiếu rạp", provider.mainPage.last().name)
+
+        // Launch all 9 homepage rows concurrently -> requestGate(9) allows all 9 in 1 single wave!
+        val allNineResponses = coroutineScope {
+            provider.mainPage.map { row ->
+                async { provider.getMainPage(1, MainPageRequest(row.name, row.data, row.horizontalImages)) }
+            }.map { it.await() }
+        }
+        assertEquals(9, allNineResponses.size)
+        assertEquals("All 9 homepage rows must multiplex concurrently in 1 wave", 9, peakFlightCount.get())
+
+        val cards = allNineResponses.last().items.single().list
+        assertEquals(2, cards.size)
+        assertEquals(6.9, cards[0].score!!.toDouble(10), 0.05)
+        assertNull(cards[0].quality)
+        assertEquals("https://image.tmdb.org/t/p/w500/minions.jpg#lotus_badge=20", cards[0].posterUrl)
+        assertNull(cards[1].score)
+
+        val searchCards = provider.search("minions", 1).items
+        assertEquals(6.9, searchCards[0].score!!.toDouble(10), 0.05)
+        assertTrue(
+            "Must fire ZERO external TMDB/Cinemeta calls during KhoPhim getMainPage & search: $hitUrls",
+            hitUrls.none { it.contains("themoviedb") || it.contains("cinemeta") },
+        )
+
+        provider.close()
     }
 }
