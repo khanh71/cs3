@@ -27,16 +27,30 @@ class KKPhimProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        // Prewarm TMDB in parallel with detail request: lightweight /movie/{tmdbId}/credits for single movies
-        // with tmdbId > 0, or bundled /{type}/{tmdbId} + /season for TV series.
-        enrichmentApi.prewarmExternalMetaBySlug(
-            slugOrUrl = url,
-            sourceSiteUrl = kkPhimAdapter.siteUrl,
-            sourceApiBaseUrl = kkPhimAdapter.apiBaseUrl,
-            seriesOnly = true,
-        )
-        val bundle = kkPhimAdapter.getFilmDetailBundle(url) ?: return null
-        val detail = bundle.detailResponse.movie ?: return null
+        // Only prewarm TMDB when `/phim/{slug}` is not already cached in memory;
+        // keep a handle so any mismatched speculative prewarm is cancelled immediately upon detail arrival.
+        val cachedBundle = kkPhimAdapter.getCachedFilmDetailBundle(url)
+        val prewarmHandle = if (cachedBundle == null) {
+            enrichmentApi.prewarmExternalMetaBySlug(
+                slugOrUrl = url,
+                sourceSiteUrl = kkPhimAdapter.siteUrl,
+                sourceApiBaseUrl = kkPhimAdapter.apiBaseUrl,
+                seriesOnly = true,
+            )
+        } else {
+            null
+        }
+
+        val bundle = cachedBundle ?: kkPhimAdapter.getFilmDetailBundle(url)
+        if (bundle == null) {
+            prewarmHandle?.cancel()
+            return null
+        }
+        val detail = bundle.detailResponse.movie
+        if (detail == null) {
+            prewarmHandle?.cancel()
+            return null
+        }
         val extra = bundle.extra
         val preparsed = NguonCParser.preparseDetail(detail, tmdbTypeHint = extra.tmdbType)
 
@@ -45,16 +59,21 @@ class KKPhimProvider(
         }
         val hasDescription = NguonCParser.cleanHtmlDescription(detail.description) != null
         val hasActors = extra.actors.isNotEmpty()
+        val tmdbId = extra.tmdbId?.takeIf { it > 0 }
         val hasImages = !detail.thumbUrl.isNullOrBlank() || !detail.posterUrl.isNullOrBlank()
 
         val skipExternalEnrichment = !preparsed.isSeries &&
             apiScore != null &&
             hasDescription &&
-            hasActors &&
+            (hasActors || tmdbId != null) &&
             hasImages
 
         val externalMeta = if (skipExternalEnrichment) {
-            val tmdbId = extra.tmdbId?.takeIf { it > 0 }
+            if (prewarmHandle != null &&
+                (prewarmHandle.kind != NguonCApi.PrewarmKind.MOVIE_CREDITS_ONLY || prewarmHandle.tmdbId != (tmdbId ?: 0))
+            ) {
+                prewarmHandle.cancel()
+            }
             if (tmdbId != null) {
                 val tmdbActors = enrichmentApi.fetchTmdbCastOnly(
                     tmdbId = tmdbId,
@@ -66,6 +85,13 @@ class KKPhimProvider(
                 null
             }
         } else {
+            if (prewarmHandle != null) {
+                val mismatched = prewarmHandle.kind == NguonCApi.PrewarmKind.MOVIE_CREDITS_ONLY ||
+                    (!preparsed.isSeries && prewarmHandle.kind == NguonCApi.PrewarmKind.FULL_SERIES_BUNDLE)
+                if (mismatched) {
+                    prewarmHandle.cancel()
+                }
+            }
             enrichmentApi.fetchExternalMeta(
                 detail = detail,
                 isSeries = preparsed.isSeries,
@@ -80,11 +106,6 @@ class KKPhimProvider(
             )
         }
 
-        val fallbackActors = NguonCParser.buildActorDataFromNames(
-            actors = extra.actors,
-            directors = extra.directors,
-        ).take(NguonCApi.MAX_CAST_MEMBERS)
-
         return toLoadResponse(
             detail = detail,
             externalMeta = externalMeta,
@@ -93,7 +114,8 @@ class KKPhimProvider(
             imdbId = extra.imdbId,
             trailerUrl = extra.trailerUrl,
             fallbackScoreOutOf10 = apiScore,
-            extraActors = fallbackActors,
+            cleanActorNames = extra.actors,
+            cleanDirectorNames = extra.directors,
         )
     }
 }

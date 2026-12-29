@@ -18,9 +18,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lotusstream.NguonCParser.mapDistinctSearchResponses
 import com.lotusstream.NguonCParser.toLoadResponse
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Direct Cloudstream Provider for Nguồn C (https://phim.nguonc.com).
@@ -234,88 +233,54 @@ class NguonCProvider(
         )
         if (orderedSources.isEmpty()) return false
 
-        // Fast path for single-source payloads (standard per-server Episode tabs & single-server Movies):
-        // avoids spawning extra child coroutines while still guarding against duplicate emissions.
-        if (orderedSources.size == 1) {
-            val emittedSubUrls = HashSet<String>()
-            val emittedLinkUrls = HashSet<String>()
-            return try {
-                resolver.resolveSourceAndEmit(
+        val emitLock = Any()
+        val emittedSubUrls = HashSet<String>()
+        val emittedLinkUrls = HashSet<String>()
+        val emittedAny = AtomicBoolean(false)
+
+        val immediateSubtitleCallback: (SubtitleFile) -> Unit = { sub ->
+            if (sub.url.isNotBlank()) {
+                val shouldEmit = synchronized(emitLock) { emittedSubUrls.add(sub.url) }
+                if (shouldEmit) {
+                    subtitleCallback(sub)
+                }
+            }
+        }
+        val immediateLinkCallback: (ExtractorLink) -> Unit = { link ->
+            if (link.url.isNotBlank()) {
+                val shouldEmit = synchronized(emitLock) { emittedLinkUrls.add(link.url) }
+                if (shouldEmit) {
+                    emittedAny.set(true)
+                    callback(link)
+                }
+            }
+        }
+
+        // Decode only the highest-priority / selected source first and emit immediately upon resolution;
+        // lazily fall back to secondary/backup servers only if the primary source fails to yield a playable link.
+        for (source in orderedSources) {
+            try {
+                val ok = resolver.resolveSourceAndEmit(
                     providerName = name,
                     movieSlug = payload.movieSlug,
                     qualityHint = payload.quality,
-                    source = orderedSources[0],
-                    subtitleCallback = { sub ->
-                        if (sub.url.isNotBlank() && emittedSubUrls.add(sub.url)) {
-                            subtitleCallback(sub)
-                        }
-                    },
-                    callback = { link ->
-                        if (link.url.isNotBlank() && emittedLinkUrls.add(link.url)) {
-                            callback(link)
-                        }
-                    },
-                ) && emittedLinkUrls.isNotEmpty()
+                    source = source,
+                    isCasting = isCasting,
+                    subtitleCallback = immediateSubtitleCallback,
+                    callback = immediateLinkCallback,
+                )
+                if (ok && emittedAny.get()) {
+                    return true
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
                 logError(e)
-                false
+                if (emittedAny.get()) return true
             }
         }
 
-        data class SourceResolution(
-            val succeeded: Boolean,
-            val subtitles: List<SubtitleFile>,
-            val links: List<ExtractorLink>,
-        )
-
-        // Resolve multiple servers concurrently with bounded concurrency using Cloudstream's non-blocking `amap`,
-        // then emit in deterministic priority order: Lồng tiếng -> Thuyết minh -> Phụ đề -> other servers.
-        val concurrencyGate = Semaphore(MAX_CONCURRENT_LINK_RESOLUTIONS)
-        val resolutions = orderedSources.amap { source ->
-            concurrencyGate.withPermit {
-                val localSubs = ArrayList<SubtitleFile>(2)
-                val localLinks = ArrayList<ExtractorLink>(2)
-                val ok = try {
-                    resolver.resolveSourceAndEmit(
-                        providerName = name,
-                        movieSlug = payload.movieSlug,
-                        qualityHint = payload.quality,
-                        source = source,
-                        subtitleCallback = { synchronized(localSubs) { localSubs.add(it) } },
-                        callback = { synchronized(localLinks) { localLinks.add(it) } },
-                    )
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    logError(e)
-                    false
-                }
-                SourceResolution(ok && localLinks.isNotEmpty(), localSubs, localLinks)
-            }
-        }
-
-        var emittedAny = false
-        val emittedSubUrls = HashSet<String>()
-        val emittedLinkUrls = HashSet<String>()
-        for (res in resolutions) {
-            if (res.succeeded) {
-                for (sub in res.subtitles) {
-                    if (sub.url.isNotBlank() && emittedSubUrls.add(sub.url)) {
-                        subtitleCallback(sub)
-                    }
-                }
-                for (link in res.links) {
-                    if (link.url.isNotBlank() && emittedLinkUrls.add(link.url)) {
-                        emittedAny = true
-                        callback(link)
-                    }
-                }
-            }
-        }
-
-        return emittedAny
+        return emittedAny.get()
     }
 
     private fun deduplicateSourcesPreservingPriority(sources: List<FilmServerSource>): List<FilmServerSource> {
@@ -323,18 +288,14 @@ class NguonCProvider(
         val seenKeys = HashSet<String>(sources.size * 2)
         val unique = ArrayList<FilmServerSource>(sources.size)
         for (src in sources) {
-            val embedNorm = src.embed?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val m3u8Norm = src.m3u8?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            if (embedNorm.isEmpty() && m3u8Norm.isEmpty()) continue
-            val key = "$embedNorm|$m3u8Norm"
+            val embedNorm = src.embed?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (m3u8Norm.isEmpty() && embedNorm.isEmpty()) continue
+            val key = if (m3u8Norm.isNotEmpty()) "m3u8:$m3u8Norm" else "embed:$embedNorm"
             if (seenKeys.add(key)) {
                 unique.add(src)
             }
         }
         return unique
-    }
-
-    companion object {
-        private const val MAX_CONCURRENT_LINK_RESOLUTIONS = 4
     }
 }

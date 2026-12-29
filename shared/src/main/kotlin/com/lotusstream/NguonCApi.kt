@@ -18,6 +18,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import java.io.InputStream
 import java.net.URLEncoder
 import java.util.LinkedHashMap
 import java.util.Locale
@@ -96,10 +97,27 @@ class NguonCApi(
         }
     }
 
+    enum class PrewarmKind {
+        MOVIE_CREDITS_ONLY,
+        FULL_SERIES_BUNDLE,
+        FULL_MOVIE_BUNDLE,
+        IMDB_FIND,
+    }
+
+    class PrewarmHandle(
+        val kind: PrewarmKind,
+        val tmdbId: Int,
+        private val job: kotlinx.coroutines.Job,
+    ) {
+        fun cancel() {
+            job.cancel()
+        }
+    }
+
     private val inFlightLock = Any()
-    private val inFlightRequests = HashMap<String, Deferred<CacheEntry?>>()
-    private val inFlightListRequests = HashMap<String, Deferred<FilmListResponse?>>()
-    private val inFlightExternalMeta = HashMap<String, Deferred<NguonCParser.ExternalMeta>>()
+    private val inFlightRequests = HashMap<String, FastHttpClient.CoalescedFlight<CacheEntry?>>()
+    private val inFlightListRequests = HashMap<String, FastHttpClient.CoalescedFlight<FilmListResponse?>>()
+    private val inFlightExternalMeta = HashMap<String, FastHttpClient.CoalescedFlight<NguonCParser.ExternalMeta>>()
 
     @Volatile
     private var ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -184,32 +202,38 @@ class NguonCApi(
         sourceSiteUrl: String = siteUrl,
         sourceApiBaseUrl: String = apiBaseUrl,
         seriesOnly: Boolean = false,
-    ) {
+    ): PrewarmHandle? {
         val slug = NguonCParser.extractSlug(slugOrUrl, sourceSiteUrl, sourceApiBaseUrl)
             ?.lowercase(Locale.ROOT)
-            ?.takeIf { it.isNotEmpty() } ?: return
+            ?.takeIf { it.isNotEmpty() } ?: return null
 
         var packedHint = 0L
         var rawImdb: String? = null
         synchronized(hintLock) {
-            val found = tmdbHints[slug] ?: return
+            val found = tmdbHints[slug] ?: return null
             packedHint = found
             if (unpackTmdbId(found) <= 0) {
                 rawImdb = rawImdbHints[slug]
             }
         }
 
-        val likelyIsSeries = unpackIsSeries(packedHint)
         val tmdbId = unpackTmdbId(packedHint)
+        // Do not speculatively hit /movie/{id}/credits or /tv/{id} if list item had no reliable media-type signal
+        if (tmdbId > 0 && !unpackIsTypeKnown(packedHint)) {
+            return null
+        }
+
+        val likelyIsSeries = unpackIsSeries(packedHint)
         val tmdbType = unpackTmdbType(packedHint)
         if (seriesOnly && !likelyIsSeries) {
             if (tmdbId > 0) {
                 val mediaType = tmdbType ?: "movie"
-                ensureIoScope().launch {
+                val job = ensureIoScope().launch {
                     runCatching { fetchTmdbCreditsParsed(mediaType, tmdbId, "vi-VN") }
                 }
+                return PrewarmHandle(PrewarmKind.MOVIE_CREDITS_ONLY, tmdbId, job)
             }
-            return
+            return null
         }
 
         val tmdbSeason = unpackTmdbSeason(packedHint)
@@ -219,31 +243,42 @@ class NguonCApi(
         val now = System.currentTimeMillis()
         synchronized(externalMetaCacheLock) {
             val hit = externalMetaCache[cacheKey]
-            if (hit != null && now < hit.expiresAtMs) return
+            if (hit != null && now < hit.expiresAtMs) return null
         }
 
         val scope = ensureIoScope()
         if (tmdbId > 0) {
             val preferredType = if (likelyIsSeries) "tv" else "movie"
-            scope.launch {
-                runCatching { fetchTmdbMediaBundle(preferredType, tmdbId, "vi-VN") }
+            val seasonGuess = if (likelyIsSeries && (tmdbType == null || tmdbType == "tv")) {
+                if (tmdbSeason > 0) tmdbSeason else inferSeasonFromSlug(slug)
+            } else {
+                0
             }
-            if (likelyIsSeries && (tmdbType == null || tmdbType == "tv")) {
-                val seasonGuess = if (tmdbSeason > 0) tmdbSeason else inferSeasonFromSlug(slug)
-                scope.launch {
-                    runCatching { fetchTmdbSeason(tmdbId, seasonGuess, "vi-VN") }
-                }
-            }
-        } else if (validImdb != null) {
-            val findUrl = "$TMDB_API_BASE_URL/find/$validImdb?api_key=$TMDB_API_KEY&external_source=imdb_id&language=vi-VN"
-            scope.launch {
-                runCatching {
-                    getParsedExternalCached(findUrl, EXTERNAL_META_CACHE_TTL_MS) { raw ->
-                        runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(raw) }.getOrNull()
+            val job = scope.launch {
+                coroutineScope {
+                    launch { runCatching { fetchTmdbMediaBundle(preferredType, tmdbId, "vi-VN") } }
+                    if (seasonGuess > 0) {
+                        launch { runCatching { fetchTmdbSeason(tmdbId, seasonGuess, "vi-VN") } }
                     }
                 }
             }
+            val kind = if (likelyIsSeries) PrewarmKind.FULL_SERIES_BUNDLE else PrewarmKind.FULL_MOVIE_BUNDLE
+            return PrewarmHandle(kind, tmdbId, job)
+        } else if (validImdb != null) {
+            val findUrl = "$TMDB_API_BASE_URL/find/$validImdb?api_key=$TMDB_API_KEY&external_source=imdb_id&language=vi-VN"
+            val job = scope.launch {
+                runCatching {
+                    getParsedExternalCached(
+                        url = findUrl,
+                        ttlMs = EXTERNAL_META_CACHE_TTL_MS,
+                        streamParser = { stream -> runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(stream) }.getOrNull() },
+                        stringParser = { raw -> runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(raw) }.getOrNull() },
+                    )
+                }
+            }
+            return PrewarmHandle(PrewarmKind.IMDB_FIND, 0, job)
         }
+        return null
     }
 
     private fun inferSeasonFromSlug(slug: String): Int {
@@ -359,11 +394,41 @@ class NguonCApi(
 
     /** Fire-and-forget warm-up of the next catalog page; shares in-flight coalescing. */
     fun prefetchCatalogPage(endpointPath: String, page: Int) {
-        ensureIoScope().launch { runCatching { getFilmsByEndpointPath(endpointPath, page) } }
+        val cleanPath = endpointPath.trim('/')
+        if (cleanPath.isBlank()) return
+        val safePage = page.coerceAtLeast(1)
+        val separator = if (cleanPath.contains('?')) '&' else '?'
+        val url = "$apiBaseUrl/$cleanPath${separator}page=$safePage"
+        ensureIoScope().launch {
+            runCatching {
+                fetchListCoalesced(
+                    url = url,
+                    catalogPath = cleanPath,
+                    recordHints = true,
+                    includeOriginName = false,
+                    isPrefetch = true,
+                )
+            }
+        }
     }
 
     fun prefetchSearchPage(keyword: String, page: Int) {
-        ensureIoScope().launch { runCatching { searchFilms(keyword, page) } }
+        val normalized = keyword.trim().replace(WHITESPACE_REGEX, " ")
+        if (normalized.isBlank()) return
+        val safePage = page.coerceAtLeast(1)
+        val encodedKeyword = URLEncoder.encode(normalized, "UTF-8")
+        val url = "$apiBaseUrl/films/search?keyword=$encodedKeyword&page=$safePage"
+        ensureIoScope().launch {
+            runCatching {
+                fetchListCoalesced(
+                    url = url,
+                    catalogPath = null,
+                    recordHints = true,
+                    includeOriginName = true,
+                    isPrefetch = true,
+                )
+            }
+        }
     }
 
     /**
@@ -394,7 +459,15 @@ class NguonCApi(
         val slug = NguonCParser.extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
         val encodedSlug = encodePathSegment(slug)
         val url = "$apiBaseUrl/film/$encodedSlug"
-        val entry = getJsonEntryCached(url, DETAIL_CACHE_TTL_MS)
+        val entry = getParsedOrStreamEntryCached(
+            url = url,
+            ttlMs = DETAIL_CACHE_TTL_MS,
+            timeoutSec = REQUEST_TIMEOUT_SECONDS,
+            maxAttempts = MAX_ATTEMPTS,
+            allowDiskCache = false,
+            streamParser = { stream -> NguonCParser.parseDetailBundleStream(stream) },
+            stringParser = { raw -> NguonCParser.parseDetailBundle(raw) },
+        )
         return parseCachedDetailBundle(entry)
     }
 
@@ -602,45 +675,34 @@ class NguonCApi(
             if (cacheKey == null) {
                 resolveExternalMetaInternal(detail, isSeries, preparsed, effectiveRefs, allowTitleSearch)
             } else {
-                var cachedHit: NguonCParser.ExternalMeta? = null
-                val deferred: Deferred<NguonCParser.ExternalMeta>? = synchronized(inFlightLock) {
-                    val now = System.currentTimeMillis()
+                FastHttpClient.awaitCoalescedFlight(
+                    key = cacheKey,
+                    lock = inFlightLock,
+                    map = inFlightExternalMeta,
+                    scopeProvider = ::ensureIoScope,
+                    fastPathCheck = {
+                        val now = System.currentTimeMillis()
+                        synchronized(externalMetaCacheLock) {
+                            val hit = externalMetaCache[cacheKey]
+                            if (hit != null && now < hit.expiresAtMs) hit.meta else null
+                        }
+                    },
+                ) {
+                    val resolved = resolveExternalMetaInternal(
+                        detail = detail,
+                        isSeries = isSeries,
+                        preparsed = preparsed,
+                        externalRefs = effectiveRefs,
+                        allowTitleSearch = allowTitleSearch,
+                    )
                     synchronized(externalMetaCacheLock) {
-                        val hit = externalMetaCache[cacheKey]
-                        if (hit != null && now < hit.expiresAtMs) {
-                            cachedHit = hit.meta
-                            return@synchronized null
-                        }
+                        externalMetaCache[cacheKey] = ExternalMetaCacheEntry(
+                            meta = resolved,
+                            expiresAtMs = System.currentTimeMillis() + EXTERNAL_META_CACHE_TTL_MS,
+                        )
                     }
-                    inFlightExternalMeta[cacheKey] ?: run {
-                        lateinit var created: Deferred<NguonCParser.ExternalMeta>
-                        created = ensureIoScope().async {
-                            try {
-                                val resolved = resolveExternalMetaInternal(
-                                    detail = detail,
-                                    isSeries = isSeries,
-                                    preparsed = preparsed,
-                                    externalRefs = effectiveRefs,
-                                    allowTitleSearch = allowTitleSearch,
-                                )
-                                synchronized(externalMetaCacheLock) {
-                                    externalMetaCache[cacheKey] = ExternalMetaCacheEntry(
-                                        meta = resolved,
-                                        expiresAtMs = System.currentTimeMillis() + EXTERNAL_META_CACHE_TTL_MS,
-                                    )
-                                }
-                                resolved
-                            } finally {
-                                synchronized(inFlightLock) {
-                                    inFlightExternalMeta.remove(cacheKey, created)
-                                }
-                            }
-                        }
-                        inFlightExternalMeta[cacheKey] = created
-                        created
-                    }
+                    resolved
                 }
-                cachedHit ?: deferred?.await() ?: NguonCParser.ExternalMeta()
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -701,9 +763,12 @@ class NguonCApi(
         // 2. Fallback to IMDb -> TMDB /find/{imdb_id}
         if (mediaBundleVi == null && imdbId != null) {
             val findUrl = "$TMDB_API_BASE_URL/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id&language=vi-VN"
-            val findResp = getParsedExternalCached(findUrl, EXTERNAL_META_CACHE_TTL_MS) { raw ->
-                runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(raw) }.getOrNull()
-            }
+            val findResp = getParsedExternalCached(
+                url = findUrl,
+                ttlMs = EXTERNAL_META_CACHE_TTL_MS,
+                streamParser = { stream -> runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(stream) }.getOrNull() },
+                stringParser = { raw -> runCatching { NguonCParser.mapper.readValue<TmdbFindResponse>(raw) }.getOrNull() },
+            )
             val hitPair: Pair<String, Int>? = if (isSeries) {
                 findResp?.tvResults?.firstOrNull()?.id?.let { "tv" to it }
                     ?: findResp?.movieResults?.firstOrNull()?.id?.let { "movie" to it }
@@ -742,9 +807,12 @@ class NguonCApi(
                     else -> "&first_air_date_year=$expectedYear"
                 }
                 val searchUrl = "$TMDB_API_BASE_URL/search/$preferredType?api_key=$TMDB_API_KEY&language=vi-VN&query=$encodedQ$yearParam"
-                val firstId = getParsedExternalCached(searchUrl, EXTERNAL_META_CACHE_TTL_MS) { raw ->
-                    runCatching { NguonCParser.mapper.readValue<TmdbSearchResponse>(raw) }.getOrNull()
-                }?.results?.firstOrNull()?.id
+                val firstId = getParsedExternalCached(
+                    url = searchUrl,
+                    ttlMs = EXTERNAL_META_CACHE_TTL_MS,
+                    streamParser = { stream -> runCatching { NguonCParser.mapper.readValue<TmdbSearchResponse>(stream) }.getOrNull() },
+                    stringParser = { raw -> runCatching { NguonCParser.mapper.readValue<TmdbSearchResponse>(raw) }.getOrNull() },
+                )?.results?.firstOrNull()?.id
                 if (firstId != null && firstId > 0) {
                     mediaBundleVi = if (preferredType == "tv") {
                         val inferredSeason = NguonCParser.inferTargetSeasonNumber(detail, tmdbSeasonHint)
@@ -1192,9 +1260,12 @@ class NguonCApi(
         language: String,
     ): TmdbSeasonDetailResponse? {
         val url = "$TMDB_API_BASE_URL/tv/$tmdbId/season/$seasonNumber?api_key=$TMDB_API_KEY&language=$language"
-        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
-            runCatching { NguonCParser.mapper.readValue<TmdbSeasonDetailResponse>(body) }.getOrNull()
-        }
+        return getParsedExternalCached(
+            url = url,
+            ttlMs = EXTERNAL_META_CACHE_TTL_MS,
+            streamParser = { stream -> runCatching { NguonCParser.mapper.readValue<TmdbSeasonDetailResponse>(stream) }.getOrNull() },
+            stringParser = { body -> runCatching { NguonCParser.mapper.readValue<TmdbSeasonDetailResponse>(body) }.getOrNull() },
+        )
     }
 
     private data class RawCastEntry(
@@ -1351,6 +1422,16 @@ class NguonCApi(
         }
     }
 
+    private fun toParsedTmdbMedia(parsed: TmdbMediaResponse?): ParsedTmdbMedia? {
+        val valid = parsed?.takeIf { (it.id ?: 0) > 0 } ?: return null
+        val topCast = extractMergedTmdbCast(valid)
+        // Drop credits trees from cached heap once top-10 cast is extracted
+        return ParsedTmdbMedia(
+            media = valid.copy(credits = null, aggregateCredits = null),
+            topCast = topCast,
+        )
+    }
+
     private suspend fun fetchTmdbMediaBundle(
         mediaType: String,
         tmdbId: Int,
@@ -1362,17 +1443,21 @@ class NguonCApi(
             "credits,release_dates"
         }
         val url = "$TMDB_API_BASE_URL/$mediaType/$tmdbId?api_key=$TMDB_API_KEY&language=$language&append_to_response=$append"
-        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
-            val parsed = runCatching { NguonCParser.mapper.readValue<TmdbMediaResponse>(body) }.getOrNull()
-                ?.takeIf { (it.id ?: 0) > 0 }
-                ?: return@getParsedExternalCached null
-            val topCast = extractMergedTmdbCast(parsed)
-            // Drop credits trees from cached heap once top-10 cast is extracted
-            ParsedTmdbMedia(
-                media = parsed.copy(credits = null, aggregateCredits = null),
-                topCast = topCast,
-            )
-        }
+        return getParsedExternalCached(
+            url = url,
+            ttlMs = EXTERNAL_META_CACHE_TTL_MS,
+            streamParser = { stream -> toParsedTmdbMedia(runCatching { NguonCParser.mapper.readValue<TmdbMediaResponse>(stream) }.getOrNull()) },
+            stringParser = { body -> toParsedTmdbMedia(runCatching { NguonCParser.mapper.readValue<TmdbMediaResponse>(body) }.getOrNull()) },
+        )
+    }
+
+    private fun toParsedTmdbCredits(tmdbId: Int, credits: TmdbCreditsResponse?): ParsedTmdbCredits? {
+        if (credits == null) return null
+        val topCast = extractMergedTmdbCast(TmdbMediaResponse(id = tmdbId, credits = credits))
+        return ParsedTmdbCredits(
+            topCast = topCast,
+            byPersonId = if (topCast.isEmpty()) emptyMap() else topCast.associateBy { it.personId },
+        )
     }
 
     private suspend fun fetchTmdbCreditsParsed(
@@ -1382,15 +1467,12 @@ class NguonCApi(
     ): ParsedTmdbCredits? {
         val normalizedType = if (mediaType == "tv") "tv" else "movie"
         val url = "$TMDB_API_BASE_URL/$normalizedType/$tmdbId/credits?api_key=$TMDB_API_KEY&language=$language"
-        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
-            val credits = runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull()
-                ?: return@getParsedExternalCached null
-            val topCast = extractMergedTmdbCast(TmdbMediaResponse(id = tmdbId, credits = credits))
-            ParsedTmdbCredits(
-                topCast = topCast,
-                byPersonId = if (topCast.isEmpty()) emptyMap() else topCast.associateBy { it.personId },
-            )
-        }
+        return getParsedExternalCached(
+            url = url,
+            ttlMs = EXTERNAL_META_CACHE_TTL_MS,
+            streamParser = { stream -> toParsedTmdbCredits(tmdbId, runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(stream) }.getOrNull()) },
+            stringParser = { body -> toParsedTmdbCredits(tmdbId, runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull()) },
+        )
     }
 
     private suspend fun fetchTmdbCreditsMapOnly(
@@ -1412,9 +1494,9 @@ class NguonCApi(
             url = url,
             ttlMs = EXTERNAL_META_CACHE_TTL_MS,
             timeoutSec = CINEMETA_TIMEOUT_SECONDS,
-        ) { body ->
-            runCatching { NguonCParser.mapper.readValue<CinemetaResponse>(body) }.getOrNull()?.meta
-        }
+            streamParser = { stream -> runCatching { NguonCParser.mapper.readValue<CinemetaResponse>(stream) }.getOrNull()?.meta },
+            stringParser = { body -> runCatching { NguonCParser.mapper.readValue<CinemetaResponse>(body) }.getOrNull()?.meta },
+        )
     }
 
     private fun extractCinemetaImdbScore(meta: CinemetaMeta?): Double? {
@@ -1453,20 +1535,20 @@ class NguonCApi(
         ttlMs: Long,
         timeoutSec: Long = EXTERNAL_META_TIMEOUT_SECONDS,
         maxAttempts: Int = 1,
-        parser: (String) -> T?,
+        streamParser: (InputStream) -> T?,
+        stringParser: (String) -> T?,
     ): T? {
-        val entry = getJsonEntryCached(url, ttlMs, timeoutSec, maxAttempts) ?: return null
+        val entry = getParsedOrStreamEntryCached(
+            url = url,
+            ttlMs = ttlMs,
+            timeoutSec = timeoutSec,
+            maxAttempts = maxAttempts,
+            allowDiskCache = true,
+            streamParser = streamParser,
+            stringParser = stringParser,
+        ) ?: return null
         @Suppress("UNCHECKED_CAST")
-        (entry.parsed as? T)?.let { return it }
-        synchronized(entry) {
-            @Suppress("UNCHECKED_CAST")
-            (entry.parsed as? T)?.let { return it }
-            val raw = entry.body ?: return null
-            return parser(raw)?.also { parsedObj ->
-                entry.parsed = parsedObj
-                entry.body = null // Release raw JSON string immediately to eliminate heap bloat
-            }
-        }
+        return entry.parsed as? T
     }
 
     /**
@@ -1479,42 +1561,33 @@ class NguonCApi(
         catalogPath: String? = null,
         recordHints: Boolean = true,
         includeOriginName: Boolean = false,
+        isPrefetch: Boolean = false,
     ): FilmListResponse? {
-        val deferred: Deferred<FilmListResponse?> = synchronized(inFlightLock) {
-            inFlightListRequests[url] ?: run {
-                lateinit var created: Deferred<FilmListResponse?>
-                created = ensureIoScope().async {
-                    try {
-                        val hintSink = if (recordHints) this@NguonCApi else null
-                        if (httpFetcher != null) {
-                            val raw = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
-                            NguonCParser.parseListResponse(
-                                json = raw,
-                                catalogPath = catalogPath,
-                                hintSink = hintSink,
-                                includeOriginName = includeOriginName,
-                            )
-                        } else {
-                            fetchListStreamWithSingleRetry(
-                                url = url,
-                                catalogPath = catalogPath,
-                                hintSink = hintSink,
-                                includeOriginName = includeOriginName,
-                            )
-                        }
-                    } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlightListRequests[url] === created) {
-                                inFlightListRequests.remove(url)
-                            }
-                        }
-                    }
-                }
-                inFlightListRequests[url] = created
-                created
+        return FastHttpClient.awaitCoalescedFlight(
+            key = url,
+            lock = inFlightLock,
+            map = inFlightListRequests,
+            scopeProvider = ::ensureIoScope,
+            backgroundPinned = isPrefetch,
+        ) {
+            val hintSink = if (recordHints) this@NguonCApi else null
+            if (httpFetcher != null) {
+                val raw = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
+                NguonCParser.parseListResponse(
+                    json = raw,
+                    catalogPath = catalogPath,
+                    hintSink = hintSink,
+                    includeOriginName = includeOriginName,
+                )
+            } else {
+                fetchListStreamWithSingleRetry(
+                    url = url,
+                    catalogPath = catalogPath,
+                    hintSink = hintSink,
+                    includeOriginName = includeOriginName,
+                )
             }
         }
-        return deferred.await()
     }
 
     private suspend fun fetchListStreamWithSingleRetry(
@@ -1558,11 +1631,14 @@ class NguonCApi(
         return null
     }
 
-    private suspend fun getJsonEntryCached(
+    private suspend fun <T : Any> getParsedOrStreamEntryCached(
         url: String,
         ttlMs: Long,
-        timeoutSec: Long = REQUEST_TIMEOUT_SECONDS,
-        maxAttempts: Int = MAX_ATTEMPTS,
+        timeoutSec: Long,
+        maxAttempts: Int,
+        allowDiskCache: Boolean,
+        streamParser: (InputStream) -> T?,
+        stringParser: (String) -> T?,
     ): CacheEntry? {
         val now = System.currentTimeMillis()
         synchronized(cacheLock) {
@@ -1576,48 +1652,84 @@ class NguonCApi(
             }
         }
 
-        var immediateHit: CacheEntry? = null
-        val deferred: Deferred<CacheEntry?>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(cacheLock) {
-                val hit = metadataCache[url]
-                if (hit != null && recheckNow < hit.expiresAtMs) {
-                    immediateHit = hit
-                    return@synchronized null
+        return FastHttpClient.awaitCoalescedFlight(
+            key = url,
+            lock = inFlightLock,
+            map = inFlightRequests,
+            scopeProvider = ::ensureIoScope,
+            fastPathCheck = {
+                val recheckNow = System.currentTimeMillis()
+                synchronized(cacheLock) {
+                    val hit = metadataCache[url]
+                    if (hit != null && recheckNow < hit.expiresAtMs) hit else null
                 }
+            },
+        ) {
+            val parsedObj: T? = if (httpFetcher != null) {
+                val fetched = fetchWithSingleRetry(url, timeoutSec, maxAttempts)
+                if (fetched != null) stringParser(fetched) else null
+            } else {
+                fetchStreamObjectWithRetry(
+                    url = url,
+                    okHeaders = if (allowDiskCache) externalOkHeaders else nguonCOkHeaders,
+                    timeoutSec = timeoutSec,
+                    maxAttempts = maxAttempts,
+                    allowDiskCache = allowDiskCache,
+                    streamParser = streamParser,
+                )
             }
-            inFlightRequests[url] ?: run {
-                lateinit var created: Deferred<CacheEntry?>
-                created = ensureIoScope().async {
-                    try {
-                        val fetched = fetchWithSingleRetry(url, timeoutSec, maxAttempts)
-                        if (fetched != null) {
-                            val entry = CacheEntry(
-                                body = fetched,
-                                expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
-                            )
-                            if (ttlMs > 0L) {
-                                synchronized(cacheLock) {
-                                    metadataCache[url] = entry
-                                }
-                            }
-                            entry
-                        } else {
-                            null
-                        }
-                    } finally {
-                        synchronized(inFlightLock) {
-                            inFlightRequests.remove(url, created)
-                        }
+            if (parsedObj != null) {
+                val entry = CacheEntry(
+                    body = null,
+                    expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
+                    parsed = parsedObj,
+                )
+                if (ttlMs > 0L) {
+                    synchronized(cacheLock) {
+                        metadataCache[url] = entry
                     }
                 }
-                inFlightRequests[url] = created
-                created
+                entry
+            } else {
+                null
             }
         }
+    }
 
-        immediateHit?.let { return it }
-        return deferred?.await()
+    private suspend fun <T : Any> fetchStreamObjectWithRetry(
+        url: String,
+        okHeaders: okhttp3.Headers,
+        timeoutSec: Long,
+        maxAttempts: Int,
+        allowDiskCache: Boolean,
+        streamParser: (InputStream) -> T?,
+    ): T? {
+        var attempt = 0
+        while (attempt < maxAttempts) {
+            attempt++
+            when (
+                val outcome = FastHttpClient.executeStreamingGet(
+                    url = url,
+                    headers = okHeaders,
+                    timeoutSec = timeoutSec,
+                    allowDiskCache = allowDiskCache,
+                    streamParser = streamParser,
+                )
+            ) {
+                is FastHttpClient.StreamOutcome.Success -> return outcome.data
+                is FastHttpClient.StreamOutcome.HttpError -> {
+                    when (outcome.code) {
+                        500, 502, 503, 504 -> if (attempt < maxAttempts) delay(RETRY_DELAY_MS)
+                        else -> return null
+                    }
+                }
+                FastHttpClient.StreamOutcome.InvalidBody -> return null
+                FastHttpClient.StreamOutcome.NetworkFailure -> {
+                    if (attempt < maxAttempts) delay(RETRY_DELAY_MS)
+                }
+            }
+        }
+        return null
     }
 
     private suspend fun fetchWithSingleRetry(
@@ -1701,6 +1813,7 @@ class NguonCApi(
         private const val HINT_FLAG_IS_SERIES = 1L shl 32
         private const val HINT_FLAG_TYPE_TV = 1L shl 33
         private const val HINT_FLAG_TYPE_MOVIE = 1L shl 34
+        private const val HINT_FLAG_TYPE_UNKNOWN = 1L shl 35
         private const val HINT_SEASON_SHIFT = 40
         private const val HINT_SEASON_MASK = 0xFFFFL
 
@@ -1709,9 +1822,11 @@ class NguonCApi(
             likelyIsSeries: Boolean,
             tmdbType: String? = null,
             tmdbSeason: Int = 0,
+            typeKnown: Boolean = true,
         ): Long {
             var packed = (tmdbId.coerceAtLeast(0).toLong()) and HINT_TMDB_ID_MASK
             if (likelyIsSeries) packed = packed or HINT_FLAG_IS_SERIES
+            if (!typeKnown) packed = packed or HINT_FLAG_TYPE_UNKNOWN
             when {
                 tmdbType.equals("tv", ignoreCase = true) -> packed = packed or HINT_FLAG_TYPE_TV
                 tmdbType.equals("movie", ignoreCase = true) -> packed = packed or HINT_FLAG_TYPE_MOVIE
@@ -1724,6 +1839,7 @@ class NguonCApi(
 
         internal fun unpackTmdbId(packed: Long): Int = (packed and HINT_TMDB_ID_MASK).toInt()
         internal fun unpackIsSeries(packed: Long): Boolean = (packed and HINT_FLAG_IS_SERIES) != 0L
+        internal fun unpackIsTypeKnown(packed: Long): Boolean = (packed and HINT_FLAG_TYPE_UNKNOWN) == 0L
         internal fun unpackTmdbSeason(packed: Long): Int = ((packed ushr HINT_SEASON_SHIFT) and HINT_SEASON_MASK).toInt()
         internal fun unpackTmdbType(packed: Long): String? = when {
             (packed and HINT_FLAG_TYPE_TV) != 0L -> "tv"

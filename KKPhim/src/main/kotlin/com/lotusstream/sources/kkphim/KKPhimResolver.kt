@@ -15,14 +15,7 @@ import com.lotusstream.NguonCParser
 import com.lotusstream.NguonCResolver
 import com.lotusstream.adapter.SourceStreamResolver
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
 import java.net.URI
@@ -32,22 +25,9 @@ import java.util.Locale
 /**
  * Stream resolver dedicated to KKPhim (`https://kkphim1.com` / `https://phimapi.com`).
  *
- * Key design differences from [NguonCResolver]:
- * 1. Direct M3U8 First (Zero StreamC / Embed Overhead):
- *    - KKPhim returns direct playable `.m3u8` stream URLs in `link_m3u8` (e.g. `https://a.kvp1226.com/.../index.m3u8`,
- *      `https://v7.kkphimplayer261206.com/.../index.m3u8`, `https://s6.kkphimplayer6.com/.../index.m3u8`).
- *    - Distinguishes direct `.m3u8`/`.mp4` streams from `player.phimapi.com/player/?url=...` HTML wrappers,
- *      never triggering redundant StreamC bootstrap POSTs or HTML scrapes when a direct stream is present.
- *    - If `link_m3u8` is missing on an older entry, extracts the `url` query parameter from `player.phimapi.com`
- *      without loading the web iframe player.
- * 2. Local Client-Side HLS Ad Segment Filtering (Zero External VPS / Proxy):
- *    - Validates HTTP 200 & `#EXTM3U` on the direct playlist (handling redirects, 15s timeout, 1 retry on 5xx,
- *      and expiring/dead link rejection without cross-session stream caching).
- *    - Registers verified `#EXTM3U` playlists in [LocalHlsProxy] with `adFilterEnabled = true` and
- *      `proxyDisguisedSegmentsOnly = true`, so master -> variant `.m3u8` playlists are filtered on the fly
- *      by [com.lotusstream.hls.HlsAdFilter] while clean `.ts` segments stream directly from KKPhim's CDN over HTTPS/HTTP2.
- *    - When casting (`isCasting = true`, e.g. Chromecast which cannot reach phone `127.0.0.1`), emits the
- *      verified upstream HTTPS `.m3u8` directly so casting continues to work reliably.
+ * Production path registers lazy Master `.m3u8` URLs directly in [LocalHlsProxy] with zero
+ * `CoroutineScope` / `inFlightPlaylists` heap allocations, zero duplicate URL normalization,
+ * and zero redundant loopback header maps on `127.0.0.1` `ExtractorLink`s.
  */
 class KKPhimStreamResolver(
     private val siteUrl: String = KKPhimAdapter.DEFAULT_SITE_URL,
@@ -68,31 +48,12 @@ class KKPhimStreamResolver(
         val proxiedUrl: String,
         val directEffectiveUrl: String,
         val referer: String,
-        val headers: Map<String, String>,
+        val directHeaders: Map<String, String>,
         val detectedQuality: Int?,
     )
 
-    private val inFlightLock = Any()
-    private val inFlightPlaylists = HashMap<String, Deferred<VerifiedHlsStream?>>()
-
-    @Volatile
-    private var resolveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    private fun ensureResolveScope(): CoroutineScope {
-        val current = resolveScope
-        if (current.isActive) return current
-        synchronized(inFlightLock) {
-            val recheck = resolveScope
-            if (recheck.isActive) return recheck
-            return CoroutineScope(SupervisorJob() + Dispatchers.IO).also { resolveScope = it }
-        }
-    }
-
     override fun close() {
-        synchronized(inFlightLock) {
-            inFlightPlaylists.clear()
-            resolveScope.cancel()
-        }
+        // Stateless in production (`LocalHlsProxy` owns lazy playlist lifecycle).
     }
 
     override fun canHandle(source: FilmServerSource): Boolean {
@@ -128,12 +89,12 @@ class KKPhimStreamResolver(
         val fallbackQuality = NguonCParser.parseQualityPixelValue(qualityHint)
         val linkLabel = "$providerName - ${NguonCParser.normalizeServerDisplayName(source.serverName)}"
 
-        // 1. Primary path: Direct M3U8 / MP4 URL from `link_m3u8`
-        val primaryDirect = KKPhimAdapter.normalizePlaybackUrl(source.m3u8)
-        val embedNormalized = KKPhimAdapter.normalizePlaybackUrl(source.embed)
-        val extractedFromWrapper = extractDirectUrlFromPhimApiPlayer(embedNormalized)
+        // `source.m3u8` and `source.embed` are already normalized once by `KKPhimAdapter.mapServers`
+        val primaryDirect = source.m3u8?.trim()?.takeIf { it.isNotEmpty() }
+        val embedCandidate = source.embed?.trim()?.takeIf { it.isNotEmpty() }
+        val extractedFromWrapper = extractDirectUrlFromPhimApiPlayer(embedCandidate)
 
-        val directCandidates = buildList {
+        val directCandidates = buildList(2) {
             if (primaryDirect != null && !isHtmlPlayerWrapperUrl(primaryDirect)) {
                 add(primaryDirect)
             }
@@ -143,12 +104,12 @@ class KKPhimStreamResolver(
             ) {
                 add(extractedFromWrapper)
             }
-            if (embedNormalized != null &&
+            if (embedCandidate != null &&
                 extractedFromWrapper == null &&
-                NguonCResolver.isDirectMediaFileUrl(embedNormalized) &&
-                none { it.equals(embedNormalized, ignoreCase = true) }
+                NguonCResolver.isDirectMediaFileUrl(embedCandidate) &&
+                none { it.equals(embedCandidate, ignoreCase = true) }
             ) {
-                add(embedNormalized)
+                add(embedCandidate)
             }
         }
 
@@ -174,9 +135,6 @@ class KKPhimStreamResolver(
             }
 
             if (customHttpTransport == null) {
-                // Lazy Master .m3u8 registration: avoids pre-downloading Master .m3u8 across all servers
-                // before opening the player while preserving full HlsAdFilter filtering when ExoPlayer opens
-                // the stream (and emitting the direct HTTPS URL untouched when casting to Chromecast).
                 val origin = NguonCResolver.extractOrigin(candidateUrl) ?: siteUrl
                 val playbackUrl = if (isCasting) {
                     candidateUrl
@@ -196,18 +154,20 @@ class KKPhimStreamResolver(
                         url = playbackUrl,
                         type = ExtractorLinkType.M3U8,
                     ) {
-                        this.referer = "$origin/"
+                        this.referer = if (isCasting) "$origin/" else ""
                         this.quality = fallbackQuality
-                        this.headers = mapOf(
-                            "User-Agent" to NguonCApi.USER_AGENT,
-                            "Origin" to origin,
-                        )
+                        if (isCasting) {
+                            this.headers = mapOf(
+                                "User-Agent" to NguonCApi.USER_AGENT,
+                                "Origin" to origin,
+                            )
+                        }
                     }
                 )
                 return true
             }
 
-            val verified = verifyAndRegisterHlsPlaylist(candidateUrl)
+            val verified = verifyAndRegisterHlsPlaylistInternal(candidateUrl)
             if (verified != null) {
                 val playbackUrl = if (isCasting) verified.directEffectiveUrl else verified.proxiedUrl
                 callback.invoke(
@@ -217,23 +177,25 @@ class KKPhimStreamResolver(
                         url = playbackUrl,
                         type = ExtractorLinkType.M3U8,
                     ) {
-                        this.referer = verified.referer
+                        this.referer = if (isCasting) verified.referer else ""
                         this.quality = verified.detectedQuality ?: fallbackQuality
-                        this.headers = verified.headers
+                        if (isCasting) {
+                            this.headers = verified.directHeaders
+                        }
                     }
                 )
                 return true
             }
         }
 
-        // 2. Fallback ONLY for genuine third-party embed hosts (never `player.phimapi.com` HTML wrapper)
-        if (embedNormalized != null &&
-            !isHtmlPlayerWrapperUrl(embedNormalized) &&
-            directCandidates.none { it.equals(embedNormalized, ignoreCase = true) }
+        // Fallback ONLY for genuine third-party embed hosts (never `player.phimapi.com` HTML wrapper)
+        if (embedCandidate != null &&
+            !isHtmlPlayerWrapperUrl(embedCandidate) &&
+            directCandidates.none { it.equals(embedCandidate, ignoreCase = true) }
         ) {
             return try {
                 if (customHttpTransport == null) {
-                    loadExtractor(embedNormalized, "$siteUrl/", subtitleCallback, callback)
+                    loadExtractor(embedCandidate, "$siteUrl/", subtitleCallback, callback)
                 } else {
                     false
                 }
@@ -246,30 +208,6 @@ class KKPhimStreamResolver(
         }
 
         return false
-    }
-
-    /**
-     * Coalesces concurrent identical in-flight playlist verifications without caching expiring
-     * signed stream tokens across playback sessions.
-     */
-    private suspend fun verifyAndRegisterHlsPlaylist(playlistUrl: String): VerifiedHlsStream? {
-        val deferred = synchronized(inFlightLock) {
-            inFlightPlaylists[playlistUrl] ?: run {
-                lateinit var created: Deferred<VerifiedHlsStream?>
-                created = ensureResolveScope().async {
-                    try {
-                        verifyAndRegisterHlsPlaylistInternal(playlistUrl)
-                    } finally {
-                        synchronized(inFlightLock) {
-                            inFlightPlaylists.remove(playlistUrl, created)
-                        }
-                    }
-                }
-                inFlightPlaylists[playlistUrl] = created
-                created
-            }
-        }
-        return deferred.await()
     }
 
     private suspend fun verifyAndRegisterHlsPlaylistInternal(playlistUrl: String): VerifiedHlsStream? {
@@ -304,7 +242,7 @@ class KKPhimStreamResolver(
             proxiedUrl = proxiedUrl,
             directEffectiveUrl = effectiveUrl,
             referer = referer,
-            headers = mapOf(
+            directHeaders = mapOf(
                 "User-Agent" to NguonCApi.USER_AGENT,
                 "Origin" to effectiveOrigin,
             ),
@@ -367,11 +305,6 @@ class KKPhimStreamResolver(
 
         private val STREAM_RESOLUTION_REGEX = Regex("""RESOLUTION=\s*(\d+)\s*x\s*(\d+)""", RegexOption.IGNORE_CASE)
 
-        /**
-         * Extracts the underlying direct `.m3u8` / `.mp4` video URL from KKPhim's web player wrapper
-         * (`https://player.phimapi.com/player/?url=https://a.kvp1226.com/.../index.m3u8`) without
-         * making any network request to `player.phimapi.com`.
-         */
         internal fun extractDirectUrlFromPhimApiPlayer(embedUrl: String?): String? {
             if (embedUrl.isNullOrBlank()) return null
             val httpUrl = embedUrl.toHttpUrlOrNull()
@@ -416,8 +349,10 @@ class KKPhimStreamResolver(
         }
 
         private fun isDirectProgressiveVideoUrl(url: String): Boolean {
-            val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
-            return clean.endsWith(".mp4") || clean.endsWith(".mkv") || clean.endsWith(".webm")
+            val clean = url.substringBefore('?').substringBefore('#')
+            return clean.endsWith(".mp4", ignoreCase = true) ||
+                clean.endsWith(".mkv", ignoreCase = true) ||
+                clean.endsWith(".webm", ignoreCase = true)
         }
 
         internal fun detectHighestResolutionQuality(m3u8: String): Int? {

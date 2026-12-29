@@ -51,7 +51,6 @@ object HlsAdFilter {
 
     private data class ResolvedUriInfo(
         val rawUri: String,
-        val absoluteUrl: String,
         val host: String,
         val encodedPath: String,
         val directoryPath: String,
@@ -84,6 +83,7 @@ object HlsAdFilter {
         val totalDurationSec: Double,
     )
 
+        private val SINGLE_DEFAULT_EXTINF = listOf("#EXTINF:0,")
     private const val MAX_AD_BLOCK_DURATION_SEC = 120.0
     private const val MAX_AD_BLOCK_SEGMENTS = 36
     private const val MAX_SINGLE_AD_DURATION_RATIO = 0.28
@@ -108,9 +108,6 @@ object HlsAdFilter {
     )
 
     private val EXTINF_DURATION_REGEX = Regex("""^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
-    private val INDEXED_SEG_FILENAME_REGEX = Regex("""^(?:segment|seg|chunk|ad)[_-]?\d+\.[a-z0-9]+$""", RegexOption.IGNORE_CASE)
-    private val ZERO_PADDED_FILENAME_REGEX = Regex("""^0\d{3,}\.[a-z0-9]+$""", RegexOption.IGNORE_CASE)
-    private val RANDOM_TOKEN_FILENAME_REGEX = Regex("""^[A-Za-z0-9]{6,16}\.[a-z0-9]+$""")
 
     fun filterAds(
         rawM3u8: String,
@@ -237,11 +234,8 @@ object HlsAdFilter {
 
                     line.startsWith("#EXTINF:", ignoreCase = true) -> {
                         seenSegmentScope = true
-                        pendingDuration = EXTINF_DURATION_REGEX.find(line)
-                            ?.groupValues?.getOrNull(1)
-                            ?.toDoubleOrNull()
-                            ?.coerceAtLeast(0.0) ?: 0.0
-                        pendingItemTags.add(rawLine.trim())
+                        pendingDuration = parseExtInfDurationFast(line)
+                        pendingItemTags.add(line)
                     }
 
                     line.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true) ||
@@ -274,12 +268,17 @@ object HlsAdFilter {
             } else {
                 seenSegmentScope = true
                 val uriInfo = resolveUriInfo(baseHttpUrl, baseUri, baseHost, baseDirPath, line)
+                val segTags = when (pendingItemTags.size) {
+                    0 -> SINGLE_DEFAULT_EXTINF
+                    1 -> listOf(pendingItemTags[0])
+                    else -> ArrayList(pendingItemTags)
+                }
                 currentGroupSegments.add(
                     HlsSegment(
-                        rawUri = rawLine.trim(),
+                        rawUri = line,
                         uriInfo = uriInfo,
                         durationSec = pendingDuration,
-                        itemTags = if (pendingItemTags.isEmpty()) listOf("#EXTINF:0,") else ArrayList(pendingItemTags),
+                        itemTags = segTags,
                         effectiveKey = activeKey,
                         effectiveMap = activeMap,
                         explicitKeyDeclaredInGroup = explicitKeyInCurrentGroup,
@@ -594,6 +593,67 @@ object HlsAdFilter {
         return false
     }
 
+    private fun parseExtInfDurationFast(line: String): Double {
+        val len = line.length
+        var i = 8 // "#EXTINF:".length
+        while (i < len && (line[i] == ' ' || line[i] == '\t')) i++
+        if (i >= len || line[i] !in '0'..'9') {
+            return EXTINF_DURATION_REGEX.find(line)
+                ?.groupValues?.getOrNull(1)
+                ?.toDoubleOrNull()
+                ?.coerceAtLeast(0.0) ?: 0.0
+        }
+        var intPart = 0L
+        var intDigits = 0
+        while (i < len && line[i] in '0'..'9') {
+            if (intDigits < 12) {
+                intPart = intPart * 10L + (line[i] - '0')
+            }
+            intDigits++
+            i++
+        }
+        var result = intPart.toDouble()
+        if (i < len && line[i] == '.') {
+            i++
+            var fracPart = 0L
+            var fracScale = 1.0
+            var fracDigits = 0
+            while (i < len && line[i] in '0'..'9') {
+                if (fracDigits < 9) {
+                    fracPart = fracPart * 10L + (line[i] - '0')
+                    fracScale *= 10.0
+                    fracDigits++
+                }
+                i++
+            }
+            if (fracDigits > 0) {
+                result += fracPart.toDouble() / fracScale
+            }
+        }
+        return result.coerceAtLeast(0.0)
+    }
+
+    private fun isSimpleRelativePathSegment(raw: String): Boolean {
+        val len = raw.length
+        if (len == 0 || raw[0] == '/') return false
+        for (i in 0 until len) {
+            when (raw[i]) {
+                '?', '#', ':' -> return false
+                '.' -> {
+                    if (i + 1 < len && raw[i + 1] == '.' && (i == 0 || raw[i - 1] == '/') &&
+                        (i + 2 == len || raw[i + 2] == '/')
+                    ) {
+                        return false
+                    }
+                    if ((i == 0 || raw[i - 1] == '/') && (i + 1 == len || raw[i + 1] == '/')) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
     private fun resolveUriInfo(
         baseHttpUrl: HttpUrl?,
         baseUri: URI?,
@@ -602,6 +662,32 @@ object HlsAdFilter {
         rawLine: String,
     ): ResolvedUriInfo {
         val raw = rawLine.trim()
+        // Zero-HttpUrl fast-path for standard relative HLS segment paths (e.g. "PS91eOlp.ts", "convertv9/001.ts")
+        if (baseHost.isNotEmpty() && baseDirPath.startsWith('/') && isSimpleRelativePathSegment(raw)) {
+            val slashIdx = raw.lastIndexOf('/')
+            val encodedPath: String
+            val dirPath: String
+            val fileName: String
+            if (slashIdx < 0) {
+                dirPath = baseDirPath
+                fileName = raw
+                encodedPath = baseDirPath + raw
+            } else {
+                val subDir = raw.substring(0, slashIdx + 1)
+                dirPath = baseDirPath + subDir
+                fileName = raw.substring(slashIdx + 1)
+                encodedPath = dirPath + fileName
+            }
+            return ResolvedUriInfo(
+                rawUri = raw,
+                host = baseHost,
+                encodedPath = encodedPath,
+                directoryPath = dirPath,
+                fileName = fileName,
+                namingKind = classifyFileNaming(fileName),
+            )
+        }
+
         val resolvedHttpUrl = when {
             raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) ->
                 raw.toHttpUrlOrNull()
@@ -613,7 +699,6 @@ object HlsAdFilter {
             val fileName = path.substringAfterLast('/')
             return ResolvedUriInfo(
                 rawUri = raw,
-                absoluteUrl = resolvedHttpUrl.toString(),
                 host = resolvedHttpUrl.host.lowercase(Locale.ROOT),
                 encodedPath = path,
                 directoryPath = extractDirectoryPath(path),
@@ -630,7 +715,6 @@ object HlsAdFilter {
             }
         }.getOrNull()
 
-        val absUrl = resolvedUri?.toString() ?: raw
         val host = resolvedUri?.host?.lowercase(Locale.ROOT) ?: baseHost
         val cleanNoQuery = raw.substringBefore('?').substringBefore('#')
         val path = resolvedUri?.rawPath?.takeIf { it.isNotEmpty() }
@@ -639,7 +723,6 @@ object HlsAdFilter {
 
         return ResolvedUriInfo(
             rawUri = raw,
-            absoluteUrl = absUrl,
             host = host,
             encodedPath = path,
             directoryPath = extractDirectoryPath(path),
@@ -649,13 +732,66 @@ object HlsAdFilter {
     }
 
     private fun classifyFileNaming(fileName: String): FileNamingKind {
-        if (fileName.isEmpty()) return FileNamingKind.OTHER
-        return when {
-            INDEXED_SEG_FILENAME_REGEX.matches(fileName) -> FileNamingKind.INDEXED_SEGMENT
-            ZERO_PADDED_FILENAME_REGEX.matches(fileName) -> FileNamingKind.ZERO_PADDED_NUM
-            RANDOM_TOKEN_FILENAME_REGEX.matches(fileName) -> FileNamingKind.RANDOM_HASH_TOKEN
-            else -> FileNamingKind.OTHER
+        val len = fileName.length
+        if (len == 0) return FileNamingKind.OTHER
+        val dot = fileName.lastIndexOf('.')
+        if (dot <= 0 || dot >= len - 1) return FileNamingKind.OTHER
+        for (i in (dot + 1) until len) {
+            val c = fileName[i]
+            if (c !in 'a'..'z' && c !in 'A'..'Z' && c !in '0'..'9') return FileNamingKind.OTHER
         }
+
+        // 1. Zero-padded numeric filename: ^0\d{3,}\.[a-z0-9]+$
+        if (dot >= 4 && fileName[0] == '0') {
+            var allDigits = true
+            for (i in 1 until dot) {
+                if (fileName[i] !in '0'..'9') {
+                    allDigits = false
+                    break
+                }
+            }
+            if (allDigits) return FileNamingKind.ZERO_PADDED_NUM
+        }
+
+        // 2. Indexed segment filename: ^(?:segment|seg|chunk|ad)[_-]?\d+\.[a-z0-9]+$
+        val prefixEnd = when {
+            dot > 7 && fileName.regionMatches(0, "segment", 0, 7, ignoreCase = true) -> 7
+            dot > 5 && fileName.regionMatches(0, "chunk", 0, 5, ignoreCase = true) -> 5
+            dot > 3 && fileName.regionMatches(0, "seg", 0, 3, ignoreCase = true) -> 3
+            dot > 2 && fileName.regionMatches(0, "ad", 0, 2, ignoreCase = true) -> 2
+            else -> -1
+        }
+        if (prefixEnd > 0) {
+            var digitStart = prefixEnd
+            if (digitStart < dot && (fileName[digitStart] == '_' || fileName[digitStart] == '-')) {
+                digitStart++
+            }
+            if (digitStart < dot) {
+                var allDigits = true
+                for (i in digitStart until dot) {
+                    if (fileName[i] !in '0'..'9') {
+                        allDigits = false
+                        break
+                    }
+                }
+                if (allDigits) return FileNamingKind.INDEXED_SEGMENT
+            }
+        }
+
+        // 3. Random alphanumeric token filename: ^[A-Za-z0-9]{6,16}\.[a-z0-9]+$
+        if (dot in 6..16) {
+            var allAlnum = true
+            for (i in 0 until dot) {
+                val c = fileName[i]
+                if (c !in 'a'..'z' && c !in 'A'..'Z' && c !in '0'..'9') {
+                    allAlnum = false
+                    break
+                }
+            }
+            if (allAlnum) return FileNamingKind.RANDOM_HASH_TOKEN
+        }
+
+        return FileNamingKind.OTHER
     }
 
     private fun extractDirectoryPath(encodedPath: String): String {

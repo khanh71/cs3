@@ -43,6 +43,7 @@ class KKPhimPlugin : Plugin() {
         activeKKPhimResolver?.close()
         activeKKPhimAdapter?.close()
         activeEnrichmentApi?.close()
+        FastHttpClient.unbindApplicationContext()
         activeProvider = null
         activeKKPhimResolver = null
         activeKKPhimAdapter = null

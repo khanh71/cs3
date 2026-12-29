@@ -27,6 +27,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Contract for catalog listing, search, and film detail retrieval.
@@ -275,91 +276,74 @@ open class AdapterBackedProvider(
         )
         if (orderedSources.isEmpty()) return false
 
+        val emitLock = Any()
+        val emittedSubUrls = HashSet<String>()
+        val emittedLinkUrls = HashSet<String>()
+        val emittedAny = AtomicBoolean(false)
+
+        val immediateSubtitleCallback: (SubtitleFile) -> Unit = { sub ->
+            if (sub.url.isNotBlank()) {
+                val shouldEmit = synchronized(emitLock) { emittedSubUrls.add(sub.url) }
+                if (shouldEmit) {
+                    subtitleCallback(sub)
+                }
+            }
+        }
+        val immediateLinkCallback: (ExtractorLink) -> Unit = { link ->
+            if (link.url.isNotBlank()) {
+                val shouldEmit = synchronized(emitLock) { emittedLinkUrls.add(link.url) }
+                if (shouldEmit) {
+                    emittedAny.set(true)
+                    callback(link)
+                }
+            }
+        }
+
         if (orderedSources.size == 1) {
             val source = orderedSources[0]
             if (!streamResolver.canHandle(source)) return false
-            val emittedSubUrls = HashSet<String>()
-            val emittedLinkUrls = HashSet<String>()
             return try {
-                streamResolver.resolveAndEmit(
+                val ok = streamResolver.resolveAndEmit(
                     providerName = name,
                     movieSlug = payload.movieSlug,
                     qualityHint = payload.quality,
                     source = source,
                     isCasting = isCasting,
-                    subtitleCallback = { sub ->
-                        if (sub.url.isNotBlank() && emittedSubUrls.add(sub.url)) {
-                            subtitleCallback(sub)
-                        }
-                    },
-                    callback = { link ->
-                        if (link.url.isNotBlank() && emittedLinkUrls.add(link.url)) {
-                            callback(link)
-                        }
-                    },
-                ) && emittedLinkUrls.isNotEmpty()
+                    subtitleCallback = immediateSubtitleCallback,
+                    callback = immediateLinkCallback,
+                )
+                ok && emittedAny.get()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
                 logError(e)
-                false
+                emittedAny.get()
             }
         }
 
-        data class SourceResolution(
-            val succeeded: Boolean,
-            val subtitles: List<SubtitleFile>,
-            val links: List<ExtractorLink>,
-        )
-
         val concurrencyGate = Semaphore(MAX_CONCURRENT_LINK_RESOLUTIONS)
-        val resolutions = orderedSources.amap { source ->
+        orderedSources.amap { source ->
             concurrencyGate.withPermit {
-                if (!streamResolver.canHandle(source)) {
-                    return@withPermit SourceResolution(false, emptyList(), emptyList())
-                }
-                val localSubs = ArrayList<SubtitleFile>(2)
-                val localLinks = ArrayList<ExtractorLink>(2)
-                val ok = try {
+                if (!streamResolver.canHandle(source)) return@withPermit
+                try {
                     streamResolver.resolveAndEmit(
                         providerName = name,
                         movieSlug = payload.movieSlug,
                         qualityHint = payload.quality,
                         source = source,
                         isCasting = isCasting,
-                        subtitleCallback = { synchronized(localSubs) { localSubs.add(it) } },
-                        callback = { synchronized(localLinks) { localLinks.add(it) } },
+                        subtitleCallback = immediateSubtitleCallback,
+                        callback = immediateLinkCallback,
                     )
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
                     logError(e)
-                    false
-                }
-                SourceResolution(ok && localLinks.isNotEmpty(), localSubs, localLinks)
-            }
-        }
-
-        var emittedAny = false
-        val emittedSubUrls = HashSet<String>()
-        val emittedLinkUrls = HashSet<String>()
-        for (res in resolutions) {
-            if (res.succeeded) {
-                for (sub in res.subtitles) {
-                    if (sub.url.isNotBlank() && emittedSubUrls.add(sub.url)) {
-                        subtitleCallback(sub)
-                    }
-                }
-                for (link in res.links) {
-                    if (link.url.isNotBlank() && emittedLinkUrls.add(link.url)) {
-                        emittedAny = true
-                        callback(link)
-                    }
                 }
             }
         }
 
-        return emittedAny
+        return emittedAny.get()
     }
 
     private fun deduplicateSourcesPreservingPriority(sources: List<FilmServerSource>): List<FilmServerSource> {

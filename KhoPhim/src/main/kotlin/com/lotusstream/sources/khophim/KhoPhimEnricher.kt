@@ -1,5 +1,6 @@
 package com.lotusstream.sources.khophim
 
+import android.content.ComponentCallbacks2
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.module.kotlin.readValue
@@ -29,6 +30,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.InputStream
 import java.net.URLEncoder
 import java.util.LinkedHashMap
 import java.util.Locale
@@ -55,7 +57,7 @@ import java.util.concurrent.TimeUnit
  */
 class KhoPhimEnricher(
     private val httpFetcher: (suspend (url: String, headers: Map<String, String>, timeoutSec: Long) -> NguonCApi.HttpResult)? = null,
-) {
+) : FastHttpClient.MemoryTrimmable {
 
     data class EnrichedMeta(
         val tmdbId: Int? = null,
@@ -122,7 +124,6 @@ class KhoPhimEnricher(
         @JsonProperty("vote_average") val voteAverage: Double? = null,
         @JsonProperty("vote_count") val voteCount: Int? = null,
         @JsonProperty("credits") val credits: TmdbCreditsResponse? = null,
-        @JsonProperty("aggregate_credits") val aggregateCredits: TmdbAggregateCreditsResponse? = null,
         @JsonProperty("release_dates") val releaseDates: TmdbReleaseDatesEnvelope? = null,
         @JsonProperty("content_ratings") val contentRatings: TmdbContentRatingsEnvelope? = null,
     ) {
@@ -145,7 +146,6 @@ class KhoPhimEnricher(
             voteAverage = voteAverage,
             voteCount = voteCount,
             credits = credits,
-            aggregateCredits = aggregateCredits,
             releaseDates = releaseDates,
             contentRatings = contentRatings,
         )
@@ -190,8 +190,8 @@ class KhoPhimEnricher(
     }
 
     private val inFlightLock = Any()
-    private val inFlightEnrich = HashMap<String, Deferred<EnrichedMeta>>()
-    private val inFlightHttp = HashMap<String, Deferred<ParsedHttpEntry?>>()
+    private val inFlightEnrich = HashMap<String, FastHttpClient.CoalescedFlight<EnrichedMeta>>()
+    private val inFlightHttp = HashMap<String, FastHttpClient.CoalescedFlight<ParsedHttpEntry?>>()
 
     @Volatile
     private var ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -201,6 +201,10 @@ class KhoPhimEnricher(
         "User-Agent" to NguonCApi.USER_AGENT,
     )
     private val okHeaders = FastHttpClient.buildHeaders(headers)
+
+    init {
+        FastHttpClient.registerTrimmable(this)
+    }
 
     private fun ensureIoScope(): CoroutineScope {
         val current = ioScope
@@ -212,7 +216,47 @@ class KhoPhimEnricher(
         }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                synchronized(enrichCacheLock) { enrichCache.clear() }
+                synchronized(httpCacheLock) { httpCache.clear() }
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                purgeExpiredCaches()
+                synchronized(httpCacheLock) {
+                    val keep = MAX_HTTP_CACHE_ENTRIES / 3
+                    val it = httpCache.entries.iterator()
+                    while (httpCache.size > keep && it.hasNext()) {
+                        it.next()
+                        it.remove()
+                    }
+                }
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> purgeExpiredCaches()
+        }
+    }
+
+    private fun purgeExpiredCaches(nowMs: Long = System.currentTimeMillis()) {
+        synchronized(enrichCacheLock) {
+            val it = enrichCache.entries.iterator()
+            while (it.hasNext()) {
+                if (nowMs >= it.next().value.expiresAtMs) it.remove()
+            }
+        }
+        synchronized(httpCacheLock) {
+            val it = httpCache.entries.iterator()
+            while (it.hasNext()) {
+                if (nowMs >= it.next().value.expiresAtMs) it.remove()
+            }
+        }
+    }
+
     fun close() {
+        FastHttpClient.unregisterTrimmable(this)
         synchronized(inFlightLock) {
             inFlightEnrich.clear()
             inFlightHttp.clear()
@@ -229,8 +273,8 @@ class KhoPhimEnricher(
     /**
      * Overlaps TMDB search, `vi-VN` media details, `en-US`/Cinemeta metadata, AND primary TV season episodes
      * concurrently while KhoPhim's `GET /movies/{raw_movie_id}/episodes` is still in flight.
-     * When [skipSeasonEpisodes] is `true` (e.g. `detail.schedule.episodes` already supplies specific episode titles),
-     * skips TMDB `/tv/{id}/season/{s}` fetches completely.
+     * Checks [enrichCache] and coalesces via [inFlightEnrich] BEFORE calling [findBestTmdbMatch],
+     * using structured `async` (zero unattached `launch`) for season overlap.
      */
     internal suspend fun fetchEnrichedMetaConcurrent(
         detail: KhoPhimMovieDetailDto,
@@ -251,79 +295,134 @@ class KhoPhimEnricher(
 
         val slugLower = detail.slug?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val targetSeason = inferKhoPhimTargetSeason(detail)
-        val preferredType = if (preliminaryIsSeries) "tv" else "movie"
-        val alternateType = if (preliminaryIsSeries) "movie" else "tv"
+        val epMarker = detail.episodeCurrent ?: detail.episodeTotal ?: -1
+        val prelimCacheKey = "$slugLower|prelim=$preliminaryIsSeries|s$targetSeason|epHint=$epMarker|skipS=$skipSeasonEpisodes"
 
-        val knownTmdbImageHashes = collectTmdbImageFilenames(detail)
-        val detailYear = NguonCParser.parseYear(detail.year)
-        val season1Year = detail.otherSeasons
-            ?.firstOrNull { it.seasonNumber == 1 }
-            ?.let { NguonCParser.parseYear(it.year) }
-            ?: if (targetSeason == 1) detailYear else null
-
-        val match = findBestTmdbMatch(
-            detail = detail,
-            preferredType = preferredType,
-            alternateType = alternateType,
-            knownImageHashes = knownTmdbImageHashes,
-            detailYear = detailYear,
-            season1Year = season1Year,
-            targetSeason = targetSeason,
-        )
-
-        val khoPhimHasActors = KhoPhimParser.hasAnyNamedPerson(detail)
-        val preloadedMediaVi = match?.let { (resolvedType, resolvedTmdbId) ->
-            fetchRichTmdbMedia(resolvedType, resolvedTmdbId, "vi-VN", includeCredits = !khoPhimHasActors)
+        // 1. Early cache check BEFORE firing any TMDB `/search` request!
+        if (slugLower.isNotEmpty()) {
+            val now = System.currentTimeMillis()
+            val earlyHit = synchronized(enrichCacheLock) {
+                enrichCache[prelimCacheKey]?.takeIf { now < it.expiresAtMs }?.value
+            }
+            if (earlyHit != null) {
+                val preparedEpisodes = preparedEpisodesDeferred.await()
+                val finalIsSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, preparedEpisodes)
+                return finalIsSeries to earlyHit
+            }
         }
 
-        if (!skipSeasonEpisodes && match != null && match.first == "tv" && preloadedMediaVi != null) {
-            val positiveSummaries = preloadedMediaVi.seasons.orEmpty()
-                .filter { (it.seasonNumber ?: 0) > 0 }
-                .sortedBy { it.seasonNumber }
-            val positiveSeasonNums = positiveSummaries.mapNotNull { it.seasonNumber }.distinct()
-            val resolvedSeasonNum = resolveBestTmdbSeasonNumber(
-                detail = detail,
-                targetSeason = targetSeason,
-                positiveSummaries = positiveSummaries,
-                positiveSeasonNums = positiveSeasonNums,
-                detailYear = detailYear,
-            )
-            if (resolvedSeasonNum != null) {
-                ensureIoScope().launch {
-                    runCatching { fetchTmdbSeason(match.second, resolvedSeasonNum, "vi-VN") }
+        // 2. Coalesce concurrent identical enrichments through `inFlightEnrich` before `findBestTmdbMatch`!
+        val resolvedMeta = FastHttpClient.awaitCoalescedFlight(
+            key = prelimCacheKey,
+            lock = inFlightLock,
+            map = inFlightEnrich,
+            scopeProvider = ::ensureIoScope,
+            fastPathCheck = if (slugLower.isNotEmpty()) {
+                {
+                    val recheckNow = System.currentTimeMillis()
+                    synchronized(enrichCacheLock) {
+                        enrichCache[prelimCacheKey]?.takeIf { recheckNow < it.expiresAtMs }?.value
+                    }
                 }
+            } else {
+                null
+            },
+        ) {
+            coroutineScope {
+                val preferredType = if (preliminaryIsSeries) "tv" else "movie"
+                val alternateType = if (preliminaryIsSeries) "movie" else "tv"
+
+                val knownTmdbImageHashes = collectTmdbImageFilenames(detail)
+                val detailYear = NguonCParser.parseYear(detail.year)
+                val season1Year = detail.otherSeasons
+                    ?.firstOrNull { it.seasonNumber == 1 }
+                    ?.let { NguonCParser.parseYear(it.year) }
+                    ?: if (targetSeason == 1) detailYear else null
+
+                val match = findBestTmdbMatch(
+                    detail = detail,
+                    preferredType = preferredType,
+                    alternateType = alternateType,
+                    knownImageHashes = knownTmdbImageHashes,
+                    detailYear = detailYear,
+                    season1Year = season1Year,
+                    targetSeason = targetSeason,
+                )
+
+                val khoPhimHasActors = KhoPhimParser.hasAnyNamedPerson(detail)
+                val preloadedMediaVi = match?.let { (resolvedType, resolvedTmdbId) ->
+                    fetchRichTmdbMedia(resolvedType, resolvedTmdbId, "vi-VN", includeCredits = !khoPhimHasActors)
+                }
+
+                // Structured `async` pre-fetch of primary season while waiting on `preparedEpisodesDeferred.await()`
+                // (never an unattached `ensureIoScope().launch`!).
+                var prewarmedSeasonNum: Int? = null
+                val prewarmedSeasonViDeferred: Deferred<TmdbSeasonDetailResponse?>? =
+                    if (!skipSeasonEpisodes && match != null && match.first == "tv" && preloadedMediaVi != null) {
+                        val positiveSummaries = preloadedMediaVi.seasons.orEmpty()
+                            .filter { (it.seasonNumber ?: 0) > 0 }
+                            .sortedBy { it.seasonNumber }
+                        val positiveSeasonNums = positiveSummaries.mapNotNull { it.seasonNumber }.distinct()
+                        val resolvedSeasonNum = resolveBestTmdbSeasonNumber(
+                            detail = detail,
+                            targetSeason = targetSeason,
+                            positiveSummaries = positiveSummaries,
+                            positiveSeasonNums = positiveSeasonNums,
+                            detailYear = detailYear,
+                        )
+                        if (resolvedSeasonNum != null) {
+                            prewarmedSeasonNum = resolvedSeasonNum
+                            async { fetchTmdbSeason(match.second, resolvedSeasonNum, "vi-VN") }
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+
+                val preparedEpisodes = preparedEpisodesDeferred.await()
+                val finalIsSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, preparedEpisodes)
+                if (!finalIsSeries) {
+                    prewarmedSeasonViDeferred?.cancel()
+                }
+
+                val exactCacheKey = "$slugLower|$finalIsSeries|s$targetSeason|e${preparedEpisodes.size}|skipS=$skipSeasonEpisodes"
+                val checkNow = System.currentTimeMillis()
+                synchronized(enrichCacheLock) {
+                    val hit = enrichCache[exactCacheKey]
+                    if (hit != null && checkNow < hit.expiresAtMs) {
+                        prewarmedSeasonViDeferred?.cancel()
+                        return@coroutineScope hit.value
+                    }
+                }
+
+                val computed = finishEnrichedMetaWithPreloaded(
+                    detail = detail,
+                    preparedEpisodes = preparedEpisodes,
+                    isSeries = finalIsSeries,
+                    targetSeason = targetSeason,
+                    detailYear = detailYear,
+                    match = match,
+                    mediaVi = preloadedMediaVi,
+                    khoPhimHasActors = khoPhimHasActors,
+                    skipSeasonEpisodes = skipSeasonEpisodes,
+                    prewarmedSeasonNum = prewarmedSeasonNum,
+                    prewarmedSeasonViDeferred = prewarmedSeasonViDeferred,
+                )
+                val expiry = System.currentTimeMillis() + ENRICH_TTL_MS
+                val cachedEntry = CachedEnrichment(value = computed, expiresAtMs = expiry)
+                if (slugLower.isNotEmpty()) {
+                    synchronized(enrichCacheLock) {
+                        enrichCache[exactCacheKey] = cachedEntry
+                        enrichCache[prelimCacheKey] = cachedEntry
+                    }
+                }
+                computed
             }
         }
 
         val preparedEpisodes = preparedEpisodesDeferred.await()
         val finalIsSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, preparedEpisodes)
-
-        val cacheKey = "$slugLower|$finalIsSeries|s$targetSeason|e${preparedEpisodes.size}|skipS=$skipSeasonEpisodes"
-        val now = System.currentTimeMillis()
-        synchronized(enrichCacheLock) {
-            val hit = enrichCache[cacheKey]
-            if (hit != null && now < hit.expiresAtMs) {
-                return finalIsSeries to hit.value
-            }
-        }
-
-        val resolvedMeta = finishEnrichedMetaWithPreloaded(
-            detail = detail,
-            preparedEpisodes = preparedEpisodes,
-            isSeries = finalIsSeries,
-            targetSeason = targetSeason,
-            detailYear = detailYear,
-            match = match,
-            mediaVi = preloadedMediaVi,
-            khoPhimHasActors = khoPhimHasActors,
-            skipSeasonEpisodes = skipSeasonEpisodes,
-        )
-        synchronized(enrichCacheLock) {
-            enrichCache[cacheKey] = CachedEnrichment(
-                value = resolvedMeta,
-                expiresAtMs = System.currentTimeMillis() + ENRICH_TTL_MS,
-            )
-        }
         return finalIsSeries to resolvedMeta
     }
 
@@ -360,52 +459,33 @@ class KhoPhimEnricher(
             }
         }
 
-        var immediate: EnrichedMeta? = null
-        val deferred: Deferred<EnrichedMeta>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(enrichCacheLock) {
-                val hit = enrichCache[cacheKey]
-                if (hit != null && recheckNow < hit.expiresAtMs) {
-                    immediate = hit.value
-                    return@synchronized null
-                }
-            }
-            inFlightEnrich[cacheKey] ?: run {
-                lateinit var created: Deferred<EnrichedMeta>
-                created = ensureIoScope().async {
-                    try {
-                        resolveEnrichedMetaPrepared(detail, preparedEpisodes, isSeries, targetSeason, skipSeasonEpisodes).also { res ->
-                            synchronized(enrichCacheLock) {
-                                enrichCache[cacheKey] = CachedEnrichment(
-                                    value = res,
-                                    expiresAtMs = System.currentTimeMillis() + ENRICH_TTL_MS,
-                                )
-                            }
-                        }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        logError(e)
-                        EnrichedMeta()
-                    } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlightEnrich[cacheKey] === created) {
-                                inFlightEnrich.remove(cacheKey)
-                            }
-                        }
+        return try {
+            FastHttpClient.awaitCoalescedFlight(
+                key = cacheKey,
+                lock = inFlightLock,
+                map = inFlightEnrich,
+                scopeProvider = ::ensureIoScope,
+                fastPathCheck = {
+                    val recheckNow = System.currentTimeMillis()
+                    synchronized(enrichCacheLock) {
+                        val hit = enrichCache[cacheKey]
+                        if (hit != null && recheckNow < hit.expiresAtMs) hit.value else null
+                    }
+                },
+            ) {
+                resolveEnrichedMetaPrepared(detail, preparedEpisodes, isSeries, targetSeason, skipSeasonEpisodes).also { res ->
+                    synchronized(enrichCacheLock) {
+                        enrichCache[cacheKey] = CachedEnrichment(
+                            value = res,
+                            expiresAtMs = System.currentTimeMillis() + ENRICH_TTL_MS,
+                        )
                     }
                 }
-                inFlightEnrich[cacheKey] = created
-                created
             }
-        }
-
-        immediate?.let { return it }
-        return try {
-            deferred?.await() ?: EnrichedMeta()
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logError(e)
             EnrichedMeta()
         }
     }
@@ -464,6 +544,8 @@ class KhoPhimEnricher(
         mediaVi: RichTmdbMediaDto?,
         khoPhimHasActors: Boolean,
         skipSeasonEpisodes: Boolean = false,
+        prewarmedSeasonNum: Int? = null,
+        prewarmedSeasonViDeferred: Deferred<TmdbSeasonDetailResponse?>? = null,
     ): EnrichedMeta {
         val rawGenreNames = detail.genres.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
         val rawMovieTypeNames = detail.movieTypes.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
@@ -522,8 +604,12 @@ class KhoPhimEnricher(
                         targetSeason = targetSeason,
                         detailYear = detailYear,
                         allowEnglishFallback = !skipEnAndCinemeta,
+                        eagerEnglishSeasonParallel = !skipEnAndCinemeta && viOverview == null,
+                        prewarmedSeasonNum = prewarmedSeasonNum,
+                        prewarmedSeasonViDeferred = prewarmedSeasonViDeferred,
                     )
                 } else {
+                    prewarmedSeasonViDeferred?.cancel()
                     emptyMap()
                 }
             }
@@ -618,6 +704,7 @@ class KhoPhimEnricher(
 
         // 1. Search with primary query first (`detail.originName` when present) instead of blasting
         //    3 parallel `/search` requests up front; return immediately on a confident match.
+        val seenPrimaryIds = HashSet<Int>(24)
         val firstCandidates = searchTmdbCandidates(preferredType, queries[0])
         val bestFirst = scoreAndPickBestCandidate(
             candidates = firstCandidates,
@@ -627,12 +714,14 @@ class KhoPhimEnricher(
             detailYear = detailYear,
             season1Year = season1Year,
             targetSeason = targetSeason,
+            seenIds = seenPrimaryIds,
         )
         if (bestFirst != null && bestFirst.second >= CONFIDENT_MATCH_SCORE) {
             return preferredType to bestFirst.first
         }
 
-        // 2. Fallback to remaining primary title variants only if the first query was not confident
+        // 2. Fallback to remaining primary title variants only if the first query was not confident;
+        //    `seenPrimaryIds` prevents re-scoring `firstCandidates` in Wave 2!
         val remainingPrimaryQueries = queries.drop(1).take(2)
         val bestPrimary = if (remainingPrimaryQueries.isNotEmpty()) {
             val extraPrimaryCandidates = coroutineScope {
@@ -640,15 +729,22 @@ class KhoPhimEnricher(
                     async { searchTmdbCandidates(preferredType, q) }
                 }.map { it.await() }.flatten()
             }
-            scoreAndPickBestCandidate(
-                candidates = firstCandidates + extraPrimaryCandidates,
+            val bestExtra = scoreAndPickBestCandidate(
+                candidates = extraPrimaryCandidates,
                 cleanOrigin = cleanOrigin,
                 cleanTitle = cleanTitle,
                 knownImageHashes = knownImageHashes,
                 detailYear = detailYear,
                 season1Year = season1Year,
                 targetSeason = targetSeason,
-            ) ?: bestFirst
+                seenIds = seenPrimaryIds,
+            )
+            when {
+                bestFirst == null -> bestExtra
+                bestExtra == null -> bestFirst
+                bestExtra.second > bestFirst.second -> bestExtra
+                else -> bestFirst
+            }
         } else {
             bestFirst
         }
@@ -672,8 +768,10 @@ class KhoPhimEnricher(
         var bestOverallType = preferredType
         var bestOverallId = bestPrimary?.first
         var bestOverallScore = bestPrimary?.second ?: Int.MIN_VALUE
+        val seenAltIds = HashSet<Int>(24)
 
         for ((type, list) in secondaryCandidates) {
+            val seenSet = if (type == preferredType) seenPrimaryIds else seenAltIds
             val picked = scoreAndPickBestCandidate(
                 candidates = list,
                 cleanOrigin = cleanOrigin,
@@ -682,6 +780,7 @@ class KhoPhimEnricher(
                 detailYear = detailYear,
                 season1Year = season1Year,
                 targetSeason = targetSeason,
+                seenIds = seenSet,
             )
             if (picked != null && picked.second > bestOverallScore) {
                 bestOverallType = type
@@ -705,6 +804,7 @@ class KhoPhimEnricher(
         detailYear: Int?,
         season1Year: Int?,
         targetSeason: Int,
+        seenIds: MutableSet<Int> = HashSet(),
     ): Pair<Int, Int>? {
         if (candidates.isEmpty()) return null
         val foldedOrigin = NguonCParser.foldVietnameseAscii(cleanOrigin)
@@ -713,7 +813,6 @@ class KhoPhimEnricher(
 
         var bestId: Int? = null
         var bestScore = Int.MIN_VALUE
-        val seenIds = HashSet<Int>()
 
         for (c in candidates) {
             val id = c.id?.takeIf { it > 0 } ?: continue
@@ -787,7 +886,10 @@ class KhoPhimEnricher(
         targetSeason: Int,
         detailYear: Int?,
         allowEnglishFallback: Boolean = true,
-    ): Map<Int, NguonCParser.EpisodeMeta> {
+        eagerEnglishSeasonParallel: Boolean = false,
+        prewarmedSeasonNum: Int? = null,
+        prewarmedSeasonViDeferred: Deferred<TmdbSeasonDetailResponse?>? = null,
+    ): Map<Int, NguonCParser.EpisodeMeta> = coroutineScope {
         val positiveSummaries = mediaVi.seasons.orEmpty()
             .filter { (it.seasonNumber ?: 0) > 0 }
             .sortedBy { it.seasonNumber }
@@ -800,11 +902,9 @@ class KhoPhimEnricher(
             positiveSeasonNums = positiveSeasonNums,
             detailYear = detailYear,
         )
-
-        val loadedPrimary = resolvedSeasonNum?.let {
-            fetchSingleSeasonMergedBilingual(tmdbId, it, allowEnglishFallback)
+        if (prewarmedSeasonViDeferred != null && prewarmedSeasonNum != resolvedSeasonNum) {
+            prewarmedSeasonViDeferred.cancel()
         }
-        val result = LinkedHashMap<Int, NguonCParser.EpisodeMeta>()
 
         var maxKhoPhimEp = 0
         var hasInlineSubtitles = false
@@ -815,49 +915,101 @@ class KhoPhimEnricher(
         }
         if (maxKhoPhimEp <= 0) maxKhoPhimEp = preparedEpisodes.size
 
+        val hasSpecialsSummary = mediaVi.seasons.orEmpty().any { it.seasonNumber == 0 && (it.episodeCount ?: 0) > 0 }
+        // Overlap season/0 specials fetch in parallel when inline subtitles exist or primary season is missing!
+        val eagerSpecialsDeferred = if (hasSpecialsSummary && (resolvedSeasonNum == null || hasInlineSubtitles)) {
+            async { fetchSpecialsByTitleMatch(tmdbId, preparedEpisodes, allowEnglishFallback) }
+        } else {
+            null
+        }
+
+        val loadedPrimary = resolvedSeasonNum?.let { sNum ->
+            fetchSingleSeasonMergedBilingual(
+                tmdbId = tmdbId,
+                seasonNumber = sNum,
+                allowEnglishFallback = allowEnglishFallback,
+                eagerEnglishParallel = eagerEnglishSeasonParallel,
+                prewarmedViDeferred = if (prewarmedSeasonNum == sNum) prewarmedSeasonViDeferred else null,
+            )
+        }
+        val result = LinkedHashMap<Int, NguonCParser.EpisodeMeta>()
+
         if (loadedPrimary != null && loadedPrimary.isNotEmpty()) {
             result.putAll(loadedPrimary)
             val highestPrimary = loadedPrimary.keys.maxOrNull() ?: 0
 
             // Continuous episode numbering across TMDB seasons (e.g. KhoPhim lists 1..24 while TMDB splits S1=1..12, S2=1..12)
             if (resolvedSeasonNum == 1 && highestPrimary > 0 && maxKhoPhimEp > highestPrimary) {
-                var offset = highestPrimary
-                for (nextSeason in positiveSeasonNums.filter { it > 1 }.take(2)) {
-                    if (offset >= maxKhoPhimEp) break
-                    val nextLoaded = fetchSingleSeasonMergedBilingual(tmdbId, nextSeason, allowEnglishFallback) ?: break
-                    val maxNext = nextLoaded.keys.maxOrNull() ?: break
-                    for ((epN, meta) in nextLoaded) {
-                        val targetEpNum = offset + epN
-                        if (!result.containsKey(targetEpNum)) {
-                            result[targetEpNum] = meta
+                val nextCandidates = positiveSeasonNums.filter { it > 1 }.take(2)
+                if (nextCandidates.isNotEmpty()) {
+                    val nextLoadedList = nextCandidates.map { nextSeason ->
+                        async {
+                            fetchSingleSeasonMergedBilingual(
+                                tmdbId = tmdbId,
+                                seasonNumber = nextSeason,
+                                allowEnglishFallback = allowEnglishFallback,
+                                eagerEnglishParallel = eagerEnglishSeasonParallel,
+                            )
                         }
                     }
-                    offset += maxNext
+                    var offset = highestPrimary
+                    for (deferredSeason in nextLoadedList) {
+                        if (offset >= maxKhoPhimEp) {
+                            deferredSeason.cancel()
+                            continue
+                        }
+                        val nextLoaded = deferredSeason.await() ?: break
+                        val maxNext = nextLoaded.keys.maxOrNull() ?: break
+                        for ((epN, meta) in nextLoaded) {
+                            val targetEpNum = offset + epN
+                            if (!result.containsKey(targetEpNum)) {
+                                result[targetEpNum] = meta
+                            }
+                        }
+                        offset += maxNext
+                    }
                 }
             }
         }
 
         // Fallback to TMDB Season 0 (Specials) when an upcoming/special season (e.g. Family Guy Season 25 Holiday Specials)
         // is not yet in `season/25` or has episodes with inline subtitles matching `season/0`!
-        val hasSpecialsSummary = mediaVi.seasons.orEmpty().any { it.seasonNumber == 0 && (it.episodeCount ?: 0) > 0 }
         if (hasSpecialsSummary && (result.isEmpty() || hasInlineSubtitles)) {
-            val specialsSeason = fetchSpecialsByTitleMatch(tmdbId, preparedEpisodes, allowEnglishFallback)
+            val specialsSeason = eagerSpecialsDeferred?.await()
+                ?: fetchSpecialsByTitleMatch(tmdbId, preparedEpisodes, allowEnglishFallback)
             for ((epN, specialMeta) in specialsSeason) {
                 result[epN] = specialMeta
             }
+        } else {
+            eagerSpecialsDeferred?.cancel()
         }
 
-        return result
+        result
     }
 
     private suspend fun fetchSingleSeasonMergedBilingual(
         tmdbId: Int,
         seasonNumber: Int,
         allowEnglishFallback: Boolean = true,
-    ): LinkedHashMap<Int, NguonCParser.EpisodeMeta>? {
-        val viSeason = fetchTmdbSeason(tmdbId, seasonNumber, "vi-VN") ?: return null
+        eagerEnglishParallel: Boolean = false,
+        prewarmedViDeferred: Deferred<TmdbSeasonDetailResponse?>? = null,
+    ): LinkedHashMap<Int, NguonCParser.EpisodeMeta>? = coroutineScope {
+        val eagerEnDeferred = if (allowEnglishFallback && eagerEnglishParallel) {
+            async { fetchTmdbSeason(tmdbId, seasonNumber, "en-US") }
+        } else {
+            null
+        }
+
+        val viSeason = (prewarmedViDeferred?.await() ?: fetchTmdbSeason(tmdbId, seasonNumber, "vi-VN"))
+        if (viSeason == null) {
+            eagerEnDeferred?.cancel()
+            return@coroutineScope null
+        }
         val viEpisodes = viSeason.episodes.orEmpty()
-        if (viEpisodes.isEmpty()) return LinkedHashMap()
+        if (viEpisodes.isEmpty()) {
+            eagerEnDeferred?.cancel()
+            return@coroutineScope LinkedHashMap()
+        }
 
         // Normalize vi-VN episode titles & descriptions ONCE in a single pass!
         val cleanViTitles = arrayOfNulls<String>(viEpisodes.size)
@@ -880,7 +1032,7 @@ class KhoPhimEnricher(
         }
 
         val enByEpNum: Map<Int, TmdbEpisodeItem> = if (needsEnglishFallback) {
-            val enEps = fetchTmdbSeason(tmdbId, seasonNumber, "en-US")?.episodes.orEmpty()
+            val enEps = (eagerEnDeferred?.await() ?: fetchTmdbSeason(tmdbId, seasonNumber, "en-US"))?.episodes.orEmpty()
             if (enEps.isEmpty()) {
                 emptyMap()
             } else {
@@ -894,6 +1046,7 @@ class KhoPhimEnricher(
                 map
             }
         } else {
+            eagerEnDeferred?.cancel()
             emptyMap()
         }
 
@@ -911,22 +1064,25 @@ class KhoPhimEnricher(
                 cleanViDesc = cleanViDescs[i],
             )
         }
-        return out
+        out
     }
 
     private suspend fun fetchSpecialsByTitleMatch(
         tmdbId: Int,
         preparedEpisodes: List<KhoPhimParser.PreparedKhoPhimEpisode>,
         allowEnglishFallback: Boolean = true,
-    ): Map<Int, NguonCParser.EpisodeMeta> {
-        val specialsVi = fetchTmdbSeason(tmdbId, 0, "vi-VN")?.episodes.orEmpty()
-        val specialsEn = if (allowEnglishFallback || specialsVi.isEmpty()) {
-            fetchTmdbSeason(tmdbId, 0, "en-US")?.episodes.orEmpty()
+    ): Map<Int, NguonCParser.EpisodeMeta> = coroutineScope {
+        val (specialsVi, specialsEn) = if (allowEnglishFallback) {
+            val viDeferred = async { fetchTmdbSeason(tmdbId, 0, "vi-VN")?.episodes.orEmpty() }
+            val enDeferred = async { fetchTmdbSeason(tmdbId, 0, "en-US")?.episodes.orEmpty() }
+            viDeferred.await() to enDeferred.await()
         } else {
-            emptyList()
+            val vi = fetchTmdbSeason(tmdbId, 0, "vi-VN")?.episodes.orEmpty()
+            val en = if (vi.isEmpty()) fetchTmdbSeason(tmdbId, 0, "en-US")?.episodes.orEmpty() else emptyList()
+            vi to en
         }
         val primaryList = specialsEn.ifEmpty { specialsVi }
-        if (primaryList.isEmpty()) return emptyMap()
+        if (primaryList.isEmpty()) return@coroutineScope emptyMap()
         val specialsViByNum = specialsVi
             .mapNotNull { ep -> ep.episodeNumber?.let { it to ep } }
             .toMap()
@@ -965,7 +1121,7 @@ class KhoPhimEnricher(
                 cleanViDesc = cleanViDesc,
             )
         }
-        return result
+        result
     }
 
     private fun mergeBilingualTmdbEpisodePrecleaned(
@@ -1174,10 +1330,25 @@ class KhoPhimEnricher(
         if (cleanQ.isEmpty()) return emptyList()
         val encoded = URLEncoder.encode(cleanQ, "UTF-8")
         val url = "$TMDB_API_BASE_URL/search/$mediaType?api_key=$TMDB_API_KEY&language=vi-VN&query=$encoded"
-        return getParsedCached(url) { body ->
-            runCatching { NguonCParser.mapper.readValue<RichTmdbSearchResponse>(body).results.orEmpty() }
-                .getOrNull()
-        }.orEmpty()
+        return getParsedCached(
+            url = url,
+            streamParser = { stream ->
+                runCatching { NguonCParser.mapper.readValue<RichTmdbSearchResponse>(stream).results.orEmpty() }.getOrNull()
+            },
+            stringParser = { body ->
+                runCatching { NguonCParser.mapper.readValue<RichTmdbSearchResponse>(body).results.orEmpty() }.getOrNull()
+            },
+        ).orEmpty()
+    }
+
+    private fun trimRichMediaCast(parsed: RichTmdbMediaDto?): RichTmdbMediaDto? {
+        if (parsed == null) return null
+        val cast = parsed.credits?.cast
+        return if (cast != null && cast.size > MAX_CAST_MEMBERS) {
+            parsed.copy(credits = TmdbCreditsResponse(cast = cast.sortedBy { it.order ?: 999 }.take(MAX_CAST_MEMBERS)))
+        } else {
+            parsed
+        }
     }
 
     private suspend fun fetchRichTmdbMedia(
@@ -1195,21 +1366,23 @@ class KhoPhimEnricher(
             else -> "content_ratings,external_ids"
         }
         val url = "$TMDB_API_BASE_URL/$mediaType/$tmdbId?api_key=$TMDB_API_KEY&language=$language&append_to_response=$append"
-        return getParsedCached(url) { body ->
-            val parsed = runCatching { NguonCParser.mapper.readValue<RichTmdbMediaDto>(body) }.getOrNull()
-                ?: return@getParsedCached null
-            val cast = parsed.credits?.cast
-            if (cast != null && cast.size > MAX_CAST_MEMBERS) {
-                parsed.copy(
-                    credits = TmdbCreditsResponse(cast = cast.sortedBy { it.order ?: 999 }.take(MAX_CAST_MEMBERS)),
-                    aggregateCredits = null,
-                )
-            } else if (parsed.aggregateCredits != null) {
-                parsed.copy(aggregateCredits = null)
-            } else {
-                parsed
-            }
+        return getParsedCached(
+            url = url,
+            streamParser = { stream ->
+                trimRichMediaCast(runCatching { NguonCParser.mapper.readValue<RichTmdbMediaDto>(stream) }.getOrNull())
+            },
+            stringParser = { body ->
+                trimRichMediaCast(runCatching { NguonCParser.mapper.readValue<RichTmdbMediaDto>(body) }.getOrNull())
+            },
+        )
+    }
+
+    private fun toCreditsOnlyMedia(tmdbId: Int, credits: TmdbCreditsResponse?): RichTmdbMediaDto? {
+        if (credits == null) return null
+        val trimmedCast = credits.cast?.let { list ->
+            if (list.size > MAX_CAST_MEMBERS) list.sortedBy { it.order ?: 999 }.take(MAX_CAST_MEMBERS) else list
         }
+        return RichTmdbMediaDto(id = tmdbId, credits = TmdbCreditsResponse(cast = trimmedCast))
     }
 
     private suspend fun fetchTmdbCreditsOnly(
@@ -1218,133 +1391,132 @@ class KhoPhimEnricher(
         language: String,
     ): RichTmdbMediaDto? {
         val url = "$TMDB_API_BASE_URL/$mediaType/$tmdbId/credits?api_key=$TMDB_API_KEY&language=$language"
-        return getParsedCached(url) { body ->
-            val credits = runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull()
-                ?: return@getParsedCached null
-            val trimmedCast = credits.cast?.let { list ->
-                if (list.size > MAX_CAST_MEMBERS) list.sortedBy { it.order ?: 999 }.take(MAX_CAST_MEMBERS) else list
-            }
-            RichTmdbMediaDto(id = tmdbId, credits = TmdbCreditsResponse(cast = trimmedCast))
-        }
+        return getParsedCached(
+            url = url,
+            streamParser = { stream ->
+                toCreditsOnlyMedia(tmdbId, runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(stream) }.getOrNull())
+            },
+            stringParser = { body ->
+                toCreditsOnlyMedia(tmdbId, runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull())
+            },
+        )
     }
 
     private suspend fun fetchTmdbSeason(tmdbId: Int, seasonNumber: Int, language: String): TmdbSeasonDetailResponse? {
         val url = "$TMDB_API_BASE_URL/tv/$tmdbId/season/$seasonNumber?api_key=$TMDB_API_KEY&language=$language"
-        return getParsedCached(url) { body ->
-            runCatching { NguonCParser.mapper.readValue<TmdbSeasonDetailResponse>(body) }.getOrNull()
-        }
+        return getParsedCached(
+            url = url,
+            streamParser = { stream ->
+                runCatching { NguonCParser.mapper.readValue<TmdbSeasonDetailResponse>(stream) }.getOrNull()
+            },
+            stringParser = { body ->
+                runCatching { NguonCParser.mapper.readValue<TmdbSeasonDetailResponse>(body) }.getOrNull()
+            },
+        )
     }
 
     private suspend fun fetchRichCinemeta(imdbId: String, isSeries: Boolean): RichCinemetaMeta? {
         val type = if (isSeries) "series" else "movie"
         val url = "$CINEMETA_BASE_URL/meta/$type/$imdbId.json"
-        return getParsedCached(url, timeoutSec = CINEMETA_TIMEOUT_SECONDS) { body ->
-            runCatching { NguonCParser.mapper.readValue<RichCinemetaEnvelope>(body).meta }.getOrNull()
-        }
+        return getParsedCached(
+            url = url,
+            timeoutSec = CINEMETA_TIMEOUT_SECONDS,
+            streamParser = { stream ->
+                runCatching { NguonCParser.mapper.readValue<RichCinemetaEnvelope>(stream).meta }.getOrNull()
+            },
+            stringParser = { body ->
+                runCatching { NguonCParser.mapper.readValue<RichCinemetaEnvelope>(body).meta }.getOrNull()
+            },
+        )
     }
 
     private suspend fun <T : Any> getParsedCached(
         url: String,
         timeoutSec: Long = EXTERNAL_TIMEOUT_SECONDS,
-        parser: (String) -> T?,
+        streamParser: (InputStream) -> T?,
+        stringParser: (String) -> T?,
     ): T? {
-        val entry = getHttpEntryCached(url, timeoutSec) ?: return null
-        @Suppress("UNCHECKED_CAST")
-        (entry.parsed as? T)?.let { return it }
-        synchronized(entry) {
-            @Suppress("UNCHECKED_CAST")
-            (entry.parsed as? T)?.let { return it }
-            val raw = entry.body ?: return null
-            return parser(raw)?.also { parsedObj ->
-                entry.parsed = parsedObj
-                entry.body = null // Immediately release raw JSON string from heap
-            }
-        }
-    }
-
-    private suspend fun getHttpEntryCached(
-        url: String,
-        timeoutSec: Long = EXTERNAL_TIMEOUT_SECONDS,
-    ): ParsedHttpEntry? {
         val now = System.currentTimeMillis()
         synchronized(httpCacheLock) {
             val hit = httpCache[url]
             if (hit != null) {
-                if (now < hit.expiresAtMs) return hit else httpCache.remove(url)
+                if (now < hit.expiresAtMs) {
+                    @Suppress("UNCHECKED_CAST")
+                    (hit.parsed as? T)?.let { return it }
+                } else {
+                    httpCache.remove(url)
+                }
             }
         }
 
-        var immediate: ParsedHttpEntry? = null
-        val deferred: Deferred<ParsedHttpEntry?>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(httpCacheLock) {
-                val hit = httpCache[url]
-                if (hit != null && recheckNow < hit.expiresAtMs) {
-                    immediate = hit
-                    return@synchronized null
-                }
-            }
-            inFlightHttp[url] ?: run {
-                lateinit var created: Deferred<ParsedHttpEntry?>
-                created = ensureIoScope().async {
-                    try {
-                        val resp = performGet(url, timeoutSec)
-                        if (resp != null && resp.code == 200 && resp.body.isNotBlank()) {
-                            val entry = ParsedHttpEntry(
-                                body = resp.body,
+        val entry = try {
+            FastHttpClient.awaitCoalescedFlight(
+                key = url,
+                lock = inFlightLock,
+                map = inFlightHttp,
+                scopeProvider = ::ensureIoScope,
+                fastPathCheck = {
+                    val recheckNow = System.currentTimeMillis()
+                    synchronized(httpCacheLock) {
+                        val hit = httpCache[url]
+                        if (hit != null && recheckNow < hit.expiresAtMs) hit else null
+                    }
+                },
+            ) {
+                val custom = httpFetcher
+                if (custom != null) {
+                    val resp = runCatching { custom(url, headers, timeoutSec) }.getOrNull()
+                    val parsedObj = if (resp != null && resp.code == 200 && resp.body.isNotBlank()) {
+                        stringParser(resp.body)
+                    } else {
+                        null
+                    }
+                    if (parsedObj != null) {
+                        val created = ParsedHttpEntry(
+                            body = null,
+                            expiresAtMs = System.currentTimeMillis() + HTTP_CACHE_TTL_MS,
+                            parsed = parsedObj,
+                        )
+                        synchronized(httpCacheLock) {
+                            httpCache[url] = created
+                        }
+                        created
+                    } else {
+                        null
+                    }
+                } else {
+                    when (
+                        val outcome = FastHttpClient.executeStreamingGet(
+                            url = url,
+                            headers = okHeaders,
+                            timeoutSec = timeoutSec,
+                            allowDiskCache = true,
+                            streamParser = streamParser,
+                        )
+                    ) {
+                        is FastHttpClient.StreamOutcome.Success -> {
+                            val created = ParsedHttpEntry(
+                                body = null,
                                 expiresAtMs = System.currentTimeMillis() + HTTP_CACHE_TTL_MS,
+                                parsed = outcome.data,
                             )
                             synchronized(httpCacheLock) {
-                                httpCache[url] = entry
+                                httpCache[url] = created
                             }
-                            entry
-                        } else {
-                            null
+                            created
                         }
-                    } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlightHttp[url] === created) {
-                                inFlightHttp.remove(url)
-                            }
-                        }
+                        else -> null
                     }
                 }
-                inFlightHttp[url] = created
-                created
-            }
-        }
-
-        immediate?.let { return it }
-        return try {
-            deferred?.await()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private suspend fun performGet(
-        url: String,
-        timeoutSec: Long = EXTERNAL_TIMEOUT_SECONDS,
-    ): NguonCApi.HttpResult? {
-        return try {
-            val custom = httpFetcher
-            if (custom != null) {
-                custom(url, headers, timeoutSec)
-            } else {
-                FastHttpClient.executeTextGet(
-                    url = url,
-                    headers = okHeaders,
-                    timeoutSec = timeoutSec,
-                    allowDiskCache = true,
-                )
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
             null
-        }
+        } ?: return null
+
+        @Suppress("UNCHECKED_CAST")
+        return entry.parsed as? T
     }
 
     companion object {
@@ -1410,17 +1582,14 @@ class KhoPhimEnricher(
 
         internal fun collectTmdbImageFilenames(detail: KhoPhimMovieDetailDto): Set<String> {
             val out = HashSet<String>(16)
-            fun addNode(node: com.fasterxml.jackson.databind.JsonNode?) {
-                extractImageFilename(KhoPhimParser.extractJsonString(node))?.let { out.add(it) }
-            }
-            addNode(detail.posterUrl)
-            addNode(detail.thumbUrl)
-            addNode(detail.backdropUrl)
+            extractImageFilename(detail.posterUrl)?.let { out.add(it) }
+            extractImageFilename(detail.thumbUrl)?.let { out.add(it) }
+            extractImageFilename(detail.backdropUrl)?.let { out.add(it) }
             for (g in detail.gallery.orEmpty()) {
                 extractImageFilename(g.url)?.let { out.add(it) }
             }
             for (s in detail.otherSeasons.orEmpty()) {
-                addNode(s.posterUrl)
+                extractImageFilename(s.posterUrl)?.let { out.add(it) }
             }
             return out
         }

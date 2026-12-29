@@ -3,7 +3,6 @@ package com.lotusstream.sources.vsmov
 import android.content.ComponentCallbacks2
 import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.core.JsonToken
-import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
@@ -120,7 +119,7 @@ class VSMOVAdapter(
 
     private class CacheEntry(
         @Volatile var body: String?,
-        val expiresAtMs: Long,
+        @Volatile var expiresAtMs: Long,
         @Volatile var parsed: Any? = null,
     )
 
@@ -132,8 +131,8 @@ class VSMOVAdapter(
     }
 
     private val inFlightLock = Any()
-    private val inFlightRequests = HashMap<String, Deferred<CacheEntry?>>()
-    private val inFlightListRequests = HashMap<String, Deferred<FilmListResponse?>>()
+    private val inFlightRequests = HashMap<String, FastHttpClient.CoalescedFlight<CacheEntry?>>()
+    private val inFlightListRequests = HashMap<String, FastHttpClient.CoalescedFlight<FilmListResponse?>>()
 
     @Volatile
     private var ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -298,11 +297,22 @@ class VSMOVAdapter(
         val slug = extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
         val encodedSlug = encodePathSegment(slug)
         val url = "$apiBaseUrl/phim/$encodedSlug"
-        val entry = getJsonEntryCached(url, DETAIL_CACHE_TTL_MS)
-        return parseCachedDetailBundle(entry)
+        val entry = getParsedOrStreamEntryCached(
+            url = url,
+            ttlMs = DETAIL_CACHE_TTL_MS,
+            streamParser = { stream -> parseDetailOutcomeStream(stream, imageCdnUrl, siteUrl) },
+            stringParser = { raw -> parseDetailOutcomeJson(raw, imageCdnUrl, siteUrl) },
+            negativeTtlMs = NEGATIVE_DETAIL_CACHE_TTL_MS,
+        ) ?: return null
+        if (entry.parsed === NEGATIVE_DETAIL_SENTINEL) return null
+        return entry.parsed as? ParsedDetailBundle
     }
 
     override fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse? {
+        return getCachedFilmDetailBundle(slugOrUrl)?.detailResponse
+    }
+
+    fun getCachedFilmDetailBundle(slugOrUrl: String): ParsedDetailBundle? {
         val slug = extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
         val encodedSlug = encodePathSegment(slug)
         val url = "$apiBaseUrl/phim/$encodedSlug"
@@ -320,7 +330,7 @@ class VSMOVAdapter(
                 null
             }
         } ?: return null
-        return parseCachedDetailBundle(cachedEntry)?.detailResponse
+        return parseCachedDetailBundle(cachedEntry)
     }
 
     override fun prefetchCatalogPage(endpointPath: String, page: Int) {
@@ -367,19 +377,20 @@ class VSMOVAdapter(
     }
 
     private suspend fun fetchTaxonomyList(url: String): List<VSMOVTaxonomyItem> {
-        val entry = getJsonEntryCached(url, TAXONOMY_CACHE_TTL_MS) ?: return emptyList()
-        (entry.parsed as? List<*>)?.filterIsInstance<VSMOVTaxonomyItem>()?.let { return it }
-        synchronized(entry) {
-            (entry.parsed as? List<*>)?.filterIsInstance<VSMOVTaxonomyItem>()?.let { return it }
-            val raw = entry.body ?: return emptyList()
-            return runCatching {
-                val env = NguonCParser.mapper.readValue<VSMOVTaxonomyEnvelope>(raw)
-                if (!isEnvelopeSuccessful(env.status)) emptyList() else env.data?.items.orEmpty()
-            }.getOrDefault(emptyList()).also {
-                entry.parsed = it
-                entry.body = null
-            }
-        }
+        val entry = getParsedOrStreamEntryCached(
+            url = url,
+            ttlMs = TAXONOMY_CACHE_TTL_MS,
+            streamParser = { stream ->
+                val env = runCatching { NguonCParser.mapper.readValue<VSMOVTaxonomyEnvelope>(stream) }.getOrNull()
+                if (env == null || !isEnvelopeSuccessful(env.status)) emptyList() else env.data?.items.orEmpty()
+            },
+            stringParser = { raw ->
+                val env = runCatching { NguonCParser.mapper.readValue<VSMOVTaxonomyEnvelope>(raw) }.getOrNull()
+                if (env == null || !isEnvelopeSuccessful(env.status)) emptyList() else env.data?.items.orEmpty()
+            },
+        ) ?: return emptyList()
+        @Suppress("UNCHECKED_CAST")
+        return (entry.parsed as? List<VSMOVTaxonomyItem>).orEmpty()
     }
 
     private suspend fun getFilteredList(
@@ -415,13 +426,23 @@ class VSMOVAdapter(
 
     private fun parseCachedDetailBundle(entry: CacheEntry?): ParsedDetailBundle? {
         if (entry == null) return null
+        if (entry.parsed === NEGATIVE_DETAIL_SENTINEL) return null
         (entry.parsed as? ParsedDetailBundle)?.let { return it }
         synchronized(entry) {
+            if (entry.parsed === NEGATIVE_DETAIL_SENTINEL) return null
             (entry.parsed as? ParsedDetailBundle)?.let { return it }
             val raw = entry.body ?: return null
-            return parseDetailBundleJson(raw, imageCdnUrl, siteUrl)?.also {
-                entry.parsed = it
-                entry.body = null
+            val outcome = parseDetailOutcomeJson(raw, imageCdnUrl, siteUrl)
+            entry.body = null
+            return if (outcome === NEGATIVE_DETAIL_SENTINEL || outcome == null) {
+                entry.parsed = NEGATIVE_DETAIL_SENTINEL
+                val shortExp = System.currentTimeMillis() + NEGATIVE_DETAIL_CACHE_TTL_MS
+                if (shortExp < entry.expiresAtMs) entry.expiresAtMs = shortExp
+                null
+            } else {
+                val bundle = outcome as ParsedDetailBundle
+                entry.parsed = bundle
+                bundle
             }
         }
     }
@@ -435,42 +456,31 @@ class VSMOVAdapter(
         catalogPath: String? = null,
         includeOriginName: Boolean = false,
     ): FilmListResponse? {
-        val deferred: Deferred<FilmListResponse?> = synchronized(inFlightLock) {
-            inFlightListRequests[url] ?: run {
-                lateinit var created: Deferred<FilmListResponse?>
-                created = ensureIoScope().async {
-                    try {
-                        val hintSink = boundHintSink
-                        if (httpFetcher != null) {
-                            val raw = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
-                            parseListJson(
-                                json = raw,
-                                defaultCdnUrl = imageCdnUrl,
-                                catalogPath = catalogPath,
-                                includeOriginName = includeOriginName,
-                                hintSink = hintSink,
-                            )
-                        } else {
-                            fetchListStreamWithSingleRetry(
-                                url = url,
-                                catalogPath = catalogPath,
-                                includeOriginName = includeOriginName,
-                                hintSink = hintSink,
-                            )
-                        }
-                    } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlightListRequests[url] === created) {
-                                inFlightListRequests.remove(url)
-                            }
-                        }
-                    }
-                }
-                inFlightListRequests[url] = created
-                created
+        return FastHttpClient.awaitCoalescedFlight(
+            key = url,
+            lock = inFlightLock,
+            map = inFlightListRequests,
+            scopeProvider = ::ensureIoScope,
+        ) {
+            val hintSink = boundHintSink
+            if (httpFetcher != null) {
+                val raw = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
+                parseListJson(
+                    json = raw,
+                    defaultCdnUrl = imageCdnUrl,
+                    catalogPath = catalogPath,
+                    includeOriginName = includeOriginName,
+                    hintSink = hintSink,
+                )
+            } else {
+                fetchListStreamWithSingleRetry(
+                    url = url,
+                    catalogPath = catalogPath,
+                    includeOriginName = includeOriginName,
+                    hintSink = hintSink,
+                )
             }
         }
-        return deferred.await()
     }
 
     private suspend fun fetchListStreamWithSingleRetry(
@@ -515,11 +525,12 @@ class VSMOVAdapter(
         return null
     }
 
-    private suspend fun getJsonEntryCached(
+    private suspend fun getParsedOrStreamEntryCached(
         url: String,
         ttlMs: Long,
-        timeoutSec: Long = REQUEST_TIMEOUT_SECONDS,
-        maxAttempts: Int = MAX_ATTEMPTS,
+        streamParser: (InputStream) -> Any?,
+        stringParser: (String) -> Any?,
+        negativeTtlMs: Long = 0L,
     ): CacheEntry? {
         val now = System.currentTimeMillis()
         synchronized(cacheLock) {
@@ -533,48 +544,79 @@ class VSMOVAdapter(
             }
         }
 
-        var immediateHit: CacheEntry? = null
-        val deferred: Deferred<CacheEntry?>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(cacheLock) {
-                val hit = metadataCache[url]
-                if (hit != null && recheckNow < hit.expiresAtMs) {
-                    immediateHit = hit
-                    return@synchronized null
+        return FastHttpClient.awaitCoalescedFlight(
+            key = url,
+            lock = inFlightLock,
+            map = inFlightRequests,
+            scopeProvider = ::ensureIoScope,
+            fastPathCheck = {
+                val recheckNow = System.currentTimeMillis()
+                synchronized(cacheLock) {
+                    val hit = metadataCache[url]
+                    if (hit != null && recheckNow < hit.expiresAtMs) hit else null
                 }
+            },
+        ) {
+            val parsedResult: Any? = if (httpFetcher != null) {
+                val fetched = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
+                if (fetched != null) stringParser(fetched) else null
+            } else {
+                fetchStreamWithSingleRetry(url, streamParser)
             }
-            inFlightRequests[url] ?: run {
-                lateinit var created: Deferred<CacheEntry?>
-                created = ensureIoScope().async {
-                    try {
-                        val fetched = fetchWithSingleRetry(url, timeoutSec, maxAttempts)
-                        if (fetched != null) {
-                            val entry = CacheEntry(
-                                body = fetched,
-                                expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
-                            )
-                            if (ttlMs > 0L) {
-                                synchronized(cacheLock) {
-                                    metadataCache[url] = entry
-                                }
-                            }
-                            entry
-                        } else {
-                            null
-                        }
-                    } finally {
-                        synchronized(inFlightLock) {
-                            inFlightRequests.remove(url, created)
-                        }
+
+            if (parsedResult != null) {
+                val effectiveTtl = if (parsedResult === NEGATIVE_DETAIL_SENTINEL) {
+                    negativeTtlMs
+                } else {
+                    ttlMs
+                }
+                val entry = CacheEntry(
+                    body = null,
+                    expiresAtMs = System.currentTimeMillis() + effectiveTtl.coerceAtLeast(0L),
+                    parsed = parsedResult,
+                )
+                if (effectiveTtl > 0L) {
+                    synchronized(cacheLock) {
+                        metadataCache[url] = entry
                     }
                 }
-                inFlightRequests[url] = created
-                created
+                entry
+            } else {
+                null
             }
         }
+    }
 
-        immediateHit?.let { return it }
-        return deferred?.await()
+    private suspend fun <T : Any> fetchStreamWithSingleRetry(
+        url: String,
+        streamParser: (InputStream) -> T?,
+    ): T? {
+        var attempt = 0
+        while (attempt < MAX_ATTEMPTS) {
+            attempt++
+            when (
+                val outcome = FastHttpClient.executeStreamingGet(
+                    url = url,
+                    headers = okRequestHeaders,
+                    timeoutSec = REQUEST_TIMEOUT_SECONDS,
+                    allowDiskCache = false,
+                    streamParser = streamParser,
+                )
+            ) {
+                is FastHttpClient.StreamOutcome.Success -> return outcome.data
+                is FastHttpClient.StreamOutcome.HttpError -> {
+                    when (outcome.code) {
+                        500, 502, 503, 504 -> if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+                        else -> return null
+                    }
+                }
+                FastHttpClient.StreamOutcome.InvalidBody -> return null
+                FastHttpClient.StreamOutcome.NetworkFailure -> {
+                    if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+                }
+            }
+        }
+        return null
     }
 
     private suspend fun fetchWithSingleRetry(
@@ -634,7 +676,9 @@ class VSMOVAdapter(
         private const val RETRY_DELAY_MS = 450L
         private const val MAX_CACHE_ENTRIES = 64
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val NEGATIVE_DETAIL_CACHE_TTL_MS = 30 * 1000L
         private const val TAXONOMY_CACHE_TTL_MS = 30 * 60 * 1000L
+        private val NEGATIVE_DETAIL_SENTINEL = Any()
 
         private val WHITESPACE_REGEX = Regex("""\s+""")
 
@@ -691,24 +735,6 @@ class VSMOVAdapter(
                 !text.equals("error", ignoreCase = true) &&
                 !text.equals("fail", ignoreCase = true)
         }
-
-        internal fun jsonNodeAsCleanString(node: JsonNode?): String? {
-            if (node == null || node.isNull || node.isObject || node.isArray) return null
-            val text = node.asText()?.trim() ?: return null
-            if (text.isEmpty() ||
-                text.equals("null", ignoreCase = true) ||
-                text.equals("undefined", ignoreCase = true) ||
-                text.equals("N/A", ignoreCase = true)
-            ) {
-                return null
-            }
-            return text
-        }
-
-        internal fun resolveImageUrl(
-            node: JsonNode?,
-            cdnBaseUrl: String = DEFAULT_IMAGE_CDN_URL,
-        ): String? = resolveImageUrlString(jsonNodeAsCleanString(node), cdnBaseUrl)
 
         internal fun resolveImageUrlString(
             rawPath: String?,
@@ -918,17 +944,20 @@ class VSMOVAdapter(
                 mappedItems.add(item)
 
                 if (hintCollector != null && (r.tmdbId > 0 || !r.rawImdbId.isNullOrEmpty())) {
-                    val likelySeries = when {
-                        catalogIsMovie -> false
-                        catalogIsSeries -> true
-                        r.tmdbType == "tv" -> true
-                        else -> false
+                    // VSMOV list items omit `type` / `episode_current` / `episode_total`: never assume a card
+                    // without `tmdb.type` outside `phim-le`/`phim-bo` is a single movie (prevents 404 `/movie/{tvId}/credits`).
+                    val inferredType = r.tmdbType ?: when {
+                        catalogIsMovie -> "movie"
+                        catalogIsSeries || r.tmdbSeason > 0 -> "tv"
+                        else -> null
                     }
+                    val likelySeries = inferredType == "tv"
                     val packed = NguonCApi.packTmdbHint(
                         tmdbId = r.tmdbId,
                         likelyIsSeries = likelySeries,
-                        tmdbType = r.tmdbType,
+                        tmdbType = inferredType,
                         tmdbSeason = r.tmdbSeason,
+                        typeKnown = inferredType != null,
                     )
                     hintCollector.add(r.slug.lowercase(Locale.ROOT), packed, if (r.tmdbId > 0) null else r.rawImdbId)
                 }
@@ -1104,39 +1133,69 @@ class VSMOVAdapter(
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
             siteBaseUrl: String = DEFAULT_SITE_URL,
         ): ParsedDetailBundle? {
-            if (json.isNullOrBlank()) return null
+            return parseDetailOutcomeJson(json, defaultCdnUrl, siteBaseUrl) as? ParsedDetailBundle
+        }
+
+        private fun parseDetailOutcomeStream(
+            inputStream: InputStream,
+            defaultCdnUrl: String,
+            siteBaseUrl: String,
+        ): Any? {
             return try {
-                val env = NguonCParser.mapper.readValue<VSMOVDetailEnvelope>(json)
-                if (!isEnvelopeSuccessful(env.status)) return null
-
-                val rawMovie = env.movie ?: env.data?.movie ?: env.data?.item ?: return null
-                if (rawMovie.slug.isNullOrBlank() && rawMovie.name.isNullOrBlank()) return null
-
-                val cdnBase = env.pathImage?.trim()?.takeIf { it.isNotEmpty() } ?: defaultCdnUrl
-                val rawServers = env.episodes?.takeIf { it.isNotEmpty() }
-                    ?: env.data?.episodes?.takeIf { it.isNotEmpty() }
-                    ?: rawMovie.episodes.orEmpty()
-
-                val movieLevelSubs = extractApiSubtitleDtos(rawMovie.subtitle, rawMovie.sub, rawMovie.subtitles)
-                val subsBySourceKey = HashMap<String, List<VSMOVSubtitleTrackDto>>()
-                val mappedServers = mapServers(rawServers, subsBySourceKey)
-
-                val mappedDetail = mapToMovieDetail(rawMovie, mappedServers, cdnBase) ?: return null
-                val extra = extractExtraDetail(rawMovie, siteBaseUrl)
-                ParsedDetailBundle(
-                    detailResponse = FilmDetailResponse(
-                        status = "success",
-                        message = env.message ?: env.msg,
-                        movie = mappedDetail,
-                    ),
-                    apiSubtitlesBySourceKey = subsBySourceKey,
-                    movieLevelSubtitles = movieLevelSubs,
-                    extra = extra,
-                )
+                val env = NguonCParser.mapper.readValue<VSMOVDetailEnvelope>(inputStream)
+                mapDetailEnvelopeOutcome(env, defaultCdnUrl, siteBaseUrl)
             } catch (e: Exception) {
                 logError(e)
                 null
             }
+        }
+
+        private fun parseDetailOutcomeJson(
+            json: String?,
+            defaultCdnUrl: String,
+            siteBaseUrl: String,
+        ): Any? {
+            if (json.isNullOrBlank()) return null
+            return try {
+                val env = NguonCParser.mapper.readValue<VSMOVDetailEnvelope>(json)
+                mapDetailEnvelopeOutcome(env, defaultCdnUrl, siteBaseUrl)
+            } catch (e: Exception) {
+                logError(e)
+                null
+            }
+        }
+
+        private fun mapDetailEnvelopeOutcome(
+            env: VSMOVDetailEnvelope,
+            defaultCdnUrl: String,
+            siteBaseUrl: String,
+        ): Any {
+            if (!isEnvelopeSuccessful(env.status)) return NEGATIVE_DETAIL_SENTINEL
+
+            val rawMovie = env.movie ?: env.data?.movie ?: env.data?.item ?: return NEGATIVE_DETAIL_SENTINEL
+            if (rawMovie.slug.isNullOrBlank() && rawMovie.name.isNullOrBlank()) return NEGATIVE_DETAIL_SENTINEL
+
+            val cdnBase = env.pathImage?.trim()?.takeIf { it.isNotEmpty() } ?: defaultCdnUrl
+            val rawServers = env.episodes?.takeIf { it.isNotEmpty() }
+                ?: env.data?.episodes?.takeIf { it.isNotEmpty() }
+                ?: rawMovie.episodes.orEmpty()
+
+            val movieLevelSubs = mergeSubtitleLists(rawMovie.subtitle, rawMovie.sub, rawMovie.subtitles)
+            val subsBySourceKey = HashMap<String, List<VSMOVSubtitleTrackDto>>()
+            val mappedServers = mapServers(rawServers, subsBySourceKey)
+
+            val mappedDetail = mapToMovieDetail(rawMovie, mappedServers, cdnBase) ?: return NEGATIVE_DETAIL_SENTINEL
+            val extra = extractExtraDetail(rawMovie, siteBaseUrl)
+            return ParsedDetailBundle(
+                detailResponse = FilmDetailResponse(
+                    status = "success",
+                    message = env.message ?: env.msg,
+                    movie = mappedDetail,
+                ),
+                apiSubtitlesBySourceKey = subsBySourceKey,
+                movieLevelSubtitles = movieLevelSubs,
+                extra = extra,
+            )
         }
 
         internal fun extractExtraDetail(
@@ -1152,7 +1211,7 @@ class VSMOVAdapter(
             val rawVoteAvg = parseAnyDouble(dto.tmdb?.voteAverage)?.takeIf {
                 it in 0.1..10.0 && (rawVoteCount ?: 1) > 0
             }
-            val trailerUrl = NguonCParser.normalizeHttpUrl(jsonNodeAsCleanString(dto.trailerUrl), siteBaseUrl)
+            val trailerUrl = NguonCParser.normalizeHttpUrl(dto.trailerUrl, siteBaseUrl)
             val actors = cleanPeopleList(dto.actor)
             val directors = cleanPeopleList(dto.director)
 
@@ -1169,45 +1228,6 @@ class VSMOVAdapter(
             )
         }
 
-        internal fun mapToFilmItem(
-            dto: VSMOVMovieDto,
-            cdnBaseUrl: String,
-        ): FilmItem? {
-            val slug = dto.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            val name = dto.name?.trim()?.takeIf { it.isNotEmpty() }
-                ?: dto.originName?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return null
-
-            // Verified on live vsmov.com & team.vsmov.com:
-            // - `thumb_url` is 2:3 vertical poster (720x1080 / 2000x3000) -> shared `thumbUrl`
-            // - `poster_url` is 16:9 horizontal backdrop (1920x1080 / 3840x2160) -> shared `posterUrl`
-            val verticalPoster = resolveImageUrl(dto.thumbUrl, cdnBaseUrl)
-            val horizontalBackdrop = resolveImageUrl(dto.posterUrl, cdnBaseUrl)
-
-            val normalizedType = dto.type?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            val explicitTotalEps = NguonCParser.parsePositiveInt(dto.episodeTotal)
-            val inferredTotalEps: Any? = when {
-                explicitTotalEps != null -> explicitTotalEps
-                normalizedType == "single" -> 1
-                else -> dto.episodeTotal
-            }
-
-            return FilmItem(
-                slug = slug,
-                name = name,
-                originalName = dto.originName?.trim()?.takeIf { it.isNotEmpty() },
-                thumbUrl = verticalPoster ?: horizontalBackdrop,
-                posterUrl = horizontalBackdrop ?: verticalPoster,
-                description = dto.content,
-                year = dto.year,
-                time = dto.time,
-                quality = dto.quality,
-                totalEpisodes = inferredTotalEps,
-                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
-                language = dto.lang?.trim()?.takeIf { it.isNotEmpty() },
-            )
-        }
-
         internal fun mapToMovieDetail(
             dto: VSMOVMovieDto,
             mappedServers: List<FilmEpisodeServer>,
@@ -1218,8 +1238,8 @@ class VSMOVAdapter(
                 ?: dto.originName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: return null
 
-            val verticalPoster = resolveImageUrl(dto.thumbUrl, cdnBaseUrl)
-            val horizontalBackdrop = resolveImageUrl(dto.posterUrl, cdnBaseUrl)
+            val verticalPoster = resolveImageUrlString(dto.thumbUrl, cdnBaseUrl)
+            val horizontalBackdrop = resolveImageUrlString(dto.posterUrl, cdnBaseUrl)
             val resolvedTmdbType = resolveTmdbType(dto.tmdb?.type, dto.type)
 
             val normalizedType = dto.type?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -1256,8 +1276,8 @@ class VSMOVAdapter(
                 genres = genres,
                 countries = countries,
                 formats = formats,
-                casts = joinCleanPeople(dto.actor),
-                director = joinCleanPeople(dto.director),
+                casts = null,
+                director = null,
                 episodes = mappedServers,
             )
         }
@@ -1289,17 +1309,15 @@ class VSMOVAdapter(
                 if (episodes.isEmpty()) continue
                 val items = ArrayList<FilmEpisodeItem>(episodes.size)
                 for (ep in episodes) {
-                    val embed = VSMOVStreamResolver.normalizeHttpCandidate(
-                        jsonNodeAsCleanString(ep.linkEmbed) ?: jsonNodeAsCleanString(ep.embed)
-                    )
-                    val m3u8 = VSMOVStreamResolver.normalizeHttpCandidate(jsonNodeAsCleanString(ep.linkM3u8))
+                    val embed = VSMOVStreamResolver.normalizeHttpCandidate(ep.linkEmbed ?: ep.embed)
+                    val m3u8 = VSMOVStreamResolver.normalizeHttpCandidate(ep.linkM3u8)
                     if (embed == null && m3u8 == null) continue
 
                     val epName = ep.name?.trim()?.takeIf { it.isNotEmpty() }
                         ?: ep.filename?.trim()?.takeIf { it.isNotEmpty() }
                     val epSlug = ep.slug?.trim()
 
-                    val epSubs = extractApiSubtitleDtos(ep.subtitle, ep.sub, ep.subtitles)
+                    val epSubs = mergeSubtitleLists(ep.subtitle, ep.sub, ep.subtitles)
                     if (epSubs.isNotEmpty()) {
                         subsOut[buildSourceSubLookupKey(epSlug, embed, m3u8)] = epSubs
                     }
@@ -1325,51 +1343,21 @@ class VSMOVAdapter(
             return mapped
         }
 
-        internal fun extractApiSubtitleDtos(vararg nodes: JsonNode?): List<VSMOVSubtitleTrackDto> {
-            val out = ArrayList<VSMOVSubtitleTrackDto>(2)
-            for (node in nodes) {
-                collectSubtitleNode(node, out)
-            }
+        private fun mergeSubtitleLists(
+            a: List<VSMOVSubtitleTrackDto>?,
+            b: List<VSMOVSubtitleTrackDto>?,
+            c: List<VSMOVSubtitleTrackDto>?,
+        ): List<VSMOVSubtitleTrackDto> {
+            val size = (a?.size ?: 0) + (b?.size ?: 0) + (c?.size ?: 0)
+            if (size == 0) return emptyList()
+            if (b.isNullOrEmpty() && c.isNullOrEmpty()) return a.orEmpty()
+            if (a.isNullOrEmpty() && c.isNullOrEmpty()) return b.orEmpty()
+            if (a.isNullOrEmpty() && b.isNullOrEmpty()) return c.orEmpty()
+            val out = ArrayList<VSMOVSubtitleTrackDto>(size)
+            if (!a.isNullOrEmpty()) out.addAll(a)
+            if (!b.isNullOrEmpty()) out.addAll(b)
+            if (!c.isNullOrEmpty()) out.addAll(c)
             return out
-        }
-
-        private fun collectSubtitleNode(node: JsonNode?, out: MutableList<VSMOVSubtitleTrackDto>) {
-            if (node == null || node.isNull) return
-            when {
-                node.isTextual -> {
-                    val url = node.asText().trim()
-                    if (url.isNotEmpty() && !url.equals("null", ignoreCase = true)) {
-                        out.add(VSMOVSubtitleTrackDto(url = url))
-                    }
-                }
-                node.isArray -> {
-                    val iter = node.elements()
-                    while (iter.hasNext()) {
-                        collectSubtitleNode(iter.next(), out)
-                    }
-                }
-                node.isObject -> {
-                    val urlField = node.get("url") ?: node.get("file") ?: node.get("src")
-                    if (urlField != null && urlField.isTextual) {
-                        runCatching {
-                            NguonCParser.mapper.treeToValue(node, VSMOVSubtitleTrackDto::class.java)
-                        }.getOrNull()?.let { out.add(it) }
-                    } else {
-                        // Support map form {"vie": "https://.../vi.vtt", "eng": "https://.../en.vtt"}
-                        val fields = node.fields()
-                        while (fields.hasNext()) {
-                            val entry = fields.next()
-                            val v = entry.value
-                            if (v != null && v.isTextual) {
-                                val u = v.asText().trim()
-                                if (u.isNotEmpty()) {
-                                    out.add(VSMOVSubtitleTrackDto(code = entry.key, url = u))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         private fun cleanDistinctLabels(values: List<String>): List<String> {
@@ -1454,10 +1442,6 @@ class VSMOVAdapter(
                 }
             }
             return out
-        }
-
-        private fun joinCleanPeople(people: List<String>?): String? {
-            return cleanPeopleList(people).takeIf { it.isNotEmpty() }?.joinToString(", ")
         }
     }
 }

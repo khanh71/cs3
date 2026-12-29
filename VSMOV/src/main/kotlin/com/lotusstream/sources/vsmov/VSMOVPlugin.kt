@@ -4,7 +4,6 @@ import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lotusstream.FastHttpClient
-import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
 import com.lotusstream.PosterBadgeOverlay
 
@@ -18,7 +17,6 @@ class VSMOVPlugin : Plugin() {
     override fun load(context: Context) {
         FastHttpClient.bindApplicationContext(context)
         PosterBadgeOverlay.install(context, VSMOVAdapter.SOURCE_ID)
-        LocalHlsProxy.configurePreferredPort(LocalHlsProxy.PORT_VSMOV)
 
         val enrichmentApi = NguonCApi()
         val vsmovAdapter = VSMOVAdapter()
@@ -41,11 +39,11 @@ class VSMOVPlugin : Plugin() {
     override fun beforeUnload() {
         PosterBadgeOverlay.uninstall(VSMOVAdapter.SOURCE_ID)
         VSMOVStreamProxy.stop()
-        LocalHlsProxy.stop()
         activeProvider?.close()
         activeVsmovResolver?.close()
         activeVsmovAdapter?.close()
         activeEnrichmentApi?.close()
+        FastHttpClient.unbindApplicationContext()
         activeProvider = null
         activeVsmovResolver = null
         activeVsmovAdapter = null

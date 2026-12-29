@@ -3,7 +3,6 @@ package com.lotusstream.sources.kkphim
 import android.content.ComponentCallbacks2
 import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.core.JsonToken
-import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
@@ -112,7 +111,7 @@ class KKPhimAdapter(
 
     private class CacheEntry(
         @Volatile var body: String?,
-        val expiresAtMs: Long,
+        @Volatile var expiresAtMs: Long,
         @Volatile var parsed: Any? = null,
     )
 
@@ -124,8 +123,8 @@ class KKPhimAdapter(
     }
 
     private val inFlightLock = Any()
-    private val inFlightRequests = HashMap<String, Deferred<CacheEntry?>>()
-    private val inFlightListRequests = HashMap<String, Deferred<FilmListResponse?>>()
+    private val inFlightRequests = HashMap<String, FastHttpClient.CoalescedFlight<CacheEntry?>>()
+    private val inFlightListRequests = HashMap<String, FastHttpClient.CoalescedFlight<FilmListResponse?>>()
 
     @Volatile
     private var ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -221,19 +220,30 @@ class KKPhimAdapter(
     }
 
     suspend fun getGenres(): List<KKPhimTaxonomyItem> {
-        val entry = getJsonEntryCached("$apiBaseUrl/the-loai", TAXONOMY_CACHE_TTL_MS) ?: return emptyList()
-        val body = entry.body ?: return emptyList()
-        return runCatching {
-            NguonCParser.mapper.readValue<KKPhimTaxonomyEnvelope>(body).data?.items.orEmpty()
-        }.getOrDefault(emptyList())
+        return fetchTaxonomyList("$apiBaseUrl/the-loai")
     }
 
     suspend fun getCountries(): List<KKPhimTaxonomyItem> {
-        val entry = getJsonEntryCached("$apiBaseUrl/quoc-gia", TAXONOMY_CACHE_TTL_MS) ?: return emptyList()
-        val body = entry.body ?: return emptyList()
-        return runCatching {
-            NguonCParser.mapper.readValue<KKPhimTaxonomyEnvelope>(body).data?.items.orEmpty()
-        }.getOrDefault(emptyList())
+        return fetchTaxonomyList("$apiBaseUrl/quoc-gia")
+    }
+
+    private suspend fun fetchTaxonomyList(url: String): List<KKPhimTaxonomyItem> {
+        val entry = getParsedOrStreamEntryCached(
+            url = url,
+            ttlMs = TAXONOMY_CACHE_TTL_MS,
+            streamParser = { stream ->
+                runCatching {
+                    NguonCParser.mapper.readValue<KKPhimTaxonomyEnvelope>(stream).data?.items.orEmpty()
+                }.getOrDefault(emptyList())
+            },
+            stringParser = { body ->
+                runCatching {
+                    NguonCParser.mapper.readValue<KKPhimTaxonomyEnvelope>(body).data?.items.orEmpty()
+                }.getOrDefault(emptyList())
+            },
+        ) ?: return emptyList()
+        @Suppress("UNCHECKED_CAST")
+        return (entry.parsed as? List<KKPhimTaxonomyItem>).orEmpty()
     }
 
     override suspend fun searchFilms(keyword: String, page: Int): FilmListResponse? {
@@ -272,16 +282,33 @@ class KKPhimAdapter(
         val encodedSlug = encodePathSegment(slug)
         val primaryUrl = "$apiBaseUrl/phim/$encodedSlug"
         // Do NOT issue a second fallback request when /phim/{slug} returned HTTP 404 or failed/timed out!
-        val primaryEntry = getJsonEntryCached(primaryUrl, DETAIL_CACHE_TTL_MS) ?: return null
-        parseCachedDetailBundle(primaryEntry)?.let { return it }
+        val primaryEntry = getParsedOrStreamEntryCached(
+            url = primaryUrl,
+            ttlMs = DETAIL_CACHE_TTL_MS,
+            streamParser = { stream -> parseDetailOutcomeStream(stream, imageCdnUrl, siteUrl) },
+            stringParser = { raw -> parseDetailOutcomeJson(raw, imageCdnUrl, siteUrl) },
+            negativeTtlMs = NEGATIVE_DETAIL_CACHE_TTL_MS,
+        ) ?: return null
+
+        val primaryParsed = primaryEntry.parsed
+        if (primaryParsed === NEGATIVE_DETAIL_SENTINEL) {
+            return null
+        }
+        (primaryParsed as? ParsedDetailBundle)?.let { return it }
+
+        // Only fallback to /v1/api/phim/{slug} when /phim/{slug} returned HTTP 200 with an unmatched schema
         synchronized(cacheLock) {
             metadataCache.remove(primaryUrl)
         }
-
-        // Only fallback to /v1/api/phim/{slug} when /phim/{slug} returned HTTP 200 with an unmatched schema
         val fallbackUrl = "$apiBaseUrl/v1/api/phim/$encodedSlug"
-        val fallbackEntry = getJsonEntryCached(fallbackUrl, DETAIL_CACHE_TTL_MS) ?: return null
-        return parseCachedDetailBundle(fallbackEntry)
+        val fallbackEntry = getParsedOrStreamEntryCached(
+            url = fallbackUrl,
+            ttlMs = DETAIL_CACHE_TTL_MS,
+            streamParser = { stream -> parseDetailOutcomeStream(stream, imageCdnUrl, siteUrl) },
+            stringParser = { raw -> parseDetailOutcomeJson(raw, imageCdnUrl, siteUrl) },
+            negativeTtlMs = NEGATIVE_DETAIL_CACHE_TTL_MS,
+        ) ?: return null
+        return fallbackEntry.parsed as? ParsedDetailBundle
     }
 
     override fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse? {
@@ -377,13 +404,31 @@ class KKPhimAdapter(
 
     private fun parseCachedDetailBundle(entry: CacheEntry?): ParsedDetailBundle? {
         if (entry == null) return null
-        (entry.parsed as? ParsedDetailBundle)?.let { return it }
+        val parsed = entry.parsed
+        if (parsed === NEGATIVE_DETAIL_SENTINEL || parsed === UNMATCHED_SCHEMA_SENTINEL) return null
+        (parsed as? ParsedDetailBundle)?.let { return it }
         synchronized(entry) {
-            (entry.parsed as? ParsedDetailBundle)?.let { return it }
+            val recheck = entry.parsed
+            if (recheck === NEGATIVE_DETAIL_SENTINEL || recheck === UNMATCHED_SCHEMA_SENTINEL) return null
+            (recheck as? ParsedDetailBundle)?.let { return it }
             val raw = entry.body ?: return null
-            return parseDetailBundleJson(raw, imageCdnUrl, siteUrl)?.also {
-                entry.parsed = it
-                entry.body = null // Release raw JSON string once parsed to cut heap usage
+            val outcome = parseDetailOutcomeJson(raw, imageCdnUrl, siteUrl)
+            entry.body = null
+            return when {
+                outcome === NEGATIVE_DETAIL_SENTINEL -> {
+                    entry.parsed = NEGATIVE_DETAIL_SENTINEL
+                    val shortExpiry = System.currentTimeMillis() + NEGATIVE_DETAIL_CACHE_TTL_MS
+                    if (shortExpiry < entry.expiresAtMs) entry.expiresAtMs = shortExpiry
+                    null
+                }
+                outcome is ParsedDetailBundle -> {
+                    entry.parsed = outcome
+                    outcome
+                }
+                else -> {
+                    entry.parsed = UNMATCHED_SCHEMA_SENTINEL
+                    null
+                }
             }
         }
     }
@@ -397,42 +442,31 @@ class KKPhimAdapter(
         catalogPath: String? = null,
         includeOriginName: Boolean = false,
     ): FilmListResponse? {
-        val deferred: Deferred<FilmListResponse?> = synchronized(inFlightLock) {
-            inFlightListRequests[url] ?: run {
-                lateinit var created: Deferred<FilmListResponse?>
-                created = ensureIoScope().async {
-                    try {
-                        val hintSink = boundHintSink
-                        if (httpFetcher != null) {
-                            val raw = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
-                            parseListJson(
-                                json = raw,
-                                defaultCdnUrl = imageCdnUrl,
-                                catalogPath = catalogPath,
-                                includeOriginName = includeOriginName,
-                                hintSink = hintSink,
-                            )
-                        } else {
-                            fetchListStreamWithSingleRetry(
-                                url = url,
-                                catalogPath = catalogPath,
-                                includeOriginName = includeOriginName,
-                                hintSink = hintSink,
-                            )
-                        }
-                    } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlightListRequests[url] === created) {
-                                inFlightListRequests.remove(url)
-                            }
-                        }
-                    }
-                }
-                inFlightListRequests[url] = created
-                created
+        return FastHttpClient.awaitCoalescedFlight(
+            key = url,
+            lock = inFlightLock,
+            map = inFlightListRequests,
+            scopeProvider = ::ensureIoScope,
+        ) {
+            val hintSink = boundHintSink
+            if (httpFetcher != null) {
+                val raw = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
+                parseListJson(
+                    json = raw,
+                    defaultCdnUrl = imageCdnUrl,
+                    catalogPath = catalogPath,
+                    includeOriginName = includeOriginName,
+                    hintSink = hintSink,
+                )
+            } else {
+                fetchListStreamWithSingleRetry(
+                    url = url,
+                    catalogPath = catalogPath,
+                    includeOriginName = includeOriginName,
+                    hintSink = hintSink,
+                )
             }
         }
-        return deferred.await()
     }
 
     private suspend fun fetchListStreamWithSingleRetry(
@@ -477,11 +511,12 @@ class KKPhimAdapter(
         return null
     }
 
-    private suspend fun getJsonEntryCached(
+    private suspend fun getParsedOrStreamEntryCached(
         url: String,
         ttlMs: Long,
-        timeoutSec: Long = REQUEST_TIMEOUT_SECONDS,
-        maxAttempts: Int = MAX_ATTEMPTS,
+        streamParser: (InputStream) -> Any?,
+        stringParser: (String) -> Any?,
+        negativeTtlMs: Long = 0L,
     ): CacheEntry? {
         val now = System.currentTimeMillis()
         synchronized(cacheLock) {
@@ -495,48 +530,79 @@ class KKPhimAdapter(
             }
         }
 
-        var immediateHit: CacheEntry? = null
-        val deferred: Deferred<CacheEntry?>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(cacheLock) {
-                val hit = metadataCache[url]
-                if (hit != null && recheckNow < hit.expiresAtMs) {
-                    immediateHit = hit
-                    return@synchronized null
+        return FastHttpClient.awaitCoalescedFlight(
+            key = url,
+            lock = inFlightLock,
+            map = inFlightRequests,
+            scopeProvider = ::ensureIoScope,
+            fastPathCheck = {
+                val recheckNow = System.currentTimeMillis()
+                synchronized(cacheLock) {
+                    val hit = metadataCache[url]
+                    if (hit != null && recheckNow < hit.expiresAtMs) hit else null
                 }
+            },
+        ) {
+            val parsedOutcome: Any? = if (httpFetcher != null) {
+                val fetched = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
+                if (fetched != null) stringParser(fetched) else null
+            } else {
+                fetchStreamWithSingleRetry(url, streamParser)
             }
-            inFlightRequests[url] ?: run {
-                lateinit var created: Deferred<CacheEntry?>
-                created = ensureIoScope().async {
-                    try {
-                        val fetched = fetchWithSingleRetry(url, timeoutSec, maxAttempts)
-                        if (fetched != null) {
-                            val entry = CacheEntry(
-                                body = fetched,
-                                expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
-                            )
-                            if (ttlMs > 0L) {
-                                synchronized(cacheLock) {
-                                    metadataCache[url] = entry
-                                }
-                            }
-                            entry
-                        } else {
-                            null
-                        }
-                    } finally {
-                        synchronized(inFlightLock) {
-                            inFlightRequests.remove(url, created)
-                        }
+
+            if (parsedOutcome != null) {
+                val effectiveTtl = when {
+                    parsedOutcome === NEGATIVE_DETAIL_SENTINEL -> negativeTtlMs
+                    parsedOutcome === UNMATCHED_SCHEMA_SENTINEL -> 0L
+                    else -> ttlMs
+                }
+                val entry = CacheEntry(
+                    body = null,
+                    expiresAtMs = System.currentTimeMillis() + effectiveTtl.coerceAtLeast(0L),
+                    parsed = parsedOutcome,
+                )
+                if (effectiveTtl > 0L) {
+                    synchronized(cacheLock) {
+                        metadataCache[url] = entry
                     }
                 }
-                inFlightRequests[url] = created
-                created
+                entry
+            } else {
+                null
             }
         }
+    }
 
-        immediateHit?.let { return it }
-        return deferred?.await()
+    private suspend fun <T : Any> fetchStreamWithSingleRetry(
+        url: String,
+        streamParser: (InputStream) -> T?,
+    ): T? {
+        var attempt = 0
+        while (attempt < MAX_ATTEMPTS) {
+            attempt++
+            when (
+                val outcome = FastHttpClient.executeStreamingGet(
+                    url = url,
+                    headers = okRequestHeaders,
+                    timeoutSec = REQUEST_TIMEOUT_SECONDS,
+                    allowDiskCache = false,
+                    streamParser = streamParser,
+                )
+            ) {
+                is FastHttpClient.StreamOutcome.Success -> return outcome.data
+                is FastHttpClient.StreamOutcome.HttpError -> {
+                    when (outcome.code) {
+                        500, 502, 503, 504 -> if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+                        else -> return null
+                    }
+                }
+                FastHttpClient.StreamOutcome.InvalidBody -> return null
+                FastHttpClient.StreamOutcome.NetworkFailure -> {
+                    if (attempt < MAX_ATTEMPTS) delay(RETRY_DELAY_MS)
+                }
+            }
+        }
+        return null
     }
 
     private suspend fun fetchWithSingleRetry(
@@ -599,7 +665,10 @@ class KKPhimAdapter(
         private const val RETRY_DELAY_MS = 450L
         private const val MAX_CACHE_ENTRIES = 64
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val NEGATIVE_DETAIL_CACHE_TTL_MS = 30 * 1000L
         private const val TAXONOMY_CACHE_TTL_MS = 30 * 60 * 1000L
+        private val NEGATIVE_DETAIL_SENTINEL = Any()
+        private val UNMATCHED_SCHEMA_SENTINEL = Any()
 
         private val WHITESPACE_REGEX = Regex("""\s+""")
 
@@ -793,8 +862,8 @@ class KKPhimAdapter(
             var dataCdnImage: String? = null
             var topItems: List<StreamRawKKItem>? = null
             var dataItems: List<StreamRawKKItem>? = null
-            var topPag: KKPhimPaginationDto? = null
-            var dataPag: KKPhimPaginationDto? = null
+            var topPag: FilmPaginate? = null
+            var dataPag: FilmPaginate? = null
 
             val collectHints = hintSink != null
 
@@ -847,28 +916,8 @@ class KKPhimAdapter(
 
             if (!statusOk) return null
             val rawItems = dataItems ?: topItems ?: return null
-            val rawPag = dataPag ?: topPag
+            val paginate = dataPag ?: topPag
             val cdnBase = dataCdnImage ?: topPathImage ?: defaultCdnUrl
-
-            val perPage = rawPag?.totalItemsPerPage?.takeIf { it > 0 }
-            val totalItems = rawPag?.totalItems?.takeIf { it >= 0 }
-            val totalPages = rawPag?.totalPages?.takeIf { it > 0 }
-                ?: if (totalItems != null && perPage != null && totalItems > 0) {
-                    (totalItems + perPage - 1) / perPage
-                } else {
-                    null
-                }
-
-            val paginate = if (rawPag != null) {
-                FilmPaginate(
-                    currentPage = rawPag.currentPage?.takeIf { it > 0 } ?: 1,
-                    totalPage = totalPages,
-                    totalItems = totalItems,
-                    itemsPerPage = perPage,
-                )
-            } else {
-                null
-            }
 
             val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
             val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
@@ -924,7 +973,7 @@ class KKPhimAdapter(
             )
         }
 
-        private fun parseStreamKKPagination(p: JsonParser, tok: JsonToken): KKPhimPaginationDto? {
+        private fun parseStreamKKPagination(p: JsonParser, tok: JsonToken): FilmPaginate? {
             if (tok != JsonToken.START_OBJECT) {
                 if (tok == JsonToken.START_ARRAY) p.skipChildren()
                 return null
@@ -944,11 +993,19 @@ class KKPhimAdapter(
                     else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
                 }
             }
-            return KKPhimPaginationDto(
-                totalItems = totalItems,
-                totalItemsPerPage = totalItemsPerPage,
-                currentPage = currentPage,
-                totalPages = totalPages,
+            val perPage = totalItemsPerPage?.takeIf { it > 0 }
+            val validTotalItems = totalItems?.takeIf { it >= 0 }
+            val resolvedTotalPages = totalPages?.takeIf { it > 0 }
+                ?: if (validTotalItems != null && perPage != null && validTotalItems > 0) {
+                    (validTotalItems + perPage - 1) / perPage
+                } else {
+                    null
+                }
+            return FilmPaginate(
+                currentPage = currentPage?.takeIf { it > 0 } ?: 1,
+                totalPage = resolvedTotalPages,
+                totalItems = validTotalItems,
+                itemsPerPage = perPage,
             )
         }
 
@@ -1002,7 +1059,8 @@ class KKPhimAdapter(
             var tmdbType: String? = null
             var tmdbSeason = 0
             var rawImdbId: String? = null
-            var lastEpServers: ArrayList<String>? = null
+            var firstLastServer: String? = null
+            var joinedLastServers: StringBuilder? = null
 
             while (p.nextToken() != JsonToken.END_OBJECT) {
                 val f = p.currentName ?: continue
@@ -1019,7 +1077,10 @@ class KKPhimAdapter(
                     }
                     "type" -> type = NguonCParser.readTrimmedScalar(p, t)
                     "status" -> status = NguonCParser.readTrimmedScalar(p, t)
-                    "poster_url" -> posterUrl = NguonCParser.readTrimmedScalar(p, t)
+                    "poster_url" -> {
+                        posterUrl = NguonCParser.readTrimmedScalar(p, t)
+                        if (posterUrl != null) fallbackThumbUrl = null
+                    }
                     "thumb_url" -> {
                         // On KKPhim poster_url is vertical 2:3; only read horizontal thumb_url if poster_url is absent
                         if (posterUrl == null) {
@@ -1031,7 +1092,13 @@ class KKPhimAdapter(
                     "episode_current" -> episodeCurrent = NguonCParser.readTrimmedScalar(p, t)
                     "episode_total" -> episodeTotal = FastHttpClient.readTotalEpisodesScalar(p, t)
                     "quality" -> quality = NguonCParser.readTrimmedScalar(p, t)
-                    "lang" -> lang = NguonCParser.readTrimmedScalar(p, t)
+                    "lang" -> {
+                        lang = NguonCParser.readTrimmedScalar(p, t)
+                        if (lang != null) {
+                            firstLastServer = null
+                            joinedLastServers = null
+                        }
+                    }
                     "tmdb" -> {
                         if (t == JsonToken.START_OBJECT) {
                             while (p.nextToken() != JsonToken.END_OBJECT) {
@@ -1076,8 +1143,20 @@ class KKPhimAdapter(
                                         if (lf == "server_name") {
                                             val sv = NguonCParser.readTrimmedScalar(p, lvt)
                                             if (sv != null) {
-                                                val list = lastEpServers ?: ArrayList<String>(3).also { lastEpServers = it }
-                                                if (!list.contains(sv)) list.add(sv)
+                                                if (firstLastServer == null && joinedLastServers == null) {
+                                                    firstLastServer = sv
+                                                } else if (sv != firstLastServer) {
+                                                    val sb = joinedLastServers
+                                                        ?: StringBuilder(firstLastServer!!.length + sv.length + 8)
+                                                            .append(firstLastServer)
+                                                            .also {
+                                                                joinedLastServers = it
+                                                                firstLastServer = null
+                                                            }
+                                                    if (!sb.contains(sv)) {
+                                                        sb.append(" + ").append(sv)
+                                                    }
+                                                }
                                             }
                                         } else {
                                             skipIfContainer(p, lvt)
@@ -1110,7 +1189,7 @@ class KKPhimAdapter(
                 else -> episodeTotal
             }
 
-            val languageLabel = lang ?: lastEpServers?.takeIf { it.isNotEmpty() }?.joinToString(" + ")
+            val languageLabel = lang ?: firstLastServer ?: joinedLastServers?.toString()
             val keptOriginName = if (includeOriginName) originName else null
 
             return StreamRawKKItem(
@@ -1140,33 +1219,67 @@ class KKPhimAdapter(
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
             siteBaseUrl: String = DEFAULT_SITE_URL,
         ): ParsedDetailBundle? {
-            if (json.isNullOrBlank()) return null
+            return parseDetailOutcomeJson(json, defaultCdnUrl, siteBaseUrl) as? ParsedDetailBundle
+        }
+
+        private fun parseDetailOutcomeStream(
+            inputStream: InputStream,
+            defaultCdnUrl: String,
+            siteBaseUrl: String,
+        ): Any? {
             return try {
-                val env = NguonCParser.mapper.readValue<KKPhimDetailEnvelope>(json)
-                if (!isEnvelopeSuccessful(env.status)) return null
-
-                val rawMovie = env.movie ?: env.data?.item ?: return null
-                if (rawMovie.slug.isNullOrBlank() && rawMovie.name.isNullOrBlank()) return null
-
-                val cdnBase = env.data?.appDomainCdnImage?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: defaultCdnUrl
-                val rawServers = env.episodes?.takeIf { it.isNotEmpty() }
-                    ?: rawMovie.episodes.orEmpty()
-
-                val mappedDetail = mapToMovieDetail(rawMovie, rawServers, cdnBase) ?: return null
-                val extra = extractExtraDetail(rawMovie, siteBaseUrl)
-                ParsedDetailBundle(
-                    detailResponse = FilmDetailResponse(
-                        status = "success",
-                        message = env.message ?: env.msg,
-                        movie = mappedDetail,
-                    ),
-                    extra = extra,
-                )
+                val env = NguonCParser.mapper.readValue<KKPhimDetailEnvelope>(inputStream)
+                mapDetailEnvelopeOutcome(env, defaultCdnUrl, siteBaseUrl)
             } catch (e: Exception) {
                 logError(e)
                 null
             }
+        }
+
+        private fun parseDetailOutcomeJson(
+            json: String?,
+            defaultCdnUrl: String,
+            siteBaseUrl: String,
+        ): Any? {
+            if (json.isNullOrBlank()) return null
+            return try {
+                val env = NguonCParser.mapper.readValue<KKPhimDetailEnvelope>(json)
+                mapDetailEnvelopeOutcome(env, defaultCdnUrl, siteBaseUrl)
+            } catch (e: Exception) {
+                logError(e)
+                null
+            }
+        }
+
+        private fun mapDetailEnvelopeOutcome(
+            env: KKPhimDetailEnvelope,
+            defaultCdnUrl: String,
+            siteBaseUrl: String,
+        ): Any {
+            if (env.status != null && !isEnvelopeSuccessful(env.status)) {
+                return NEGATIVE_DETAIL_SENTINEL
+            }
+
+            val rawMovie = env.movie ?: env.data?.item ?: return UNMATCHED_SCHEMA_SENTINEL
+            if (rawMovie.slug.isNullOrBlank() && rawMovie.name.isNullOrBlank()) {
+                return UNMATCHED_SCHEMA_SENTINEL
+            }
+
+            val cdnBase = env.data?.appDomainCdnImage?.trim()?.takeIf { it.isNotEmpty() }
+                ?: defaultCdnUrl
+            val rawServers = env.episodes?.takeIf { it.isNotEmpty() }
+                ?: rawMovie.episodes.orEmpty()
+
+            val mappedDetail = mapToMovieDetail(rawMovie, rawServers, cdnBase) ?: return UNMATCHED_SCHEMA_SENTINEL
+            val extra = extractExtraDetail(rawMovie, siteBaseUrl)
+            return ParsedDetailBundle(
+                detailResponse = FilmDetailResponse(
+                    status = "success",
+                    message = env.message ?: env.msg,
+                    movie = mappedDetail,
+                ),
+                extra = extra,
+            )
         }
 
         internal fun extractExtraDetail(
@@ -1201,61 +1314,6 @@ class KKPhimAdapter(
                 trailerUrl = trailerUrl,
                 actors = actors,
                 directors = directors,
-            )
-        }
-
-        internal fun mapToFilmItem(
-            dto: KKPhimMovieDto,
-            cdnBaseUrl: String,
-        ): FilmItem? {
-            val slug = dto.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            val name = dto.name?.trim()?.takeIf { it.isNotEmpty() }
-                ?: dto.originName?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return null
-
-            // Verified on live phimimg.com:
-            // - KKPhim `poster_url` is 2:3 vertical poster -> maps to shared `thumbUrl`
-            // - KKPhim `thumb_url` is 16:9 horizontal backdrop -> maps to shared `posterUrl`
-            val verticalPoster = resolveImageUrl(dto.posterUrl, cdnBaseUrl)
-            val horizontalBackdrop = resolveImageUrl(dto.thumbUrl, cdnBaseUrl)
-
-            val resolvedTmdbType = resolveTmdbType(dto.tmdb?.type, dto.type)
-            val normalizedType = dto.type?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            val explicitTotalEps = NguonCParser.parsePositiveInt(dto.episodeTotal)
-            val inferredTotalEps: Any? = when {
-                explicitTotalEps != null -> explicitTotalEps
-                normalizedType == "single" -> 1
-                normalizedType == "hoathinh" &&
-                    dto.episodeCurrent?.trim()?.equals("Full", ignoreCase = true) == true &&
-                    resolvedTmdbType != "tv" -> 1
-                else -> dto.episodeTotal
-            }
-
-            val languageLabel = dto.lang?.trim()?.takeIf { it.isNotEmpty() }
-                ?: dto.lastEpisodes.orEmpty()
-                    .mapNotNull { it.serverName?.trim()?.takeIf { s -> s.isNotEmpty() } }
-                    .distinct()
-                    .joinToString(" + ")
-                    .takeIf { it.isNotEmpty() }
-
-            val resolvedOriginName = dto.originName?.trim()?.takeIf { it.isNotEmpty() }
-                ?: dto.alternativeNames.orEmpty()
-                    .map { it.trim() }
-                    .firstOrNull { it.isNotEmpty() && !it.equals(name, ignoreCase = true) }
-
-            return FilmItem(
-                slug = slug,
-                name = name,
-                originalName = resolvedOriginName,
-                thumbUrl = verticalPoster ?: horizontalBackdrop,
-                posterUrl = horizontalBackdrop ?: verticalPoster,
-                description = dto.content,
-                year = dto.year,
-                time = dto.time,
-                quality = dto.quality,
-                totalEpisodes = inferredTotalEps,
-                currentEpisode = resolveCurrentEpisodeStatus(dto.episodeCurrent, dto.status),
-                language = languageLabel,
             )
         }
 
@@ -1313,8 +1371,8 @@ class KKPhimAdapter(
                 genres = genres,
                 countries = countries,
                 formats = formats,
-                casts = joinCleanPeople(dto.actor),
-                director = joinCleanPeople(dto.director),
+                casts = null,
+                director = null,
                 episodes = mappedServers,
             )
         }
@@ -1457,10 +1515,6 @@ class KKPhimAdapter(
                 }
             }
             return out
-        }
-
-        private fun joinCleanPeople(people: List<String>?): String? {
-            return cleanPeopleList(people).takeIf { it.isNotEmpty() }?.joinToString(", ")
         }
     }
 }

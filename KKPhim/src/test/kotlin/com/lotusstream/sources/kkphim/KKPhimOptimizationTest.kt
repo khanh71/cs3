@@ -9,6 +9,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lotusstream.FilmServerSource
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -315,6 +318,63 @@ class KKPhimOptimizationTest {
         assertEquals(2, calls200Mismatch.size)
         assertTrue(calls200Mismatch[1].contains("/v1/api/phim/schema-shift"))
         adapterFallback.close()
+
+        // Explicit HTTP 200 with `status: false` must NOT call /v1/api/phim/{slug} AND must be negative-cached!
+        val callsStatusFalse = AtomicInteger(0)
+        val adapterNeg = KKPhimAdapter(
+            httpFetcher = { _, _, _ ->
+                callsStatusFalse.incrementAndGet()
+                NguonCApi.HttpResult(200, """{"status":false,"msg":"Không tìm thấy phim"}""")
+            }
+        )
+        assertNull(adapterNeg.getFilmDetailBundle("deleted-film"))
+        assertEquals("Must NOT hit /v1/api/phim/{slug} when status:false is explicit", 1, callsStatusFalse.get())
+        assertNull(adapterNeg.getFilmDetailBundle("deleted-film"))
+        assertEquals("Repeat lookup within negative TTL must hit negative cache with 0 network calls", 1, callsStatusFalse.get())
+        adapterNeg.close()
+    }
+
+    @Test
+    fun loadLinksEmitsFastServerImmediatelyWithoutHeadOfLineBlocking() = runBlocking {
+        val slowGate = CompletableDeferred<Unit>()
+        val firstLink = CompletableDeferred<ExtractorLink>()
+        val transport = object : KKPhimStreamResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): KKPhimStreamResolver.TransportResponse {
+                if (url.contains("slow")) slowGate.await()
+                return KKPhimStreamResolver.TransportResponse(
+                    200,
+                    "#EXTM3U\n#EXTINF:5.0,\nhttps://a.kvp1226.com/seg0.ts\n#EXT-X-ENDLIST",
+                    url,
+                )
+            }
+        }
+        val resolver = KKPhimStreamResolver(customHttpTransport = transport)
+        val provider = KKPhimProvider(kkPhimResolver = resolver)
+        val payload = com.lotusstream.NguonCParser.serializeFilmLinkPayload(
+            movieSlug = "kk-hol-test",
+            quality = "FHD",
+            sources = listOf(
+                FilmServerSource("Lồng Tiếng", "Full", "full", m3u8 = "https://a.kvp1226.com/slow/index.m3u8"),
+                FilmServerSource("Vietsub", "Full", "full", m3u8 = "https://a.kvp1226.com/fast/index.m3u8"),
+            ),
+        )
+        val emitted = Collections.synchronizedList(ArrayList<ExtractorLink>())
+        coroutineScope {
+            val job = async {
+                provider.loadLinks(payload, true, {}, { link ->
+                    emitted.add(link)
+                    firstLink.complete(link)
+                })
+            }
+            val fast = firstLink.await()
+            assertTrue(fast.url.contains("fast"))
+            assertFalse("Fast server must emit before slow server completes", job.isCompleted)
+            slowGate.complete(Unit)
+            assertTrue(job.await())
+        }
+        assertEquals(2, emitted.size)
+        provider.close()
+        resolver.close()
     }
 
     @Test
@@ -416,10 +476,90 @@ class KKPhimOptimizationTest {
             assertFalse("Spliced /v9/ ad segment must be stripped", variantText.contains("segment_0001.ts"))
             assertTrue(variantText.contains("http://127.0.0.1:$upstreamPort/20261226/movieA/hls/segA1.ts"))
             assertTrue(variantText.contains("http://127.0.0.1:$upstreamPort/20261226/movieA/hls/segA2.ts"))
+            assertTrue("Loopback 127.0.0.1 ExtractorLink must omit redundant headers map", emitted.single().headers.isEmpty())
+            assertTrue("Casting direct ExtractorLink must retain upstream headers", castLinks.single().headers.isNotEmpty())
             resolver.close()
         } finally {
             runCatching { upstreamServer.close() }
             acceptThread.join(500)
         }
+    }
+
+    @Test
+    fun taxonomyListsCacheParsedItemsInMemoryWithoutRepeatNetworkOrReparse() = runBlocking {
+        val genreHits = AtomicInteger(0)
+        val countryHits = AtomicInteger(0)
+        val adapter = KKPhimAdapter(
+            httpFetcher = { url, _, _ ->
+                when {
+                    url.endsWith("/the-loai") -> {
+                        genreHits.incrementAndGet()
+                        NguonCApi.HttpResult(200, """{"status":true,"data":{"items":[{"name":"Hành Động","slug":"hanh-dong"}]}}""")
+                    }
+                    url.endsWith("/quoc-gia") -> {
+                        countryHits.incrementAndGet()
+                        NguonCApi.HttpResult(200, """{"status":true,"data":{"items":[{"name":"Hàn Quốc","slug":"han-quoc"}]}}""")
+                    }
+                    else -> NguonCApi.HttpResult(404, "{}")
+                }
+            }
+        )
+        val g1 = adapter.getGenres()
+        val g2 = adapter.getGenres()
+        val c1 = adapter.getCountries()
+        val c2 = adapter.getCountries()
+        assertEquals(1, g1.size)
+        assertTrue("Cached genre list must return exact memoized instance", g1 === g2)
+        assertTrue("Cached country list must return exact memoized instance", c1 === c2)
+            assertEquals(1, genreHits.get())
+        assertEquals(1, countryHits.get())
+        adapter.close()
+    }
+
+    @Test
+    fun hlsAdFilterHandles3200SegmentPlaylistPreservesConvertvMovieChunksAndStripsSplicedAds() {
+        val sb = StringBuilder(220_000)
+        sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n")
+        for (i in 0 until 1500) {
+            sb.append("#EXTINF:3.600000,\n")
+            sb.append("PS91eO").append(String.format("%04d", i)).append(".ts\n")
+        }
+        // Legitimate KKPhim in-place watermarked movie chunks inside convertv9/ -> MUST be kept along with #EXT-X-DISCONTINUITY
+        sb.append("#EXT-X-DISCONTINUITY\n")
+        for (i in 1..6) {
+            sb.append("#EXTINF:4.166667,\n")
+            sb.append("convertv9/wmChunk0").append(i).append(".ts\n")
+        }
+        sb.append("#EXT-X-DISCONTINUITY\n")
+        for (i in 1500 until 2400) {
+            sb.append("#EXTINF:3.600000,\n")
+            sb.append("PS91eO").append(String.format("%04d", i)).append(".ts\n")
+        }
+        // Spliced commercial ad block in /v9/<32-hex>/segment_000X.ts + #EXT-X-KEY:METHOD=NONE -> MUST be excised cleanly
+        sb.append("#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=NONE\n")
+        for (i in 1..8) {
+            sb.append("#EXTINF:3.000000,\n")
+            sb.append("/v9/0123456789abcdef0123456789abcdef/segment_000").append(i).append(".ts\n")
+        }
+        sb.append("#EXT-X-DISCONTINUITY\n")
+        for (i in 2400 until 3200) {
+            sb.append("#EXTINF:3.600000,\n")
+            sb.append("PS91eO").append(String.format("%04d", i)).append(".ts\n")
+        }
+        sb.append("#EXT-X-ENDLIST\n")
+
+        val res = com.lotusstream.hls.HlsAdFilter.analyzeAndFilter(
+            rawM3u8 = sb.toString(),
+            basePlaylistUrl = "https://a.kvp1226.com/20261226/SopWXsw0/6000kb/hls/index.m3u8",
+        )
+        assertTrue(res.modified)
+        assertEquals(8, res.removedSegmentCount)
+        assertEquals(1, res.removedBlockCount)
+        assertEquals(3206, res.keptSegmentCount)
+        assertTrue("convertv9/ movie chunks must be preserved", res.playlist.contains("convertv9/wmChunk01.ts"))
+        assertFalse("Spliced /v9/ ad segments must be removed", res.playlist.contains("segment_0001.ts"))
+        // The 2 discontinuities around convertv9/ stay; the stitcher discontinuity pair around the ad block is collapsed
+        val discontinuityCount = res.playlist.lineSequence().count { it.trim() == "#EXT-X-DISCONTINUITY" }
+        assertEquals(2, discontinuityCount)
     }
 }

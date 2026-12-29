@@ -398,4 +398,238 @@ class NguonCOptimizationTest {
         provider.close()
         api.close()
     }
+
+    @Test
+    fun loadLinksDecodesPrimarySourceFirstWithoutTouchingBackupUnlessPrimaryFails() = runBlocking {
+        val hitUrls = Collections.synchronizedList(ArrayList<String>())
+        val transportPrimaryOk = object : NguonCResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): NguonCResolver.TransportResponse {
+                hitUrls.add(url)
+                return NguonCResolver.TransportResponse(
+                    200,
+                    "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.streamc.xyz/seg0.ts\n#EXT-X-ENDLIST",
+                    url,
+                )
+            }
+
+            override suspend fun postJson(url: String, jsonBody: String, headers: Map<String, String>, timeoutSec: Long): NguonCResolver.TransportResponse {
+                hitUrls.add("POST:$url")
+                return NguonCResolver.TransportResponse(
+                    200,
+                    """{"preissued":{"playlist":"https://cdn.streamc.xyz/master-primary.m3u8"}}""",
+                    url,
+                )
+            }
+        }
+
+        val providerOk = NguonCProvider(resolver = NguonCResolver(customHttpTransport = transportPrimaryOk))
+        val multiPayload = NguonCParser.serializeFilmLinkPayload(
+            movieSlug = "phim-test",
+            quality = "FHD",
+            sources = listOf(
+                FilmServerSource("Lồng Tiếng", "Full", "full", embed = "https://embed.streamc.xyz/embed.php?hash=primary111"),
+                FilmServerSource("Vietsub", "Full", "full", embed = "https://embed.streamc.xyz/embed.php?hash=backup222"),
+            ),
+        )
+        val emittedOk = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
+        assertTrue(providerOk.loadLinks(multiPayload, true, {}, { emittedOk.add(it) }))
+        assertEquals(1, emittedOk.size)
+        assertTrue("Backup server must NOT be decoded when primary succeeds: $hitUrls", hitUrls.none { it.contains("backup222") })
+        providerOk.close()
+
+        // Now simulate primary failing -> lazy fallback to backup222
+        hitUrls.clear()
+        val transportFallback = object : NguonCResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): NguonCResolver.TransportResponse {
+                hitUrls.add(url)
+                return if (url.contains("primary")) {
+                    NguonCResolver.TransportResponse(404, "", url)
+                } else {
+                    NguonCResolver.TransportResponse(
+                        200,
+                        "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.streamc.xyz/seg0.ts\n#EXT-X-ENDLIST",
+                        url,
+                    )
+                }
+            }
+
+            override suspend fun postJson(url: String, jsonBody: String, headers: Map<String, String>, timeoutSec: Long): NguonCResolver.TransportResponse {
+                hitUrls.add("POST:$url")
+                return if (url.contains("primary111")) {
+                    NguonCResolver.TransportResponse(500, "", url)
+                } else {
+                    NguonCResolver.TransportResponse(
+                        200,
+                        """{"preissued":{"playlist":"https://cdn.streamc.xyz/master-backup.m3u8"}}""",
+                        url,
+                    )
+                }
+            }
+        }
+        val providerFallback = NguonCProvider(resolver = NguonCResolver(customHttpTransport = transportFallback))
+        val emittedFallback = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
+        assertTrue(providerFallback.loadLinks(multiPayload, true, {}, { emittedFallback.add(it) }))
+        assertEquals(1, emittedFallback.size)
+        assertTrue(hitUrls.any { it.contains("backup222") })
+        providerFallback.close()
+    }
+
+    @Test
+    fun cancellingLastWaiterCancelsInFlightRequestAndProxyRestartsCleanly() = runBlocking {
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val underlyingCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val neverFinish = kotlinx.coroutines.CompletableDeferred<NguonCApi.HttpResult>()
+
+        val api = NguonCApi(
+            httpFetcher = { _, _, _ ->
+                started.complete(Unit)
+                try {
+                    neverFinish.await()
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    underlyingCancelled.set(true)
+                    throw ce
+                }
+            }
+        )
+
+        val searchJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).async {
+            api.searchFilms("cancelled-query", 1)
+        }
+        started.await()
+        searchJob.cancel()
+        runCatching { searchJob.await() }
+        delay(50)
+        assertTrue("Cancelling last waiter must cancel underlying in-flight coroutine", underlyingCancelled.get())
+        api.close()
+
+        // Verify LocalHlsProxy stop -> unbindApplicationContext -> start lifecycle
+        val p1 = LocalHlsProxy.start()
+        assertTrue(p1 > 0)
+        LocalHlsProxy.stop()
+        FastHttpClient.unbindApplicationContext()
+        assertFalse(LocalHlsProxy.isRunning())
+        val p2 = LocalHlsProxy.start()
+        assertTrue(p2 > 0)
+        LocalHlsProxy.stop()
+    }
+
+    @Test
+    fun nguonCLoadLinksEmitsDirectHttpsWhenCastingAndReusesKeepAliveLoopbackWhenLocal() = runBlocking {
+        LocalHlsProxy.stop()
+        val postHits = Collections.synchronizedList(ArrayList<String>())
+        val transport = object : NguonCResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): NguonCResolver.TransportResponse {
+                if (url.contains("fail")) return NguonCResolver.TransportResponse(404, "", url)
+                return NguonCResolver.TransportResponse(
+                    200,
+                    "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.streamc.xyz/seg0.png\n#EXT-X-ENDLIST",
+                    url,
+                )
+            }
+
+            override suspend fun postJson(url: String, jsonBody: String, headers: Map<String, String>, timeoutSec: Long): NguonCResolver.TransportResponse {
+                postHits.add(url)
+                if (url.contains("fail")) return NguonCResolver.TransportResponse(404, "", url)
+                return NguonCResolver.TransportResponse(
+                    200,
+                    """{"preissued":{"playlist":"https://cdn.streamc.xyz/master-cast.m3u8"}}""",
+                    url,
+                )
+            }
+        }
+
+        val provider = NguonCProvider(resolver = NguonCResolver(customHttpTransport = transport))
+        // Two sources sharing the exact same m3u8 field with different embed fields -> deduplicated by "m3u8:<url>"
+        val dupM3u8Payload = NguonCParser.serializeFilmLinkPayload(
+            movieSlug = "dup-m3u8",
+            quality = "FHD",
+            sources = listOf(
+                FilmServerSource("Lồng Tiếng", "Full", "full", embed = "https://embed.streamc.xyz/embed.php?hash=fail_a", m3u8 = "https://embed.streamc.xyz/embed.php?hash=shared"),
+                FilmServerSource("Vietsub", "Full", "full", embed = "https://embed.streamc.xyz/embed.php?hash=should_be_deduped_b", m3u8 = "https://embed.streamc.xyz/embed.php?hash=shared"),
+            ),
+        )
+        assertFalse(provider.loadLinks(dupM3u8Payload, true, {}, {}))
+        assertTrue("Second source sharing m3u8 key must be deduplicated: $postHits", postHits.none { it.contains("should_be_deduped_b") })
+
+        val streamCPayload = NguonCParser.serializeFilmLinkPayload(
+            movieSlug = "cast-streamc",
+            quality = "FHD",
+            sources = listOf(
+                FilmServerSource("Vietsub", "Full", "full", embed = "https://embed.streamc.xyz/embed.php?hash=cast111"),
+            ),
+        )
+        // 1. Casting mode: returns direct HTTPS URL without starting LocalHlsProxy
+        val castLinks = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
+        assertTrue(provider.loadLinks(streamCPayload, true, {}, { castLinks.add(it) }))
+        assertEquals("https://cdn.streamc.xyz/master-cast.m3u8", castLinks.single().url)
+        assertFalse("LocalHlsProxy must stay stopped when casting", LocalHlsProxy.isRunning())
+
+        // 2. Local ExoPlayer mode: uses 127.0.0.1 Keep-Alive proxy across back-to-back playlist fetches on 1 socket
+        val localLinks = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
+        assertTrue(provider.loadLinks(streamCPayload, false, {}, { localLinks.add(it) }))
+        val proxyUrl = localLinks.single().url
+        assertTrue(proxyUrl.startsWith("http://127.0.0.1:"))
+        assertTrue(localLinks.single().headers.isEmpty())
+
+        val okClient = okhttp3.OkHttpClient()
+        val firstRespHeader = okClient.newCall(okhttp3.Request.Builder().url(proxyUrl).build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertTrue(resp.body.string().contains("/seg/"))
+            resp.header("Connection").orEmpty()
+        }
+        assertEquals("keep-alive", firstRespHeader.lowercase())
+        val secondBody = okClient.newCall(okhttp3.Request.Builder().url(proxyUrl).build()).execute().use { it.body.string() }
+        assertTrue(secondBody.startsWith("#EXTM3U"))
+
+        // 3. Pipelining / framing safety: non-zero Content-Length on GET forces Connection: close so body bytes never bleed into a subsequent request
+        val port = java.net.URI(proxyUrl).port
+        java.net.Socket("127.0.0.1", port).use { rawSock ->
+            rawSock.soTimeout = 3000
+            val pathAndQuery = proxyUrl.substringAfter("127.0.0.1:$port")
+            val rawReq = "GET $pathAndQuery HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nHELLO"
+            rawSock.getOutputStream().write(rawReq.toByteArray(java.nio.charset.StandardCharsets.US_ASCII))
+            rawSock.getOutputStream().flush()
+            val rawResp = String(rawSock.getInputStream().readBytes(), java.nio.charset.StandardCharsets.UTF_8)
+            assertTrue("Must downgrade to Connection: close when request carries unexpected body", rawResp.contains("Connection: close", ignoreCase = true))
+        }
+
+        provider.close()
+    }
+
+    @Test
+    fun waiterCountKeepsSharedFlightAliveUntilLastForegroundCallerCancelsAndProtectsPrefetch() = runBlocking {
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<NguonCApi.HttpResult>()
+        val flightCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val api = NguonCApi(
+            httpFetcher = { _, _, _ ->
+                started.complete(Unit)
+                try {
+                    release.await()
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    flightCancelled.set(true)
+                    throw ce
+                }
+            }
+        )
+
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+        val caller1 = scope.async { api.searchFilms("shared-waiter", 1) }
+        started.await()
+        val caller2 = scope.async { api.searchFilms("shared-waiter", 1) }
+        delay(25)
+
+        // Cancel caller 1 while caller 2 is still waiting -> underlying HTTP request MUST stay alive!
+        caller1.cancel()
+        runCatching { caller1.await() }
+        delay(35)
+        assertFalse("Shared flight must NOT cancel while caller2 is still waiting", flightCancelled.get())
+
+        release.complete(NguonCApi.HttpResult(200, """{"status":"success","items":[{"slug":"ok","name":"OK"}]}"""))
+        val res2 = caller2.await()
+        assertNotNull(res2)
+        assertEquals("ok", res2?.items?.single()?.slug)
+        api.close()
+    }
 }

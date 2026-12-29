@@ -9,7 +9,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
-import com.lotusstream.LocalHlsProxy
+import com.lotusstream.FastHttpClient
 import com.lotusstream.PosterBadgeOverlay
 
 @CloudstreamPlugin
@@ -23,7 +23,6 @@ class KhoPhimPlugin : Plugin() {
     override fun load(context: Context) {
         KhoPhimConfig.bindContext(context)
         PosterBadgeOverlay.install(context, KhoPhimParser.SOURCE_ID)
-        LocalHlsProxy.configurePreferredPort(LocalHlsProxy.PORT_KHOPHIM)
         KhoPhimConfig.prewarmCredentialsAsync()
 
         val api = KhoPhimApi()
@@ -47,11 +46,12 @@ class KhoPhimPlugin : Plugin() {
     override fun beforeUnload() {
         PosterBadgeOverlay.uninstall(KhoPhimParser.SOURCE_ID)
         KhoPhimStreamProxy.stop()
-        LocalHlsProxy.stop()
         activeProvider?.close()
         activeEnricher?.close()
         activeResolver?.close()
         activeApi?.close()
+        KhoPhimConfig.shutdown()
+        FastHttpClient.unbindApplicationContext()
         activeProvider = null
         activeEnricher = null
         activeResolver = null

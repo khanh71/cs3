@@ -1,32 +1,58 @@
+import java.io.StringReader
 import java.util.Properties
 
-version = 5
+version = 1
 
-val localProps = Properties().apply {
-    val f = rootProject.file("local.properties")
-    if (f.isFile) {
-        f.inputStream().use { load(it) }
+// Configuration-Cache-compatible lazy providers for local.properties, -P properties, and environment variables
+val localPropertiesProvider = providers
+    .fileContents(rootProject.layout.projectDirectory.file("local.properties"))
+    .asText
+    .map { text ->
+        Properties().apply { load(StringReader(text)) }
     }
+
+fun firstNonBlankConfig(
+    gradlePropName: String,
+    localPropKeys: List<String>,
+    envNames: List<String>,
+    fallback: String,
+): Provider<String> {
+    var chain: Provider<String> = providers.gradleProperty(gradlePropName)
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+
+    for (localKey in localPropKeys) {
+        val fromLocal = localPropertiesProvider
+            .map { props -> props.getProperty(localKey)?.trim().orEmpty() }
+            .filter { it.isNotEmpty() }
+        chain = chain.orElse(fromLocal)
+    }
+
+    for (envName in envNames) {
+        val fromEnv = providers.environmentVariable(envName)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        chain = chain.orElse(fromEnv)
+    }
+
+    return chain.orElse(fallback)
 }
 
 fun escapeBuildConfigString(value: String): String =
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
-val configuredApiKey: String = (
-    (findProperty("khophimApiKey") as? String)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: localProps.getProperty("khophim.api.key")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: localProps.getProperty("PUBLISHER_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: System.getenv("KHOPHIM_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: System.getenv("PUBLISHER_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: ""
+val configuredApiKeyProvider = firstNonBlankConfig(
+    gradlePropName = "khophimApiKey",
+    localPropKeys = listOf("khophim.api.key", "PUBLISHER_API_KEY"),
+    envNames = listOf("KHOPHIM_API_KEY", "PUBLISHER_API_KEY"),
+    fallback = "",
 )
 
-val configuredApiBase: String = (
-    (findProperty("khophimApiBase") as? String)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: localProps.getProperty("khophim.api.base")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: System.getenv("KHOPHIM_API_BASE")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: System.getenv("PUBLISHER_API_BASE")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: "https://kp.streamhub.solutions/publisher"
+val configuredApiBaseProvider = firstNonBlankConfig(
+    gradlePropName = "khophimApiBase",
+    localPropKeys = listOf("khophim.api.base"),
+    envNames = listOf("KHOPHIM_API_BASE", "PUBLISHER_API_BASE"),
+    fallback = "https://kp.streamhub.solutions/publisher",
 )
 
 android {
@@ -34,8 +60,8 @@ android {
         buildConfig = true
     }
     defaultConfig {
-        buildConfigField("String", "KHOPHIM_DEFAULT_API_KEY", escapeBuildConfigString(configuredApiKey))
-        buildConfigField("String", "KHOPHIM_DEFAULT_API_BASE", escapeBuildConfigString(configuredApiBase))
+        buildConfigField("String", "KHOPHIM_DEFAULT_API_KEY", escapeBuildConfigString(configuredApiKeyProvider.get()))
+        buildConfigField("String", "KHOPHIM_DEFAULT_API_BASE", escapeBuildConfigString(configuredApiBaseProvider.get()))
     }
 }
 

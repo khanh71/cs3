@@ -30,7 +30,9 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import java.io.IOException
+import java.io.StringReader
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -119,7 +121,6 @@ class KhoPhimResolver(
     data class ResolvedKhoPhimStream(
         val playbackUrl: String,
         val directPlaylistUrl: String,
-        val rawM3u8: String?,
         val type: ExtractorLinkType,
         val tier: String,
         val referer: String,
@@ -154,8 +155,9 @@ class KhoPhimResolver(
 
     /**
      * Full `loadLinks()` execution: fetches fresh signed `embed_url`s for `payload.rawMovieId`,
-     * resolves matching episode sources, and automatically refreshes `/episodes` once if a
-     * signed `embed_url` just expired.
+     * resolves ONLY the user's selected/highest-priority episode source first (`preferredVideoSourceId` /
+     * `preferredLanguage`), refreshes `/episodes` once if the 5-minute signature just expired, and lazily
+     * falls back to sibling language tabs only when the selected source fails.
      */
     suspend fun resolvePayloadAndEmit(
         providerName: String,
@@ -167,111 +169,40 @@ class KhoPhimResolver(
     ): Boolean {
         var refreshedAfterExpiry = false
         var forceRefresh = false
+        val fallbackQuality = NguonCParser.parseQualityPixelValue(payload.qualityHint)
+        val seenSubUrls = HashSet<String>()
+        val seenLinkUrls = HashSet<String>()
+        val usedLabels = HashMap<String, Int>()
+        var emittedAnyLink = false
 
         while (true) {
             val episodes = api.getMovieEpisodes(
                 rawMovieId = payload.rawMovieId,
                 forceRefresh = forceRefresh,
-            ) ?: return false
+            ) ?: return emittedAnyLink
 
-            if (episodes.isEmpty()) return false
+            if (episodes.isEmpty()) return emittedAnyLink
 
             val candidateSources = selectAndOrderEpisodeSources(episodes, payload)
-            if (candidateSources.isEmpty()) return false
+            if (candidateSources.isEmpty()) return emittedAnyLink
 
-            data class SourceAttempt(
-                val source: KhoPhimEpisodeSourceDto,
-                val outcome: EmbedFetchOutcome,
-                val delegatedEmitted: Boolean,
-                val delegatedSubs: List<SubtitleFile>,
-                val delegatedLinks: List<ExtractorLink>,
-            )
+            var shouldRetryWithFreshEpisodes = false
 
-            val attempts = candidateSources.amap { src ->
-                sourceConcurrencyGate.withPermit {
-                    val serverLabel = formatLanguageDisplayName(src.languageName)
-                    val playDirect = KhoPhimParser.extractJsonString(src.playUrl)
-                    val embedUrl = normalizeHttpUrl(src.embedUrl)
-
-                    // 1. Direct play_url (.m3u8 / .mp4) if provided by API
-                    if (!playDirect.isNullOrBlank()) {
-                        val directNorm = normalizeHttpUrl(playDirect)
-                        if (directNorm != null && !isHtmlEmbedUrl(directNorm)) {
-                            val directOutcome = resolveDirectMediaUrl(directNorm, isCasting)
-                            if (directOutcome is EmbedFetchOutcome.Resolved) {
-                                return@withPermit SourceAttempt(src, directOutcome, false, emptyList(), emptyList())
-                            }
-                        }
-                    }
-
-                    if (embedUrl == null) {
-                        return@withPermit SourceAttempt(src, EmbedFetchOutcome.Failed, false, emptyList(), emptyList())
-                    }
-
-                    // 2. StreamHub signed embed host (`*.streamhub.solutions/embed/...`)
-                    if (isStreamHubEmbedUrl(embedUrl)) {
-                        val outcome = resolveStreamHubEmbedCoalesced(embedUrl, isCasting)
-                        return@withPermit SourceAttempt(src, outcome, false, emptyList(), emptyList())
-                    }
-
-                    // 3. Direct media file inside embed_url
-                    if (NguonCResolver.isDirectMediaFileUrl(embedUrl)) {
-                        val directOutcome = resolveDirectMediaUrl(embedUrl, isCasting)
-                        return@withPermit SourceAttempt(src, directOutcome, false, emptyList(), emptyList())
-                    }
-
-                    // 4. Third-party embed host fallback via Cloudstream built-in extractors
-                    val localSubs = ArrayList<SubtitleFile>(2)
-                    val rawLinks = ArrayList<ExtractorLink>(2)
-                    val ok = try {
-                        if (customHttpTransport == null) {
-                            loadExtractor(
-                                embedUrl,
-                                "${siteUrl.trimEnd('/')}/",
-                                { synchronized(localSubs) { localSubs.add(it) } },
-                                { link -> synchronized(rawLinks) { rawLinks.add(link) } },
-                            )
-                        } else {
-                            false
-                        }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        logSafeError(e)
-                        false
-                    }
-                    val localLinks = rawLinks.map { link ->
-                        relabelExtractorLink(link, "$providerName - $serverLabel")
-                    }
-                    SourceAttempt(
-                        source = src,
-                        outcome = EmbedFetchOutcome.Failed,
-                        delegatedEmitted = ok && localLinks.isNotEmpty(),
-                        delegatedSubs = localSubs,
-                        delegatedLinks = localLinks,
-                    )
+            for (src in candidateSources) {
+                val attempt = sourceConcurrencyGate.withPermit {
+                    resolveCandidateEpisodeSource(src, providerName, isCasting)
                 }
-            }
 
-            val anySucceeded = attempts.any { it.outcome is EmbedFetchOutcome.Resolved || it.delegatedEmitted }
-            val anyExpired = attempts.any { it.outcome is EmbedFetchOutcome.SignatureExpired }
+                if (attempt.outcome is EmbedFetchOutcome.SignatureExpired && !refreshedAfterExpiry) {
+                    // Refresh `/movies/{raw_movie_id}/episodes` immediately so the user's chosen tab
+                    // is retried with a fresh signature before falling back to a different language tab.
+                    refreshedAfterExpiry = true
+                    forceRefresh = true
+                    shouldRetryWithFreshEpisodes = true
+                    break
+                }
 
-            // If every source failed due to an expired 5-minute signature and we haven't refreshed yet,
-            // force a fresh GET /movies/{raw_movie_id}/episodes once and resolve again!
-            if (!anySucceeded && anyExpired && !refreshedAfterExpiry) {
-                refreshedAfterExpiry = true
-                forceRefresh = true
-                continue
-            }
-
-            val fallbackQuality = NguonCParser.parseQualityPixelValue(payload.qualityHint)
-            val seenSubUrls = HashSet<String>()
-            val seenLinkUrls = HashSet<String>()
-            val usedLabels = HashMap<String, Int>()
-            var emittedAnyLink = false
-
-            for (attempt in attempts) {
-                val baseLabel = "$providerName - ${formatLanguageDisplayName(attempt.source.languageName)}"
+                val baseLabel = "$providerName - ${formatLanguageDisplayName(src.languageName)}"
                 val count = (usedLabels[baseLabel] ?: 0) + 1
                 usedLabels[baseLabel] = count
                 val finalLabel = if (count == 1) baseLabel else "$baseLabel #$count"
@@ -299,6 +230,9 @@ class KhoPhimResolver(
                                 }
                             )
                         }
+                        if (emittedAnyLink) {
+                            return true
+                        }
                     }
                     else -> {
                         if (attempt.delegatedEmitted) {
@@ -313,13 +247,93 @@ class KhoPhimResolver(
                                     callback(link)
                                 }
                             }
+                            if (emittedAnyLink) {
+                                return true
+                            }
                         }
                     }
                 }
             }
 
+            if (shouldRetryWithFreshEpisodes) {
+                continue
+            }
             return emittedAnyLink
         }
+    }
+
+    private data class CandidateSourceAttempt(
+        val outcome: EmbedFetchOutcome,
+        val delegatedEmitted: Boolean,
+        val delegatedSubs: List<SubtitleFile>,
+        val delegatedLinks: List<ExtractorLink>,
+    )
+
+    private suspend fun resolveCandidateEpisodeSource(
+        src: KhoPhimEpisodeSourceDto,
+        providerName: String,
+        isCasting: Boolean,
+    ): CandidateSourceAttempt {
+        val serverLabel = formatLanguageDisplayName(src.languageName)
+        val playDirect = src.playUrl
+        val embedUrl = normalizeHttpUrl(src.embedUrl)
+
+        // 1. Direct play_url (.m3u8 / .mp4) if provided by API
+        if (!playDirect.isNullOrBlank()) {
+            val directNorm = normalizeHttpUrl(playDirect)
+            if (directNorm != null && !isHtmlEmbedUrl(directNorm)) {
+                val directOutcome = resolveDirectMediaUrl(directNorm, isCasting)
+                if (directOutcome is EmbedFetchOutcome.Resolved) {
+                    return CandidateSourceAttempt(directOutcome, false, emptyList(), emptyList())
+                }
+            }
+        }
+
+        if (embedUrl == null) {
+            return CandidateSourceAttempt(EmbedFetchOutcome.Failed, false, emptyList(), emptyList())
+        }
+
+        // 2. StreamHub signed embed host (`*.streamhub.solutions/embed/...`)
+        if (isStreamHubEmbedUrl(embedUrl)) {
+            val outcome = resolveStreamHubEmbedCoalesced(embedUrl, isCasting)
+            return CandidateSourceAttempt(outcome, false, emptyList(), emptyList())
+        }
+
+        // 3. Direct media file inside embed_url
+        if (NguonCResolver.isDirectMediaFileUrl(embedUrl)) {
+            val directOutcome = resolveDirectMediaUrl(embedUrl, isCasting)
+            return CandidateSourceAttempt(directOutcome, false, emptyList(), emptyList())
+        }
+
+        // 4. Third-party embed host fallback via Cloudstream built-in extractors
+        val localSubs = ArrayList<SubtitleFile>(2)
+        val rawLinks = ArrayList<ExtractorLink>(2)
+        val ok = try {
+            if (customHttpTransport == null) {
+                loadExtractor(
+                    embedUrl,
+                    "${siteUrl.trimEnd('/')}/",
+                    { synchronized(localSubs) { localSubs.add(it) } },
+                    { link -> synchronized(rawLinks) { rawLinks.add(link) } },
+                )
+            } else {
+                false
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            logSafeError(e)
+            false
+        }
+        val localLinks = rawLinks.map { link ->
+            relabelExtractorLink(link, "$providerName - $serverLabel")
+        }
+        return CandidateSourceAttempt(
+            outcome = EmbedFetchOutcome.Failed,
+            delegatedEmitted = ok && localLinks.isNotEmpty(),
+            delegatedSubs = localSubs,
+            delegatedLinks = localLinks,
+        )
     }
 
     /**
@@ -405,7 +419,7 @@ class KhoPhimResolver(
     }
 
     private fun hasPlayableSource(ep: KhoPhimEpisodeDto): Boolean {
-        return ep.sources.orEmpty().any { !it.embedUrl.isNullOrBlank() || KhoPhimParser.extractJsonString(it.playUrl) != null }
+        return ep.sources.orEmpty().any { !it.embedUrl.isNullOrBlank() || !it.playUrl.isNullOrBlank() }
     }
 
     private fun isTrailerEpisode(ep: KhoPhimEpisodeDto): Boolean {
@@ -442,7 +456,7 @@ class KhoPhimResolver(
         }
 
         val rawSources = matchedEpisode?.sources.orEmpty().filter { src ->
-            !src.embedUrl.isNullOrBlank() || KhoPhimParser.extractJsonString(src.playUrl) != null
+            !src.embedUrl.isNullOrBlank() || !src.playUrl.isNullOrBlank()
         }
         if (rawSources.isEmpty()) return emptyList()
 
@@ -464,7 +478,7 @@ class KhoPhimResolver(
         val unique = ArrayList<KhoPhimEpisodeSourceDto>(sorted.size)
         for (src in sorted) {
             val key = src.videoSourceId?.let { "vid:$it" }
-                ?: "url:${src.embedUrl?.trim()?.lowercase(Locale.ROOT).orEmpty()}|${KhoPhimParser.extractJsonString(src.playUrl).orEmpty()}"
+                ?: "url:${src.embedUrl?.trim()?.lowercase(Locale.ROOT).orEmpty()}|${src.playUrl.orEmpty()}"
             if (seenKeys.add(key)) {
                 unique.add(src)
             }
@@ -524,9 +538,15 @@ class KhoPhimResolver(
         val embedOrigin = NguonCResolver.extractOrigin(effectiveEmbedUrl) ?: KhoPhimConfig.DEFAULT_EMBED_ORIGIN
         val html = htmlResp.body
 
-        // 1. Parse `window.__EMBED_DATA__ = {...};`
+        // 1. Parse `window.__EMBED_DATA__ = {...};` (zero regex backtracking) and lazily share at most 1 Jsoup DOM parse
+        var cachedDom: Document? = null
+        fun getOrParseDom(): Document? {
+            cachedDom?.let { return it }
+            return runCatching { Jsoup.parse(html, embedOrigin) }.getOrNull()?.also { cachedDom = it }
+        }
+
         val embedData = extractEmbedDataFromHtml(html)
-        val subtitles = extractSubtitlesFromHtmlAndData(html, embedData, embedOrigin)
+        val subtitles = extractSubtitlesFromHtmlAndData(html, embedData, embedOrigin, ::getOrParseDom)
 
         if (embedData != null &&
             embedData.siteId != null &&
@@ -599,7 +619,6 @@ class KhoPhimResolver(
                     ResolvedKhoPhimStream(
                         playbackUrl = playbackUrl,
                         directPlaylistUrl = effectivePlaylistUrl,
-                        rawM3u8 = decodedPlaylist,
                         type = ExtractorLinkType.M3U8,
                         tier = tier,
                         referer = effectiveEmbedUrl,
@@ -615,7 +634,7 @@ class KhoPhimResolver(
         }
 
         // 2. Fallback: Check for nested `<iframe src="...">` or direct `<video>/<source src="...m3u8|.mp4">` in HTML
-        val nestedUrl = extractFallbackMediaOrIframeFromHtml(html, embedOrigin)
+        val nestedUrl = extractFallbackMediaOrIframeFromHtml(html, embedOrigin, ::getOrParseDom)
         if (nestedUrl != null && !nestedUrl.equals(effectiveEmbedUrl, ignoreCase = true)) {
             if (!isHtmlEmbedUrl(nestedUrl)) {
                 return resolveDirectMediaUrl(nestedUrl, isCasting, refererOverride = effectiveEmbedUrl, extraSubtitles = subtitles)
@@ -727,7 +746,6 @@ class KhoPhimResolver(
                 ResolvedKhoPhimStream(
                     playbackUrl = mediaUrl,
                     directPlaylistUrl = mediaUrl,
-                    rawM3u8 = null,
                     type = ExtractorLinkType.VIDEO,
                     tier = "direct",
                     referer = referer,
@@ -774,7 +792,6 @@ class KhoPhimResolver(
             ResolvedKhoPhimStream(
                 playbackUrl = playbackUrl,
                 directPlaylistUrl = effectiveUrl,
-                rawM3u8 = trimmed,
                 type = ExtractorLinkType.M3U8,
                 tier = "direct_hls",
                 referer = "$effectiveOrigin/",
@@ -857,11 +874,8 @@ class KhoPhimResolver(
         private const val RETRY_DELAY_MS = 350L
         private const val MAX_CONCURRENT_SOURCE_RESOLUTIONS = 3
         private const val ENC1_PREFIX = "ENC1:"
+        private const val EMBED_DATA_MARKER = "window.__EMBED_DATA__"
 
-        private val EMBED_DATA_REGEX = Regex(
-            """window\.__EMBED_DATA__\s*=\s*(\{.*?\})\s*;""",
-            setOf(RegexOption.DOT_MATCHES_ALL),
-        )
         private val STREAM_RESOLUTION_REGEX = Regex("""RESOLUTION=\s*(\d+)\s*x\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val STREAMHUB_EMBED_PATH_REGEX = Regex("""^/embed/\d+/\d+""", RegexOption.IGNORE_CASE)
 
@@ -887,8 +901,33 @@ class KhoPhimResolver(
         }
 
         internal fun extractEmbedDataFromHtml(html: String): KhoPhimEmbedDataDto? {
-            val json = EMBED_DATA_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim() ?: return null
-            return runCatching { NguonCParser.mapper.readValue<KhoPhimEmbedDataDto>(json) }.getOrNull()
+            var searchFrom = 0
+            while (searchFrom < html.length) {
+                val markerIdx = html.indexOf(EMBED_DATA_MARKER, searchFrom)
+                if (markerIdx < 0) return null
+                var pos = markerIdx + EMBED_DATA_MARKER.length
+                while (pos < html.length && html[pos].isWhitespace()) pos++
+                if (pos >= html.length || html[pos] != '=') {
+                    searchFrom = pos
+                    continue
+                }
+                pos++
+                while (pos < html.length && html[pos].isWhitespace()) pos++
+                if (pos >= html.length || html[pos] != '{') {
+                    searchFrom = pos
+                    continue
+                }
+                // Stream directly from the opening '{' via Jackson's quote-aware JsonParser:
+                // stops cleanly at the matching '}' without O(N^2) regex backtracking or truncation on "};" inside strings.
+                return runCatching {
+                    StringReader(html.substring(pos)).use { reader ->
+                        NguonCParser.mapper.factory.createParser(reader).use { parser ->
+                            NguonCParser.mapper.readValue(parser, KhoPhimEmbedDataDto::class.java)
+                        }
+                    }
+                }.getOrNull()
+            }
+            return null
         }
 
         /**
@@ -940,11 +979,12 @@ class KhoPhimResolver(
                 if (cipherBytes.isEmpty()) return null
                 val keyBytes = MessageDigest.getInstance("SHA-256")
                     .digest(embedToken.toByteArray(StandardCharsets.UTF_8))
-                val plainBytes = ByteArray(cipherBytes.size)
+                val keyLen = keyBytes.size
+                // In-place XOR on cipherBytes avoids allocating a second full playlist byte[]
                 for (i in cipherBytes.indices) {
-                    plainBytes[i] = (cipherBytes[i].toInt() xor keyBytes[i % keyBytes.size].toInt()).toByte()
+                    cipherBytes[i] = (cipherBytes[i].toInt() xor keyBytes[i % keyLen].toInt()).toByte()
                 }
-                String(plainBytes, StandardCharsets.UTF_8)
+                String(cipherBytes, StandardCharsets.UTF_8)
             } catch (_: Exception) {
                 null
             }
@@ -996,31 +1036,34 @@ class KhoPhimResolver(
             html: String,
             embedData: KhoPhimEmbedDataDto?,
             baseOrigin: String,
+            domProvider: (() -> Document?)? = null,
         ): List<SubtitleFile> {
             val result = ArrayList<SubtitleFile>(4)
             val seen = HashSet<String>()
 
-            val dtoTracks = embedData?.subtitles.orEmpty() + embedData?.tracks.orEmpty()
-            for (t in dtoTracks) {
-                if (t.kind != null &&
-                    !t.kind.equals("subtitles", ignoreCase = true) &&
-                    !t.kind.equals("captions", ignoreCase = true)
-                ) {
-                    continue
-                }
-                val u = normalizeHttpUrl(t.url ?: t.file ?: t.src, baseOrigin) ?: continue
-                if (seen.add(u)) {
-                    val label = t.label?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: t.name?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: t.lang?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: "Tiếng Việt"
-                    result.add(newSubtitleFile(label, u))
+            for (tracks in arrayOf(embedData?.subtitles, embedData?.tracks)) {
+                if (tracks.isNullOrEmpty()) continue
+                for (t in tracks) {
+                    if (t.kind != null &&
+                        !t.kind.equals("subtitles", ignoreCase = true) &&
+                        !t.kind.equals("captions", ignoreCase = true)
+                    ) {
+                        continue
+                    }
+                    val u = normalizeHttpUrl(t.url ?: t.file ?: t.src, baseOrigin) ?: continue
+                    if (seen.add(u)) {
+                        val label = t.label?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: t.name?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: t.lang?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: "Tiếng Việt"
+                        result.add(newSubtitleFile(label, u))
+                    }
                 }
             }
 
             if (html.contains("<track", ignoreCase = true)) {
                 runCatching {
-                    val doc = Jsoup.parse(html, baseOrigin)
+                    val doc = domProvider?.invoke() ?: Jsoup.parse(html, baseOrigin)
                     for (trackEl in doc.select("track[src]")) {
                         val kind = trackEl.attr("kind").trim()
                         if (kind.isNotEmpty() &&
@@ -1042,12 +1085,19 @@ class KhoPhimResolver(
             return result
         }
 
-        private fun extractFallbackMediaOrIframeFromHtml(html: String, baseOrigin: String): String? {
-            if (!html.contains("<iframe", ignoreCase = true) && !html.contains("<source", ignoreCase = true)) {
+        private fun extractFallbackMediaOrIframeFromHtml(
+            html: String,
+            baseOrigin: String,
+            domProvider: (() -> Document?)? = null,
+        ): String? {
+            if (!html.contains("<iframe", ignoreCase = true) &&
+                !html.contains("<source", ignoreCase = true) &&
+                !html.contains("<video", ignoreCase = true)
+            ) {
                 return null
             }
             return runCatching {
-                val doc = Jsoup.parse(html, baseOrigin)
+                val doc = domProvider?.invoke() ?: Jsoup.parse(html, baseOrigin)
                 doc.select("video source[src], video[src], iframe[src]")
                     .firstNotNullOfOrNull { el -> normalizeHttpUrl(el.attr("src"), baseOrigin) }
             }.getOrNull()

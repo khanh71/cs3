@@ -31,6 +31,7 @@ class NguonCPlugin : Plugin() {
         activeProvider?.close()
         activeResolver?.close()
         activeApi?.close()
+        FastHttpClient.unbindApplicationContext()
         activeProvider = null
         activeResolver = null
         activeApi = null

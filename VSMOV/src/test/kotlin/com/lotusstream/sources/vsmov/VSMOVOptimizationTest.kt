@@ -294,4 +294,259 @@ class VSMOVOptimizationTest {
         provider.close()
         resolver.close()
     }
+
+    @Test
+    fun vsmov4kEpisodeLazyFallbackAndUnknownTmdbTypePrewarmSafetyAndEarlyStreamingTtfb() = runBlocking {
+        // 1. Unknown tmdb.type on search card must NOT trigger blind /movie/{tvId}/credits 404 during prewarm
+        val tmdbHits = Collections.synchronizedList(ArrayList<String>())
+        val enrichmentApi = NguonCApi(
+            httpFetcher = { url, _, _ ->
+                tmdbHits.add(url)
+                NguonCApi.HttpResult(404, "")
+            }
+        )
+        val adapter = VSMOVAdapter(
+            httpFetcher = { _, _, _ ->
+                NguonCApi.HttpResult(
+                    200,
+                    """{"status":"success","items":[{"name":"Ẩn Type","slug":"an-type","thumb_url":"a.jpg","tmdb":{"id":93405}}]}""",
+                )
+            }
+        )
+        val providerForSearch = VSMOVProvider(vsmovAdapter = adapter, enrichmentApi = enrichmentApi)
+        providerForSearch.search("an", 1)
+        enrichmentApi.prewarmExternalMetaBySlug(
+            "https://vsmov.com/phim/an-type",
+            sourceSiteUrl = adapter.siteUrl,
+            sourceApiBaseUrl = adapter.apiBaseUrl,
+            seriesOnly = true,
+        )
+        delay(40)
+        assertTrue("Must not fire /movie/93405/credits when tmdb.type is unknown: $tmdbHits", tmdbHits.isEmpty())
+        providerForSearch.close()
+        adapter.close()
+        enrichmentApi.close()
+
+        // 2. 4K episode with preserveLeadingSource=true skips Vietsub server when 4K already has Vietnamese subtitle
+        val embedHits = Collections.synchronizedList(ArrayList<String>())
+        var includeViOn4k = true
+        val transport = object : VSMOVStreamResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): VSMOVStreamResolver.TransportResponse {
+                embedHits.add(url)
+                if (url.endsWith(".m3u8")) {
+                    return VSMOVStreamResolver.TransportResponse(200, "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.streamvsmov.com/s.ts\n#EXT-X-ENDLIST", url)
+                }
+                val is4k = url.contains("4444111144441111")
+                val subsJson = if (!is4k || includeViOn4k) {
+                    """[{"code":"vie","url":"https://v1.streamvsmov.com/vi.vtt"}]"""
+                } else {
+                    """[{"code":"eng","url":"https://v1.streamvsmov.com/en.vtt"}]"""
+                }
+                val hash = if (is4k) "4444111144441111" else "eeee2222eeee2222"
+                return VSMOVStreamResolver.TransportResponse(
+                    200,
+                    """<script>const baseUrl="https://v1.streamvsmov.com";const videoHash="$hash";const playerOptions={enableSignedUrl:false,subtitles:$subsJson};</script>""",
+                    url,
+                )
+            }
+        }
+        val resolver = VSMOVStreamResolver(customHttpTransport = transport)
+        val provider = VSMOVProvider(vsmovResolver = resolver)
+        val ep4kPayload = """
+            {
+              "movieSlug": "ep-4k",
+              "quality": "4K",
+              "preserveLeadingSource": true,
+              "sources": [
+                {"serverName": "4K", "rawServerName": "4K", "episodeName": "1", "episodeSlug": "tap-1", "embed": "https://v1.streamvsmov.com/video/4444111144441111"},
+                {"serverName": "Phụ Đề", "rawServerName": "Vietsub", "episodeName": "1", "episodeSlug": "tap-1", "embed": "https://v1.streamvsmov.com/video/eeee2222eeee2222"}
+              ]
+            }
+        """.trimIndent()
+
+        assertTrue(provider.loadLinks(ep4kPayload, true, {}, {}))
+        assertTrue("Sibling Vietsub server must NOT be hit when 4K has Vietnamese sub: $embedHits", embedHits.none { it.contains("eeee2222eeee2222") })
+
+        // When 4K lacks Vietnamese sub -> lazily resolves sibling Vietsub server!
+        embedHits.clear()
+        includeViOn4k = false
+        val borrowedSubs = ArrayList<SubtitleFile>()
+        assertTrue(provider.loadLinks(ep4kPayload, true, { borrowedSubs.add(it) }, {}))
+        assertTrue("Sibling Vietsub server MUST be resolved when 4K lacks Vietnamese sub", embedHits.any { it.contains("eeee2222eeee2222") })
+        assertTrue(borrowedSubs.any { it.url.endsWith("vi.vtt") })
+        provider.close()
+        resolver.close()
+
+        // 3. VSMOVStreamProxy real HTTP HEAD + early TTFB streaming before 32 KB completes
+        val headReceived = java.util.concurrent.atomic.AtomicBoolean(false)
+        val releaseTail = CompletableDeferred<Unit>()
+        val upstream = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val pngPrefix = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte(),
+        )
+        val tsPackets = ByteArray(188 * 20) { idx -> if (idx % 188 == 0) 0x47 else 0x11 }
+        val totalLen = pngPrefix.size + tsPackets.size
+        val upstreamThread = Thread {
+            try {
+                while (!upstream.isClosed) {
+                    val s = upstream.accept()
+                    Thread {
+                        s.use { sock ->
+                            val reqLine = sock.getInputStream().bufferedReader().readLine().orEmpty()
+                            val out = sock.getOutputStream()
+                            if (reqLine.startsWith("HEAD ")) {
+                                headReceived.set(true)
+                                out.write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: $totalLen\r\nConnection: close\r\n\r\n".toByteArray())
+                                out.flush()
+                            } else {
+                                out.write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: $totalLen\r\nConnection: close\r\n\r\n".toByteArray())
+                                // Send only PNG prefix (20B) + first 4 TS packets (752B) << 32 KB, then pause!
+                                out.write(pngPrefix)
+                                out.write(tsPackets, 0, 188 * 4)
+                                out.flush()
+                                runBlocking { releaseTail.await() }
+                                out.write(tsPackets, 188 * 4, tsPackets.size - 188 * 4)
+                                out.flush()
+                            }
+                        }
+                    }.start()
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val m3u8 = "#EXTM3U\n#EXTINF:5.0,\nhttp://127.0.0.1:${upstream.localPort}/seg0.png\n#EXT-X-ENDLIST"
+            val plUrl = VSMOVStreamProxy.registerPlaylist(m3u8, "http://127.0.0.1:${upstream.localPort}/master.m3u8", "https://vsmov.com/")
+            val client = okhttp3.OkHttpClient()
+            val segProxyUrl = client.newCall(okhttp3.Request.Builder().url(plUrl).build()).execute().use { it.body.string() }
+                .lines().first { it.contains("/seg/") }
+
+            // Verify HEAD sends real upstream HEAD
+            client.newCall(okhttp3.Request.Builder().url(segProxyUrl).head().build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+            }
+            assertTrue("Proxy must send real HTTP HEAD upstream", headReceived.get())
+
+            // Verify GET flushes 200 OK + first 0x47 sync byte BEFORE upstream sends > 1 KB!
+            val firstByteDef = CompletableDeferred<Int>()
+            val getJob = async(kotlinx.coroutines.Dispatchers.IO) {
+                client.newCall(okhttp3.Request.Builder().url(segProxyUrl).get().build()).execute().use { resp ->
+                    val stream = resp.body.byteStream()
+                    val first = stream.read()
+                    firstByteDef.complete(first)
+                    val rest = stream.readBytes()
+                    1 + rest.size
+                }
+            }
+            assertEquals(0x47, firstByteDef.await())
+            releaseTail.complete(Unit)
+            assertEquals(tsPackets.size, getJob.await())
+        } finally {
+            releaseTail.complete(Unit)
+            runCatching { upstream.close() }
+            upstreamThread.join(500)
+        }
+    }
+
+    @Test
+    fun phase2VsmovNegativeDetailCacheStreamingSubDeserializerAndCanonicalProxySubDedup() = runBlocking {
+        // 1. HTTP 200 with status:false is negative-cached with 0 repeat network hits
+        val negHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val negAdapter = VSMOVAdapter(
+            httpFetcher = { url, _, _ ->
+                if (url.endsWith("/dien-vien")) {
+                    NguonCApi.HttpResult(200, """{"status":true,"data":{"items":[{"name":"Actor X","slug":"actor-x","thumb_url":{}}]}}""")
+                } else {
+                    negHits.incrementAndGet()
+                    NguonCApi.HttpResult(200, """{"status":false,"msg":"Movie not found"}""")
+                }
+            }
+        )
+        assertNull(negAdapter.getFilmDetailBundle("deleted-vsmov-slug"))
+        assertNull(negAdapter.getFilmDetailBundle("deleted-vsmov-slug"))
+        assertEquals("HTTP 200 status:false must be negative-cached without re-fetching", 1, negHits.get())
+
+        // Taxonomy list cache returns identical List reference without .filterIsInstance copy
+        val a1 = negAdapter.getActors()
+        val a2 = negAdapter.getActors()
+        assertEquals(1, a1.size)
+        assertNull(a1.first().thumbUrl)
+        assertTrue("Taxonomy cache hit must not copy list via filterIsInstance", a1 === a2)
+        negAdapter.close()
+
+        // 2. Streaming subtitle deserializer (map, array, string, object) + StringBuilder serialization + canonical proxy sub dedup
+        val detailWithAllSubShapes = """
+            {
+              "status": true,
+              "movie": {
+                "name": "Phim Đa Phụ Đề",
+                "slug": "phim-da-phu-de",
+                "type": "series",
+                "thumb_url": {},
+                "poster_url": "bg.jpg",
+                "subtitle": {"vie": "https://subs.vsmov.com/movie-vi.vtt", "eng": "https://subs.vsmov.com/movie-en.srt"},
+                "episodes": [
+                  {
+                    "server_name": "4K",
+                    "server_data": [
+                      {"name": "1", "slug": "tap-1", "link_embed": "https://v1.streamvsmov.com/video/1111222233334444", "subtitles": ["https://subs.vsmov.com/ep1-vi.vtt"]}
+                    ]
+                  },
+                  {
+                    "server_name": "Vietsub",
+                    "server_data": [
+                      {"name": "1", "slug": "tap-1", "link_embed": "https://v2.streamvsmov.com/video/5555666677778888", "subtitles": [{"code": "vie", "url": "https://subs.vsmov.com/ep1-vi.vtt"}]}
+                    ]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val subAdapter = VSMOVAdapter(
+            httpFetcher = { _, _, _ -> NguonCApi.HttpResult(200, detailWithAllSubShapes) }
+        )
+        val enrichment = NguonCApi(httpFetcher = { _, _, _ -> NguonCApi.HttpResult(404, "") })
+        val transport = object : VSMOVStreamResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): VSMOVStreamResolver.TransportResponse {
+                return if (url.endsWith(".m3u8")) {
+                    VSMOVStreamResolver.TransportResponse(200, "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.vsmov.com/0.ts\n#EXT-X-ENDLIST", url)
+                } else {
+                    val h = if (url.contains("11112222")) "1111222233334444" else "5555666677778888"
+                    VSMOVStreamResolver.TransportResponse(
+                        200,
+                        """<script>const baseUrl="https://v1.streamvsmov.com";const videoHash="$h";const playerOptions={enableSignedUrl:false,subtitles:[{"code":"vie","url":"https://subs.vsmov.com/ep1-vi.vtt"}]};</script>""",
+                        url,
+                    )
+                }
+            }
+        }
+        val subResolver = VSMOVStreamResolver(customHttpTransport = transport)
+        val subProvider = VSMOVProvider(vsmovAdapter = subAdapter, vsmovResolver = subResolver, enrichmentApi = enrichment)
+
+        val seriesLoad = subProvider.load("https://vsmov.com/phim/phim-da-phu-de") as com.lagradost.cloudstream3.TvSeriesLoadResponse
+        val epData = seriesLoad.episodes.first().data
+        val parsedPayload = VSMOVProvider.parseVsmovLinkPayload(epData)!!
+        assertEquals(3, parsedPayload.sources.first().apiSubtitles.size)
+
+        // Resolve in non-casting (127.0.0.1 proxy) mode: identical upstream ep1-vi.vtt from API + embed must deduplicate to 1!
+        val multiServerMoviePayload = """
+            {
+              "movieSlug": "phim-da-phu-de",
+              "sources": [
+                {"serverName": "4K", "rawServerName": "4K", "episodeName": "1", "episodeSlug": "tap-1", "embed": "https://v1.streamvsmov.com/video/1111222233334444", "apiSubtitles": [{"code": "vie", "url": "https://subs.vsmov.com/ep1-vi.vtt"}]},
+                {"serverName": "Phụ Đề", "rawServerName": "Vietsub", "episodeName": "1", "episodeSlug": "tap-1", "embed": "https://v2.streamvsmov.com/video/5555666677778888", "apiSubtitles": [{"code": "vie", "url": "https://subs.vsmov.com/ep1-vi.vtt"}]}
+              ]
+            }
+        """.trimIndent()
+        val localEmittedSubs = Collections.synchronizedList(ArrayList<SubtitleFile>())
+        assertTrue(subProvider.loadLinks(multiServerMoviePayload, isCasting = false, { localEmittedSubs.add(it) }, {}))
+        assertEquals("Duplicate upstream subtitle URLs across servers must deduplicate even via 127.0.0.1 proxy", 1, localEmittedSubs.size)
+
+        subProvider.close()
+        subResolver.close()
+        subAdapter.close()
+        enrichment.close()
+    }
 }

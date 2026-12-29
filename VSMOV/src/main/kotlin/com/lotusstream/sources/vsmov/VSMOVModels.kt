@@ -2,44 +2,111 @@ package com.lotusstream.sources.vsmov
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
-import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.core.JsonParser
+import com.fasterxml.jackson.core.JsonToken
+import com.fasterxml.jackson.databind.DeserializationContext
+import com.fasterxml.jackson.databind.JsonDeserializer
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize
+import com.lotusstream.FastHttpClient
+import com.lotusstream.RelaxedCleanStringDeserializer
 
 /**
- * Jackson DTOs for official VSMOV REST API (`https://vsmov.com/api`, documented at `https://vsmov.com/api-document`).
+ * Compact Jackson DTOs for official VSMOV REST API (`https://vsmov.com/api`, documented at `https://vsmov.com/api-document`).
  *
- * Designed defensively against live VSMOV payload variations:
- * - `poster_url` / `thumb_url` may occasionally be an empty JSON object `{}` instead of a string or null.
- * - `pagination.totalItemsPerPage` / `totalItems` / `currentPage` / `totalPages` may be Int or numeric String.
- * - `_id`, `tmdb.id`, `tmdb.season`, `tmdb.vote_average`, `episode_total`, `year` may be Int, Double, or String.
- * - Supports optional API-level subtitle fields (`subtitle`, `sub`, `subtitles`) on movies and episodes
- *   in addition to embed-level `playerOptions.subtitles`.
+ * Uses zero `JsonNode` AST trees: polymorphic image fields (`"poster_url": {}`) and flexible API subtitle
+ * fields (`"subtitle"` as String, Array, Object, or language-code Map) are deserialized directly from
+ * Jackson's streaming [JsonParser] via [RelaxedCleanStringDeserializer] and [VsmovSubtitleListDeserializer].
  */
-@JsonIgnoreProperties(ignoreUnknown = true)
-data class VSMOVListEnvelope(
-    @JsonProperty("status") val status: Any? = null,
-    @JsonProperty("msg") val msg: String? = null,
-    @JsonProperty("message") val message: String? = null,
-    @JsonProperty("pathImage") val pathImage: String? = null,
-    @JsonProperty("items") val items: List<VSMOVMovieDto>? = null,
-    @JsonProperty("pagination") val pagination: VSMOVPaginationDto? = null,
-    @JsonProperty("data") val data: VSMOVListDataDto? = null,
-)
+class VsmovSubtitleListDeserializer : JsonDeserializer<List<VSMOVSubtitleTrackDto>?>() {
+    override fun deserialize(p: JsonParser, ctxt: DeserializationContext?): List<VSMOVSubtitleTrackDto>? {
+        val out = ArrayList<VSMOVSubtitleTrackDto>(2)
+        collectFromParser(p, p.currentToken, out)
+        return out.ifEmpty { null }
+    }
 
-@JsonIgnoreProperties(ignoreUnknown = true)
-data class VSMOVListDataDto(
-    @JsonProperty("APP_DOMAIN_CDN_IMAGE") val appDomainCdnImage: String? = null,
-    @JsonProperty("pathImage") val pathImage: String? = null,
-    @JsonProperty("items") val items: List<VSMOVMovieDto>? = null,
-    @JsonProperty("pagination") val pagination: VSMOVPaginationDto? = null,
-)
+    companion object {
+        internal fun collectFromParser(
+            p: JsonParser,
+            tok: JsonToken?,
+            out: MutableList<VSMOVSubtitleTrackDto>,
+        ) {
+            when (tok) {
+                null, JsonToken.VALUE_NULL -> return
+                JsonToken.VALUE_STRING -> {
+                    val url = p.text?.trim()
+                    if (!url.isNullOrEmpty() && !url.equals("null", ignoreCase = true)) {
+                        out.add(VSMOVSubtitleTrackDto(url = url))
+                    }
+                }
+                JsonToken.START_ARRAY -> {
+                    while (true) {
+                        val elemTok = p.nextToken() ?: break
+                        if (elemTok == JsonToken.END_ARRAY) break
+                        collectFromParser(p, elemTok, out)
+                    }
+                }
+                JsonToken.START_OBJECT -> {
+                    var name: String? = null
+                    var label: String? = null
+                    var type: String? = null
+                    var url: String? = null
+                    var file: String? = null
+                    var src: String? = null
+                    var code: String? = null
+                    var lang: String? = null
+                    var srclang: String? = null
+                    var filename: String? = null
+                    var mapPairs: ArrayList<Pair<String, String>>? = null
 
-@JsonIgnoreProperties(ignoreUnknown = true)
-data class VSMOVPaginationDto(
-    @JsonProperty("totalItems") val totalItems: Any? = null,
-    @JsonProperty("totalItemsPerPage") val totalItemsPerPage: Any? = null,
-    @JsonProperty("currentPage") val currentPage: Any? = null,
-    @JsonProperty("totalPages") val totalPages: Any? = null,
-)
+                    while (p.nextToken() != JsonToken.END_OBJECT) {
+                        val field = p.currentName ?: continue
+                        val valTok = p.nextToken() ?: break
+                        val strVal = FastHttpClient.readNullableCleanString(p, valTok) ?: continue
+                        when (field) {
+                            "name" -> name = strVal
+                            "label" -> label = strVal
+                            "type" -> type = strVal
+                            "url" -> url = strVal
+                            "file" -> file = strVal
+                            "src" -> src = strVal
+                            "code" -> code = strVal
+                            "lang" -> lang = strVal
+                            "srclang" -> srclang = strVal
+                            "filename" -> filename = strVal
+                            else -> {
+                                val list = mapPairs ?: ArrayList<Pair<String, String>>(2).also { mapPairs = it }
+                                list.add(field to strVal)
+                            }
+                        }
+                    }
+
+                    if (url != null || file != null || src != null) {
+                        out.add(
+                            VSMOVSubtitleTrackDto(
+                                name = name,
+                                label = label,
+                                type = type,
+                                url = url,
+                                file = file,
+                                src = src,
+                                code = code,
+                                lang = lang,
+                                srclang = srclang,
+                                filename = filename,
+                            )
+                        )
+                    } else if (!mapPairs.isNullOrEmpty()) {
+                        // Support map form {"vie": "https://.../vi.vtt", "eng": "https://.../en.vtt"}
+                        for ((k, u) in mapPairs) {
+                            out.add(VSMOVSubtitleTrackDto(code = k, url = u))
+                        }
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+}
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class VSMOVDetailEnvelope(
@@ -61,46 +128,43 @@ data class VSMOVDetailDataDto(
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class VSMOVMovieDto(
-    @JsonProperty("_id") val id: Any? = null,
     @JsonProperty("name") val name: String? = null,
     @JsonProperty("origin_name") val originName: String? = null,
     @JsonProperty("slug") val slug: String? = null,
     @JsonProperty("content") val content: String? = null,
     @JsonProperty("type") val type: String? = null,
     @JsonProperty("status") val status: String? = null,
-    /** Kept as [JsonNode] because live VSMOV occasionally returns `"poster_url": {}` on older records. */
-    @JsonProperty("poster_url") val posterUrl: JsonNode? = null,
-    /** Kept as [JsonNode] so malformed `{}` objects degrade gracefully to null without failing page parse. */
-    @JsonProperty("thumb_url") val thumbUrl: JsonNode? = null,
-    @JsonProperty("trailer_url") val trailerUrl: JsonNode? = null,
+    @JsonProperty("poster_url")
+    @JsonDeserialize(using = RelaxedCleanStringDeserializer::class)
+    val posterUrl: String? = null,
+    @JsonProperty("thumb_url")
+    @JsonDeserialize(using = RelaxedCleanStringDeserializer::class)
+    val thumbUrl: String? = null,
+    @JsonProperty("trailer_url")
+    @JsonDeserialize(using = RelaxedCleanStringDeserializer::class)
+    val trailerUrl: String? = null,
     @JsonProperty("time") val time: String? = null,
     @JsonProperty("episode_current") val episodeCurrent: String? = null,
     @JsonProperty("episode_total") val episodeTotal: Any? = null,
     @JsonProperty("quality") val quality: String? = null,
     @JsonProperty("lang") val lang: String? = null,
-    @JsonProperty("notify") val notify: String? = null,
-    @JsonProperty("showtimes") val showtimes: String? = null,
     @JsonProperty("year") val year: Any? = null,
-    @JsonProperty("view") val view: Any? = null,
-    @JsonProperty("chieurap") val chieuRap: Boolean? = null,
-    @JsonProperty("sub_docquyen") val subDocQuyen: Boolean? = null,
     @JsonProperty("actor") val actor: List<String>? = null,
     @JsonProperty("director") val director: List<String>? = null,
     @JsonProperty("category") val category: List<VSMOVTaxonomyItem>? = null,
     @JsonProperty("country") val country: List<VSMOVTaxonomyItem>? = null,
     @JsonProperty("tmdb") val tmdb: VSMOVTmdbDto? = null,
     @JsonProperty("imdb") val imdb: VSMOVImdbDto? = null,
-    @JsonProperty("created") val created: VSMOVTimeDto? = null,
-    @JsonProperty("modified") val modified: VSMOVTimeDto? = null,
     @JsonProperty("episodes") val episodes: List<VSMOVServerDto>? = null,
-    @JsonProperty("subtitle") val subtitle: JsonNode? = null,
-    @JsonProperty("sub") val sub: JsonNode? = null,
-    @JsonProperty("subtitles") val subtitles: JsonNode? = null,
-)
-
-@JsonIgnoreProperties(ignoreUnknown = true)
-data class VSMOVTimeDto(
-    @JsonProperty("time") val time: String? = null,
+    @JsonProperty("subtitle")
+    @JsonDeserialize(using = VsmovSubtitleListDeserializer::class)
+    val subtitle: List<VSMOVSubtitleTrackDto>? = null,
+    @JsonProperty("sub")
+    @JsonDeserialize(using = VsmovSubtitleListDeserializer::class)
+    val sub: List<VSMOVSubtitleTrackDto>? = null,
+    @JsonProperty("subtitles")
+    @JsonDeserialize(using = VsmovSubtitleListDeserializer::class)
+    val subtitles: List<VSMOVSubtitleTrackDto>? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -109,7 +173,9 @@ data class VSMOVTaxonomyItem(
     @JsonProperty("_id") val underscoreId: Any? = null,
     @JsonProperty("name") val name: String? = null,
     @JsonProperty("slug") val slug: String? = null,
-    @JsonProperty("thumb_url") val thumbUrl: JsonNode? = null,
+    @JsonProperty("thumb_url")
+    @JsonDeserialize(using = RelaxedCleanStringDeserializer::class)
+    val thumbUrl: String? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -137,12 +203,24 @@ data class VSMOVEpisodeDto(
     @JsonProperty("name") val name: String? = null,
     @JsonProperty("slug") val slug: String? = null,
     @JsonProperty("filename") val filename: String? = null,
-    @JsonProperty("link_embed") val linkEmbed: JsonNode? = null,
-    @JsonProperty("embed") val embed: JsonNode? = null,
-    @JsonProperty("link_m3u8") val linkM3u8: JsonNode? = null,
-    @JsonProperty("subtitle") val subtitle: JsonNode? = null,
-    @JsonProperty("sub") val sub: JsonNode? = null,
-    @JsonProperty("subtitles") val subtitles: JsonNode? = null,
+    @JsonProperty("link_embed")
+    @JsonDeserialize(using = RelaxedCleanStringDeserializer::class)
+    val linkEmbed: String? = null,
+    @JsonProperty("embed")
+    @JsonDeserialize(using = RelaxedCleanStringDeserializer::class)
+    val embed: String? = null,
+    @JsonProperty("link_m3u8")
+    @JsonDeserialize(using = RelaxedCleanStringDeserializer::class)
+    val linkM3u8: String? = null,
+    @JsonProperty("subtitle")
+    @JsonDeserialize(using = VsmovSubtitleListDeserializer::class)
+    val subtitle: List<VSMOVSubtitleTrackDto>? = null,
+    @JsonProperty("sub")
+    @JsonDeserialize(using = VsmovSubtitleListDeserializer::class)
+    val sub: List<VSMOVSubtitleTrackDto>? = null,
+    @JsonProperty("subtitles")
+    @JsonDeserialize(using = VsmovSubtitleListDeserializer::class)
+    val subtitles: List<VSMOVSubtitleTrackDto>? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)

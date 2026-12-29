@@ -10,6 +10,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -459,5 +461,310 @@ class KhoPhimOptimizationTest {
         assertNull(fallbackActors.last().actor.image)
 
         provider.close()
+    }
+
+    @Test
+    fun anti401StampedeRefreshesPublicKeyStrictlyOnceAndLazyTabDecodeAndSingleMovieSearchHint() = runBlocking {
+        // 1. [H6] 8 concurrent requests hit HTTP 401 with rotated public key -> docs fetched STRICTLY ONCE
+        val oldKey = "pk_live_OldExpiredToken123456789012345"
+        val newKey = "pk_live_FreshRotatedToken9876543210987"
+        val docsHits = AtomicInteger(0)
+
+        // Seed initial oldKey via first discovery
+        KhoPhimConfig.invalidateDiscoveredPublicKey()
+        var activeDocsKey = oldKey
+        val seedFetcher: suspend (String, Map<String, String>, Long) -> NguonCApi.HttpResult = { url, headers, _ ->
+            if (url.contains("tai-lieu-api")) {
+                docsHits.incrementAndGet()
+                delay(30)
+                NguonCApi.HttpResult(200, "<html>key=$activeDocsKey</html>")
+            } else {
+                val auth = headers["Authorization"].orEmpty()
+                if (auth == "Bearer $newKey") {
+                    NguonCApi.HttpResult(200, """{"status":"success","page":1,"page_size":24,"total":0,"items":[]}""")
+                } else {
+                    NguonCApi.HttpResult(401, """{"detail":"Invalid token"}""")
+                }
+            }
+        }
+        val seeded = KhoPhimConfig.resolveCredentials(docsUrl = "https://khophim.top/tai-lieu-api", httpFetcher = seedFetcher)
+        assertEquals(oldKey, seeded?.token)
+        docsHits.set(0)
+        activeDocsKey = newKey
+
+        val apiStampede = KhoPhimApi(
+            docsUrl = "https://khophim.top/tai-lieu-api",
+            httpFetcher = seedFetcher,
+        )
+        val outcomes = coroutineScope {
+            (1..8).map { idx ->
+                async {
+                    apiStampede.getMovies(page = idx)
+                }
+            }.map { it.await() }
+        }
+        assertTrue("All 8 concurrent requests must succeed after key rotation", outcomes.all { it != null })
+        assertEquals("8 concurrent 401s must refresh docs key strictly ONCE", 1, docsHits.get())
+        apiStampede.close()
+        KhoPhimConfig.invalidateDiscoveredPublicKey()
+
+        // 2. [H4] Search single movie without `has_seasons` field (`null`) skips speculative /episodes in load()
+        val searchHits = Collections.synchronizedList(ArrayList<String>())
+        val apiSearchMovie = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { url, _, _ ->
+                searchHits.add(url)
+                when {
+                    url.contains("/search?") -> NguonCApi.HttpResult(
+                        200,
+                        """{"status":"success","page":1,"page_size":24,"total":1,"items":[{"id":6601,"slug":"phim-le-search","title":"Phim Lẻ Search","episode_total":1,"latest_episode":"Full"}]}""",
+                    )
+                    url.endsWith("/movies/phim-le-search") -> NguonCApi.HttpResult(
+                        200,
+                        """{"raw_movie_id":6601,"slug":"phim-le-search","title":"Phim Lẻ Search","description":"Mô tả đủ.","poster_url":"https://image.tmdb.org/t/p/original/a.jpg","backdrop_url":"https://image.tmdb.org/t/p/original/b.jpg","vote_average":8.0,"duration":"100 phút","status":"completed","episode_total":1,"movie_types":[{"name":"Phim lẻ"}],"actors":[{"name":"Actor A"}]}""",
+                    )
+                    else -> NguonCApi.HttpResult(404, "{}")
+                }
+            }
+        )
+        val provSearch = KhoPhimProvider(api = apiSearchMovie)
+        val cards = provSearch.search("phim", 1).items
+        assertEquals(1, cards.size)
+        searchHits.clear()
+        val loadedMovie = provSearch.load(cards[0].url) as MovieLoadResponse
+        assertFalse(loadedMovie.comingSoon)
+        assertTrue("Search single movie with null has_seasons must NOT fire speculative /episodes: $searchHits", searchHits.none { it.contains("/episodes") })
+        provSearch.close()
+
+        // 3. [H3] KhoPhimResolver decodes ONLY selected preferredVideoSourceId first, lazy fallback on failure
+        val embedToken = "jwt_lazy_tab_token"
+        val plainM3u8 = "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.example.com/s0.ts\n#EXT-X-ENDLIST"
+        val resolvedEmbeds = Collections.synchronizedList(ArrayList<String>())
+        val lazyTransport = object : KhoPhimResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): KhoPhimResolver.TransportResponse {
+                resolvedEmbeds.add(url)
+                return when {
+                    url.contains("/stream?") -> KhoPhimResolver.TransportResponse(200, plainM3u8, url)
+                    else -> KhoPhimResolver.TransportResponse(
+                        200,
+                        """<script>window.__EMBED_DATA__ = {"siteId":1,"videoSourceId":33,"embedToken":"$embedToken","availability":{"has_clean":true}};</script>""",
+                        url,
+                    )
+                }
+            }
+        }
+        val apiEpisodes = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { _, _, _ ->
+                NguonCApi.HttpResult(
+                    200,
+                    """[{"id":10,"episode_label":"Tập 1","slug":"tap-1","order_index":1,"sources":[
+                        {"video_source_id":11,"language_name":"Vietsub","embed_url":"https://kp.streamhub.solutions/embed/1/11?ts=1999999999&sig=a"},
+                        {"video_source_id":22,"language_name":"Lồng Tiếng","embed_url":"https://kp.streamhub.solutions/embed/1/22?ts=1999999999&sig=b"},
+                        {"video_source_id":33,"language_name":"Thuyết Minh","embed_url":"https://kp.streamhub.solutions/embed/1/33?ts=1999999999&sig=c"}
+                    ]}]""",
+                )
+            }
+        )
+        val lazyResolver = KhoPhimResolver(customHttpTransport = lazyTransport)
+        val emittedLazy = ArrayList<ExtractorLink>()
+        val okLazy = lazyResolver.resolvePayloadAndEmit(
+            providerName = "KhoPhim",
+            api = apiEpisodes,
+            payload = KhoPhimLinkPayload(
+                rawMovieId = 500L,
+                movieSlug = "lazy-ep",
+                isMovie = false,
+                episodeId = 10L,
+                preferredLanguage = "Thuyết Minh",
+                preferredVideoSourceId = 33L,
+            ),
+            isCasting = true,
+            subtitleCallback = {},
+            callback = { emittedLazy.add(it) },
+        )
+        assertTrue(okLazy)
+        assertEquals(1, emittedLazy.size)
+        assertTrue("Must NOT decode unselected tabs 11 or 22: $resolvedEmbeds", resolvedEmbeds.none { it.contains("/embed/1/11") || it.contains("/embed/1/22") })
+        lazyResolver.close()
+        apiEpisodes.close()
+    }
+
+    @Test
+    fun streamProxyStreamsIendAppendedTsAndBinaryAssetWithoutFullHeapLoad() {
+        // Build a PNG with IHDR + IEND followed by 10 MPEG-TS 188-byte packets (0x47 sync)
+        val pngIend = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte(),
+        )
+        val tsPayload = ByteArray(188 * 10) { idx -> if (idx % 188 == 0) 0x47 else (idx and 0x7F).toByte() }
+        val combined = pngIend + tsPayload
+        val binKey = ByteArray(16) { (it + 1).toByte() }
+
+        val upstream = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val t = Thread {
+            try {
+                while (!upstream.isClosed) {
+                    val s = upstream.accept()
+                    s.use { sock ->
+                        val line = sock.getInputStream().bufferedReader().readLine().orEmpty()
+                        val out = sock.getOutputStream()
+                        if (line.contains("/key.bin")) {
+                            out.write("HTTP/1.1 200 OK\r\nContent-Length: ${binKey.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                            out.write(binKey)
+                        } else {
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${combined.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                            out.write(combined)
+                        }
+                        out.flush()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val rawM3u8 = """
+                #EXTM3U
+                #EXT-X-KEY:METHOD=AES-128,URI="http://127.0.0.1:${upstream.localPort}/key.bin"
+                #EXTINF:5.0,
+                http://127.0.0.1:${upstream.localPort}/seg0.png
+                #EXT-X-ENDLIST
+            """.trimIndent()
+            val plUrl = KhoPhimStreamProxy.registerPlaylist(
+                rawM3u8 = rawM3u8,
+                basePlaylistUrl = "http://127.0.0.1:${upstream.localPort}/index.m3u8",
+                referer = "https://kp.streamhub.solutions/",
+                proxyDisguisedSegmentsOnly = false,
+            )
+            val client = okhttp3.OkHttpClient()
+            val rewritten = client.newCall(okhttp3.Request.Builder().url(plUrl).build()).execute().use { it.body.string() }
+            val segUrl = rewritten.lines().first { it.endsWith(".ts") }
+            val keyUrl = Regex("""URI="([^"]+)"""").find(rewritten)!!.groupValues[1]
+
+            val unwrappedSeg = client.newCall(okhttp3.Request.Builder().url(segUrl).build()).execute().use { it.body.bytes() }
+            assertEquals(tsPayload.size, unwrappedSeg.size)
+            assertEquals(0x47, unwrappedSeg[0].toInt() and 0xFF)
+            assertTrue(tsPayload.contentEquals(unwrappedSeg))
+
+            val streamedKey = client.newCall(okhttp3.Request.Builder().url(keyUrl).build()).execute().use { it.body.bytes() }
+            assertTrue(binKey.contentEquals(streamedKey))
+
+            // Verify stop() -> start() clean executor recreation
+            KhoPhimStreamProxy.stop()
+            val restartedPort = KhoPhimStreamProxy.start()
+            assertTrue(restartedPort > 0)
+        } finally {
+            runCatching { upstream.close() }
+            t.join(500)
+        }
+    }
+
+    @Test
+    fun phase2EmbedStreamingJsonSemicolonBraceSafetyDisguisedUrlAndCleanSegmentRangeAndNegativeSlugCache() = runBlocking {
+        // 1. Streaming Jackson parser handles "};" inside string values where old regex truncated
+        val trickyHtml = """
+            <html><body>
+            <track kind="subtitles" label="Tiếng Việt" src="/subs/vi.vtt" />
+            <script>
+            window.__EMBED_DATA__ = {
+              "siteId": 7,
+              "videoSourceId": 88,
+              "embedToken": "tok_with_};_inside_string",
+              "availability": {"has_clean": true},
+              "subtitles": [{"label": "Note }; test", "url": "https://kp.streamhub.solutions/subs/en.vtt"}]
+            };
+            </script>
+            </body></html>
+        """.trimIndent()
+        val parsedEmbed = KhoPhimResolver.extractEmbedDataFromHtml(trickyHtml)
+        assertNotNull(parsedEmbed)
+        assertEquals("tok_with_};_inside_string", parsedEmbed!!.embedToken)
+        assertEquals("Note }; test", parsedEmbed.subtitles?.single()?.label)
+
+        // 2. isLikelyDisguisedSegmentUrl slices ?/# before lowercase and ignores extensionless clean CDN URLs
+        assertTrue(KhoPhimStreamProxy.isLikelyDisguisedSegmentUrl("https://p16.ibyteimg.com/obj/seg_01.PNG?sig=AbC#frag"))
+        assertFalse(KhoPhimStreamProxy.isLikelyDisguisedSegmentUrl("https://cdn.example.com/hls/seg_01.ts?token=xyz.png"))
+        assertFalse(KhoPhimStreamProxy.isLikelyDisguisedSegmentUrl("https://cdn.example.com/hls/clean_chunk_001?sig=abc"))
+
+        // 3. Clean non-PNG segment Range (206 Partial Content) over Keep-Alive /seg/
+        val cleanTs = ByteArray(188 * 4) { idx -> if (idx % 188 == 0) 0x47 else (idx and 0xFF).toByte() }
+        val upstream = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val t = Thread {
+            try {
+                while (!upstream.isClosed) {
+                    val s = upstream.accept()
+                    s.use { sock ->
+                        val reader = sock.getInputStream().bufferedReader()
+                        var rangeHdr: String? = null
+                        while (true) {
+                            val ln = reader.readLine() ?: break
+                            if (ln.isEmpty()) break
+                            if (ln.startsWith("Range:", ignoreCase = true)) rangeHdr = ln.substringAfter(':').trim()
+                        }
+                        val out = sock.getOutputStream()
+                        if (rangeHdr == "bytes=188-375") {
+                            out.write("HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp2t\r\nContent-Range: bytes 188-375/${cleanTs.size}\r\nContent-Length: 188\r\nConnection: close\r\n\r\n".toByteArray())
+                            out.write(cleanTs, 188, 188)
+                        } else {
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: ${cleanTs.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                            out.write(cleanTs)
+                        }
+                        out.flush()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val plUrl = KhoPhimStreamProxy.registerPlaylist(
+                rawM3u8 = "#EXTM3U\n#EXTINF:5.0,\nhttp://127.0.0.1:${upstream.localPort}/clean_no_ext\n#EXT-X-ENDLIST",
+                basePlaylistUrl = "http://127.0.0.1:${upstream.localPort}/index.m3u8",
+                referer = "https://kp.streamhub.solutions/",
+                proxyDisguisedSegmentsOnly = false,
+            )
+            val client = okhttp3.OkHttpClient()
+            val segProxyUrl = client.newCall(okhttp3.Request.Builder().url(plUrl).build()).execute().use { it.body.string() }
+                .lines().first { it.endsWith(".ts") }
+            client.newCall(
+                okhttp3.Request.Builder().url(segProxyUrl).header("Range", "bytes=188-375").build()
+            ).execute().use { resp ->
+                assertEquals(206, resp.code)
+                val slice = resp.body.bytes()
+                assertEquals(188, slice.size)
+                assertEquals(0x47, slice[0].toInt() and 0xFF)
+                assertTrue(cleanTs.copyOfRange(188, 376).contentEquals(slice))
+            }
+        } finally {
+            runCatching { upstream.close() }
+            t.join(500)
+        }
+
+        // 4. Negative category slug cache + clearCache() reset + MANDATORY_HOME_CATALOGS fixed spelling
+        assertTrue(KhoPhimParser.MANDATORY_HOME_CATALOGS.any { it.first == "category/genre/chuong-trinh-truyen-hinh" })
+        val catApiHits = Collections.synchronizedList(ArrayList<String>())
+        val apiCat = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { url, _, _ ->
+                catApiHits.add(url)
+                when {
+                    url.contains("/categories/genre") -> NguonCApi.HttpResult(
+                        200,
+                        """[{"id":1,"name":"Hành Động","slug":"hanh-dong"}]""",
+                    )
+                    else -> NguonCApi.HttpResult(200, """{"status":"success","page":1,"page_size":24,"total":0,"items":[]}""")
+                }
+            }
+        )
+        apiCat.getMoviesByCategory(KhoPhimApi.CategoryType.GENRE, "khong-ton-tai", page = 1)
+        val afterFirst = catApiHits.count { it.contains("/categories/genre") }
+        assertEquals(1, afterFirst)
+        apiCat.getMoviesByCategory(KhoPhimApi.CategoryType.GENRE, "khong-ton-tai", page = 1)
+        assertEquals("Negative category slug cache must prevent repeat /categories/genre lookup", 1, catApiHits.count { it.contains("/categories/genre") })
+        apiCat.clearCache()
+        apiCat.getMoviesByCategory(KhoPhimApi.CategoryType.GENRE, "khong-ton-tai", page = 1)
+        assertEquals("clearCache() must clear resolvedCategorySlugs", 2, catApiHits.count { it.contains("/categories/genre") })
+        apiCat.close()
     }
 }

@@ -712,69 +712,83 @@ object NguonCParser {
         return item
     }
 
-    fun parseDetailBundle(json: String?): NguonCParsedDetailBundle? {
-        if (json.isNullOrBlank()) return null
+    fun parseDetailBundleStream(inputStream: InputStream): NguonCParsedDetailBundle? {
         return try {
-            val env = mapper.readValue<RawNguonCDetailEnvelope>(json)
-            val raw = env.movie ?: return null
-            if (env.status.equals("error", ignoreCase = true)) return null
-
-            val categories = extractCategories(raw.category)
-            var formats: List<String> = emptyList()
-            var genres: List<String> = emptyList()
-            var countries: List<String> = emptyList()
-            var categoryYears: List<String> = emptyList()
-            for ((key, values) in categories) {
-                when (foldVietnameseAscii(key)) {
-                    "dinh dang" -> if (formats.isEmpty()) formats = values
-                    "the loai" -> if (genres.isEmpty()) genres = values
-                    "quoc gia" -> if (countries.isEmpty()) countries = values
-                    "nam" -> if (categoryYears.isEmpty()) categoryYears = values
-                }
-            }
-
-            val resolvedYear: Any? = raw.year
-                ?: categoryYears.firstNotNullOfOrNull { parseYear(it) }
-
-            val cleanMovie = FilmDetail(
-                slug = raw.slug,
-                name = raw.name,
-                originalName = raw.originalName,
-                thumbUrl = raw.thumbUrlWebp ?: raw.thumbUrl,
-                posterUrl = raw.posterUrlWebp ?: raw.posterUrl,
-                description = raw.description,
-                year = resolvedYear,
-                time = raw.time,
-                quality = raw.quality,
-                totalEpisodes = raw.totalEpisodes,
-                currentEpisode = raw.currentEpisode,
-                genres = genres,
-                countries = countries,
-                formats = formats,
-                casts = raw.casts,
-                director = raw.director,
-                episodes = raw.episodes,
-            )
-
-            val externalRefs = SourceExternalRefs(
-                tmdbId = raw.tmdb?.id?.takeIf { it > 0 },
-                tmdbType = raw.tmdb?.type?.trim()?.lowercase(Locale.ROOT),
-                tmdbSeason = raw.tmdb?.season?.takeIf { it > 0 },
-                imdbId = raw.imdb?.id?.trim()?.takeIf { isValidImdbIdFast(it) },
-            )
-
-            NguonCParsedDetailBundle(
-                detailResponse = FilmDetailResponse(
-                    status = env.status,
-                    message = env.message,
-                    movie = cleanMovie,
-                ),
-                externalRefs = externalRefs,
-            )
+            val env = mapper.readValue<RawNguonCDetailEnvelope>(inputStream)
+            mapRawNguonCDetailEnvelope(env)
         } catch (e: Exception) {
             logError(e)
             null
         }
+    }
+
+    fun parseDetailBundle(json: String?): NguonCParsedDetailBundle? {
+        if (json.isNullOrBlank()) return null
+        return try {
+            val env = mapper.readValue<RawNguonCDetailEnvelope>(json)
+            mapRawNguonCDetailEnvelope(env)
+        } catch (e: Exception) {
+            logError(e)
+            null
+        }
+    }
+
+    private fun mapRawNguonCDetailEnvelope(env: RawNguonCDetailEnvelope): NguonCParsedDetailBundle? {
+        val raw = env.movie ?: return null
+        if (env.status.equals("error", ignoreCase = true)) return null
+
+        val categories = extractCategories(raw.category)
+        var formats: List<String> = emptyList()
+        var genres: List<String> = emptyList()
+        var countries: List<String> = emptyList()
+        var categoryYears: List<String> = emptyList()
+        for ((key, values) in categories) {
+            when (foldVietnameseAscii(key)) {
+                "dinh dang" -> if (formats.isEmpty()) formats = values
+                "the loai" -> if (genres.isEmpty()) genres = values
+                "quoc gia" -> if (countries.isEmpty()) countries = values
+                "nam" -> if (categoryYears.isEmpty()) categoryYears = values
+            }
+        }
+
+        val resolvedYear: Any? = raw.year
+            ?: categoryYears.firstNotNullOfOrNull { parseYear(it) }
+
+        val cleanMovie = FilmDetail(
+            slug = raw.slug,
+            name = raw.name,
+            originalName = raw.originalName,
+            thumbUrl = raw.thumbUrlWebp ?: raw.thumbUrl,
+            posterUrl = raw.posterUrlWebp ?: raw.posterUrl,
+            description = raw.description,
+            year = resolvedYear,
+            time = raw.time,
+            quality = raw.quality,
+            totalEpisodes = raw.totalEpisodes,
+            currentEpisode = raw.currentEpisode,
+            genres = genres,
+            countries = countries,
+            formats = formats,
+            casts = raw.casts,
+            director = raw.director,
+            episodes = raw.episodes,
+        )
+
+        val externalRefs = SourceExternalRefs(
+            tmdbId = raw.tmdb?.id?.takeIf { it > 0 },
+            tmdbType = raw.tmdb?.type?.trim()?.lowercase(Locale.ROOT),
+            tmdbSeason = raw.tmdb?.season?.takeIf { it > 0 },
+            imdbId = raw.imdb?.id?.trim()?.takeIf { isValidImdbIdFast(it) },
+        )
+
+        return NguonCParsedDetailBundle(
+            detailResponse = FilmDetailResponse(
+                status = env.status,
+                message = env.message,
+                movie = cleanMovie,
+            ),
+            externalRefs = externalRefs,
+        )
     }
 
     fun parseDetailResponse(json: String?): FilmDetailResponse? {
@@ -3004,6 +3018,8 @@ object NguonCParser {
         trailerUrl: String? = null,
         fallbackScoreOutOf10: Double? = null,
         extraActors: List<ActorData>? = null,
+        cleanActorNames: List<String>? = null,
+        cleanDirectorNames: List<String>? = null,
     ): LoadResponse? {
         val slug = detail.slug?.trim()?.takeIf { it.isNotBlank() } ?: return null
         val title = formatDetailTitle(detail.name, detail.originalName) ?: return null
@@ -3038,6 +3054,8 @@ object NguonCParser {
             extraActors = extraActors,
             castsCsv = detail.casts,
             directorCsv = detail.director,
+            cleanActorNames = cleanActorNames,
+            cleanDirectorNames = cleanDirectorNames,
         )
         val resolvedScore = externalMeta?.scoreOutOf10?.takeIf { it in 0.1..10.0 }
             ?: fallbackScoreOutOf10?.takeIf { it in 0.1..10.0 }
@@ -3250,12 +3268,17 @@ object NguonCParser {
         extraActors: List<ActorData>? = null,
         castsCsv: String? = null,
         directorCsv: String? = null,
+        cleanActorNames: List<String>? = null,
+        cleanDirectorNames: List<String>? = null,
     ): List<ActorData> {
         val maxActors = NguonCApi.MAX_CAST_MEMBERS
-        val directors = splitPeople(directorCsv)
         if (externalActors.isNotEmpty()) {
-            if (directors.isEmpty() || externalActors.size >= maxActors) {
-                return if (externalActors.size <= maxActors) externalActors else externalActors.take(maxActors)
+            if (externalActors.size >= maxActors) {
+                return if (externalActors.size == maxActors) externalActors else externalActors.take(maxActors)
+            }
+            val directors = cleanDirectorNames ?: splitPeople(directorCsv)
+            if (directors.isEmpty()) {
+                return externalActors
             }
             val seen = HashSet<String>(externalActors.size * 2 + directors.size)
             for (a in externalActors) {
@@ -3276,50 +3299,37 @@ object NguonCParser {
             return if (extraActors.size <= maxActors) extraActors else extraActors.take(maxActors)
         }
 
+        if (!cleanActorNames.isNullOrEmpty() || !cleanDirectorNames.isNullOrEmpty()) {
+            return buildActorDataFromCleanNames(
+                cleanActors = cleanActorNames.orEmpty(),
+                cleanDirectors = cleanDirectorNames.orEmpty(),
+            )
+        }
+
+        val directors = splitPeople(directorCsv)
         val casts = splitPeople(castsCsv)
         if (directors.isEmpty() && casts.isEmpty()) return emptyList()
-        val list = ArrayList<ActorData>(minOf(maxActors, directors.size + casts.size))
-        val seen = HashSet<String>((directors.size + casts.size) * 2)
-        for (d in directors) {
-            if (list.size >= maxActors) break
-            if (seen.add("dir:${d.lowercase(Locale.ROOT)}")) {
-                list.add(ActorData(actor = Actor(d), roleString = "Đạo diễn"))
-            }
-        }
-        for (name in casts) {
-            if (list.size >= maxActors) break
-            if (seen.add("act:${name.lowercase(Locale.ROOT)}")) {
-                list.add(ActorData(actor = Actor(name)))
-            }
-        }
-        return list
+        return buildActorDataFromCleanNames(casts, directors)
     }
 
-    internal fun buildActorDataFromNames(
-        actors: List<String>,
-        directors: List<String>,
+    /**
+     * Converts already-cleaned & deduplicated actor/director name lists directly to [ActorData]
+     * in a single bounded pass (`<= MAX_CAST_MEMBERS`) with zero CSV splitting.
+     */
+    internal fun buildActorDataFromCleanNames(
+        cleanActors: List<String>,
+        cleanDirectors: List<String>,
     ): List<ActorData> {
-        if (actors.isEmpty() && directors.isEmpty()) return emptyList()
+        if (cleanActors.isEmpty() && cleanDirectors.isEmpty()) return emptyList()
         val maxActors = NguonCApi.MAX_CAST_MEMBERS
-        val out = ArrayList<ActorData>(minOf(maxActors, directors.size + actors.size))
-        val seen = HashSet<String>((directors.size + actors.size) * 2)
-        for (entry in directors) {
+        val out = ArrayList<ActorData>(minOf(maxActors, cleanDirectors.size + cleanActors.size))
+        for (d in cleanDirectors) {
             if (out.size >= maxActors) break
-            for (clean in splitPeople(entry)) {
-                if (out.size >= maxActors) break
-                if (seen.add("dir:${clean.lowercase(Locale.ROOT)}")) {
-                    out.add(ActorData(actor = Actor(clean), roleString = "Đạo diễn"))
-                }
-            }
+            out.add(ActorData(actor = Actor(d), roleString = "Đạo diễn"))
         }
-        for (entry in actors) {
+        for (a in cleanActors) {
             if (out.size >= maxActors) break
-            for (clean in splitPeople(entry)) {
-                if (out.size >= maxActors) break
-                if (seen.add("act:${clean.lowercase(Locale.ROOT)}")) {
-                    out.add(ActorData(actor = Actor(clean)))
-                }
-            }
+            out.add(ActorData(actor = Actor(a)))
         }
         return out
     }

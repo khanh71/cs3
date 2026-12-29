@@ -309,6 +309,7 @@ class VSMOVStreamResolver(
                 ),
                 subtitleCallback = subtitleCallback,
                 callback = callback,
+                isCasting = isCasting,
             )
         }
 
@@ -327,11 +328,19 @@ class VSMOVStreamResolver(
         }
         if (extractedByBuiltIn) return true
 
-        // 2e. Generic HTML inspection fallback in case VSMOV deploys a new mirror domain serving broadcast-player
-        val genericResolved = resolveVsmovEmbed(embedUrl, movieSlug)
-        if (genericResolved != null) {
-            emitVerifiedStream(linkLabel, serverQuality, genericResolved, isCasting, subtitleCallback, callback)
-            return true
+        // 2e. Generic HTML inspection fallback ONLY for unknown domains (never re-fetch known third-party hosts
+        //     after `loadExtractor` already tried and failed), using a short 5s single-attempt probe timeout.
+        if (!isKnownThirdPartyEmbedHost(embedUrl)) {
+            val genericResolved = resolveVsmovEmbed(
+                embedUrl = embedUrl,
+                movieSlug = movieSlug,
+                timeoutSec = FALLBACK_MIRROR_TIMEOUT_SECONDS,
+                maxAttempts = 1,
+            )
+            if (genericResolved != null) {
+                emitVerifiedStream(linkLabel, serverQuality, genericResolved, isCasting, subtitleCallback, callback)
+                return true
+            }
         }
 
         return false
@@ -396,7 +405,12 @@ class VSMOVStreamResolver(
      * Resolves a VSMOV embed page into a verified playable HLS/MP4 stream and external subtitle tracks.
      * Coalesces concurrent identical in-flight requests without caching expiring signed tokens across sessions.
      */
-    suspend fun resolveVsmovEmbed(embedUrl: String, movieSlug: String = ""): ResolvedVsmovStream? {
+    suspend fun resolveVsmovEmbed(
+        embedUrl: String,
+        movieSlug: String = "",
+        timeoutSec: Long = RESOLVE_TIMEOUT_SECONDS,
+        maxAttempts: Int = MAX_ATTEMPTS,
+    ): ResolvedVsmovStream? {
         val cleanEmbedUrl = normalizeHttpCandidate(embedUrl) ?: return null
         val key = "$cleanEmbedUrl|$movieSlug"
         val deferred = synchronized(inFlightLock) {
@@ -404,7 +418,7 @@ class VSMOVStreamResolver(
                 lateinit var created: Deferred<ResolvedVsmovStream?>
                 created = ensureResolveScope().async {
                     try {
-                        resolveVsmovEmbedInternal(cleanEmbedUrl, movieSlug)
+                        resolveVsmovEmbedInternal(cleanEmbedUrl, movieSlug, timeoutSec, maxAttempts)
                     } finally {
                         synchronized(inFlightLock) {
                             inFlightEmbeds.remove(key, created)
@@ -418,7 +432,12 @@ class VSMOVStreamResolver(
         return deferred.await()
     }
 
-    private suspend fun resolveVsmovEmbedInternal(embedUrl: String, movieSlug: String): ResolvedVsmovStream? {
+    private suspend fun resolveVsmovEmbedInternal(
+        embedUrl: String,
+        movieSlug: String,
+        timeoutSec: Long = RESOLVE_TIMEOUT_SECONDS,
+        maxAttempts: Int = MAX_ATTEMPTS,
+    ): ResolvedVsmovStream? {
         val initialOrigin = NguonCResolver.extractOrigin(embedUrl) ?: return null
         val movieReferrer = if (movieSlug.isNotBlank()) "$siteUrl/phim/$movieSlug" else "$siteUrl/"
 
@@ -430,6 +449,8 @@ class VSMOVStreamResolver(
                 "Accept-Language" to "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
                 "Referer" to movieReferrer,
             ),
+            timeoutSec = timeoutSec,
+            maxAttempts = maxAttempts,
         ) ?: return null
 
         if (htmlResp.code != 200 || htmlResp.body.isBlank()) return null
@@ -523,17 +544,19 @@ class VSMOVStreamResolver(
     private suspend fun fetchWithSingleRetry(
         url: String,
         headers: Map<String, String>,
+        timeoutSec: Long = RESOLVE_TIMEOUT_SECONDS,
+        maxAttempts: Int = MAX_ATTEMPTS,
     ): TransportResponse? {
         var attempt = 0
-        while (attempt < MAX_ATTEMPTS) {
+        while (attempt < maxAttempts) {
             attempt++
             try {
-                val resp = httpGet(url, headers, RESOLVE_TIMEOUT_SECONDS)
+                val resp = httpGet(url, headers, timeoutSec)
                 when (resp.code) {
                     200 -> return resp
                     400, 401, 403, 404, 410, 422, 429 -> return null
                     500, 502, 503, 504 -> {
-                        if (attempt < MAX_ATTEMPTS) {
+                        if (attempt < maxAttempts) {
                             delay(RETRY_DELAY_MS)
                         }
                     }
@@ -542,7 +565,7 @@ class VSMOVStreamResolver(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: IOException) {
-                if (attempt < MAX_ATTEMPTS) {
+                if (attempt < maxAttempts) {
                     delay(RETRY_DELAY_MS)
                 }
             } catch (e: Exception) {
@@ -577,6 +600,7 @@ class VSMOVStreamResolver(
 
     companion object {
         private const val RESOLVE_TIMEOUT_SECONDS = 15L
+        private const val FALLBACK_MIRROR_TIMEOUT_SECONDS = 5L
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 350L
 
@@ -593,6 +617,41 @@ class VSMOVStreamResolver(
         private val STREAM_RESOLUTION_REGEX = Regex("""RESOLUTION=\s*(\d+)\s*x\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val ISO_3_PREFIX_REGEX = Regex("""^([a-z]{3})\b""")
         private val ISO_2_PREFIX_REGEX = Regex("""^([a-z]{2})\b""")
+        private val AUTO_GENERATED_SUB_NAME_REGEX = Regex("""^[a-z]{2,3}\s+\d{10,}.*$""", RegexOption.IGNORE_CASE)
+
+        private val KNOWN_THIRD_PARTY_EMBED_MARKERS = arrayOf(
+            "ok.ru",
+            "odnoklassniki.ru",
+            "dood",
+            "ds2play",
+            "filemoon",
+            "streamtape",
+            "voe.sx",
+            "mixdrop",
+            "uqload",
+            "vidhide",
+            "luluvdo",
+            "lulustream",
+            "abyss.to",
+            "hydrax",
+            "streamwish",
+            "wishembed",
+            "vidmoly",
+            "mp4upload",
+            "youtube.com",
+            "youtu.be",
+            "dailymotion.com",
+            "vimeo.com",
+            "facebook.com",
+            "drive.google.com",
+        )
+
+        private fun isKnownThirdPartyEmbedHost(url: String): Boolean {
+            val host = url.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
+                ?: runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull()
+                ?: return false
+            return KNOWN_THIRD_PARTY_EMBED_MARKERS.any { marker -> host.contains(marker) }
+        }
 
         private data class LanguageSpec(val displayName: String, val priority: Int)
 
@@ -758,18 +817,19 @@ class VSMOVStreamResolver(
                 null
             }
 
-            val explicitVideoSrc = WINDOW_VIDEO_SRC_REGEX.find(html)?.groupValues?.getOrNull(1)
-                ?.let { resolveRelativeOrAbsoluteUrl(it, resolvedBaseOrigin, embedUrl) }
-            val inlineM3u8 = INLINE_M3U8_REGEX.find(html)?.value
-                ?.let { normalizeHttpCandidate(it.replace("\\/", "/")) }
-
             val primaryStreamUrl = when {
                 enableSigned && !resolvedSignedMaster.isNullOrBlank() -> resolvedSignedMaster
                 !basicMasterUrl.isNullOrBlank() -> basicMasterUrl
                 !resolvedSignedMaster.isNullOrBlank() -> resolvedSignedMaster
-                !explicitVideoSrc.isNullOrBlank() -> explicitVideoSrc
-                !inlineM3u8.isNullOrBlank() -> inlineM3u8
-                else -> null
+                else -> {
+                    // Only scan fallback window.videoSrc / inline .m3u8 regexes when both signed & basic master URLs are empty
+                    WINDOW_VIDEO_SRC_REGEX.find(html)?.groupValues?.getOrNull(1)
+                        ?.let { resolveRelativeOrAbsoluteUrl(it, resolvedBaseOrigin, embedUrl) }
+                        ?.takeIf { it.isNotBlank() }
+                        ?: INLINE_M3U8_REGEX.find(html)?.value
+                            ?.let { normalizeHttpCandidate(it.replace("\\/", "/")) }
+                            ?.takeIf { it.isNotBlank() }
+                }
             } ?: return null
 
             val rawSubtitlesJson = extractBalancedJsonArray(html, SUBTITLES_KEY_REGEX)
@@ -918,7 +978,7 @@ class VSMOVStreamResolver(
                     LanguageSpec("Tiếng Thái", 10)
                 else -> {
                     val cleanCustom = name?.trim()?.takeIf {
-                        it.isNotEmpty() && !it.matches(Regex("""^[a-z]{2,3}\s+\d{10,}.*$""", RegexOption.IGNORE_CASE))
+                        it.isNotEmpty() && !AUTO_GENERATED_SUB_NAME_REGEX.matches(it)
                     } ?: rawCode.takeIf { it.isNotEmpty() }?.uppercase(Locale.ROOT) ?: "Phụ đề"
                     LanguageSpec(cleanCustom, 50)
                 }
@@ -972,9 +1032,46 @@ class VSMOVStreamResolver(
         }
 
         internal fun formatVsmovServerLabel(rawServerName: String): String {
-            val collapsed = rawServerName.replace(Regex("""\s+"""), " ").trim()
+            val collapsed = collapseWhitespaceFast(rawServerName)
             if (collapsed.equals("4K", ignoreCase = true)) return "4K"
             return NguonCParser.normalizeServerDisplayName(collapsed)
+        }
+
+        private fun collapseWhitespaceFast(s: String): String {
+            val len = s.length
+            var start = 0
+            while (start < len && s[start].isWhitespace()) start++
+            var end = len
+            while (end > start && s[end - 1].isWhitespace()) end--
+            if (start >= end) return ""
+            var needsCollapse = false
+            var prevWs = false
+            for (i in start until end) {
+                val ws = s[i].isWhitespace()
+                if (ws) {
+                    if (s[i] != ' ' || prevWs) {
+                        needsCollapse = true
+                        break
+                    }
+                    prevWs = true
+                } else {
+                    prevWs = false
+                }
+            }
+            if (!needsCollapse) return if (start == 0 && end == len) s else s.substring(start, end)
+            val sb = StringBuilder(end - start)
+            prevWs = false
+            for (i in start until end) {
+                val c = s[i]
+                if (c.isWhitespace()) {
+                    if (!prevWs) sb.append(' ')
+                    prevWs = true
+                } else {
+                    sb.append(c)
+                    prevWs = false
+                }
+            }
+            return sb.toString()
         }
     }
 }

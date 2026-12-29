@@ -1,6 +1,6 @@
 {
     "name": "Lotus Stream",
-    "description": "Kho nguồn phim Việt cho Cloudstream: gọn, nhanh, đầy đủ Vietsub và Thuyết minh.",
+    "description": "Kho nguồn phim Việt cho Cloudstream",
     "iconUrl": "https://raw.githubusercontent.com/khanh71/cs3/main/logo.png",
     "manifestVersion": 1,
     "pluginLists": [

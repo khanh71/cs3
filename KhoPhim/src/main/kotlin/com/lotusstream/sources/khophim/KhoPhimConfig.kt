@@ -10,6 +10,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
@@ -20,13 +21,12 @@ import java.nio.charset.StandardCharsets
 /**
  * Secure configuration and Bearer token resolver for KhoPhim Publisher API.
  *
- * Resolution precedence (zero secret/sample tokens hardcoded in source code or Git):
- * 1. Explicit constructor override (for isolated unit tests or custom programmatic wiring).
- * 2. User-configured API key saved in Android `SharedPreferences` via Cloudstream Plugin Settings UI.
- * 3. Build-time / environment configuration (`BuildConfig.KHOPHIM_DEFAULT_API_KEY`, `khophim.api.key`
- *    in gitignored `local.properties`, `-PkhophimApiKey`, `KHOPHIM_API_KEY`, or `PUBLISHER_API_KEY`).
- * 4. Runtime discovery of the official public publishable key (`pk_live_*`) published on
- *    `https://khophim.top/tai-lieu-api`, cached in memory with TTL and automatically refreshed once on HTTP 401.
+ * Performance & Main-Thread guarantees:
+ * - Zero synchronous `SharedPreferences` disk reads on Android's Main Thread during `Plugin.load()`:
+ *   persisted preferences and auto-discovered keys are hydrated lazily on `Dispatchers.IO` and cached
+ *   in `@Volatile` memory fields (updated immediately whenever the user saves/resets Settings).
+ * - Process environment variables (`System.getenv`) are read once and cached in memory to avoid
+ *   per-request JNI overhead.
  */
 object KhoPhimConfig {
 
@@ -42,11 +42,29 @@ object KhoPhimConfig {
     private const val PREF_KEY_DISCOVERED_PUBLIC_TS = "discovered_public_api_key_ts"
     private const val DISCOVERED_KEY_TTL_MS = 30 * 60 * 1000L
     private const val PERSISTED_DISCOVERED_KEY_TTL_MS = 12 * 60 * 60 * 1000L
+    private const val UNINITIALIZED_SENTINEL = "\u0000__UNINIT__"
 
     private val PUBLIC_KEY_REGEX = Regex("""\b(pk_live_[A-Za-z0-9_-]{20,128})\b""")
     private val BEARER_REDACT_REGEX = Regex("""(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*""")
     private val KEY_TOKEN_REDACT_REGEX = Regex("""\b(?:pk|sk)_(?:live|test)_[A-Za-z0-9_-]+""")
     private val QUERY_SECRET_REDACT_REGEX = Regex("""(?i)((?:embed_token|sig|token|api_key)=)[^&\s"']+""")
+
+    private val buildDefaultApiKey: String? =
+        BuildConfig.KHOPHIM_DEFAULT_API_KEY.trim().takeIf { it.isNotEmpty() }?.let(::stripBearerPrefix)
+    private val buildDefaultApiBase: String? =
+        BuildConfig.KHOPHIM_DEFAULT_API_BASE.trim().trimEnd('/').takeIf { it.isNotEmpty() }
+
+    // Cached once per process to avoid JNI System.getenv lookups on every API request
+    private val cachedEnvApiKey: String? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        System.getenv("KHOPHIM_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }?.let(::stripBearerPrefix)
+            ?: System.getenv("PUBLISHER_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }?.let(::stripBearerPrefix)
+    }
+
+    @Volatile
+    private var cachedSysPropRaw: String? = UNINITIALIZED_SENTINEL
+
+    @Volatile
+    private var cachedSysPropCleaned: String? = null
 
     data class ResolvedCredentials(
         val token: String,
@@ -61,6 +79,17 @@ object KhoPhimConfig {
     @Volatile
     private var appContextRef: WeakReference<Context>? = null
 
+    private val prefsCacheLock = Any()
+
+    @Volatile
+    private var prefsHydrated: Boolean = false
+
+    @Volatile
+    private var cachedUserApiKey: String? = UNINITIALIZED_SENTINEL
+
+    @Volatile
+    private var cachedUserApiBaseUrl: String? = UNINITIALIZED_SENTINEL
+
     private val discoveryLock = Any()
 
     @Volatile
@@ -72,45 +101,83 @@ object KhoPhimConfig {
     @Volatile
     private var discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /**
+     * Binds application context on Main Thread without performing synchronous disk I/O;
+     * schedules `SharedPreferences` hydration asynchronously on `Dispatchers.IO`.
+     */
     fun bindContext(context: Context) {
         val appCtx = context.applicationContext ?: context
         appContextRef = WeakReference(appCtx)
         FastHttpClient.bindApplicationContext(appCtx)
-        hydratePersistedDiscoveredKey(appCtx)
+        if (!prefsHydrated) {
+            ensureDiscoveryScope().launch {
+                ensurePrefsHydrated(appCtx)
+            }
+        }
+    }
+
+    fun shutdown() {
+        synchronized(discoveryLock) {
+            inFlightDiscovery?.cancel()
+            inFlightDiscovery = null
+            discoveryScope.cancel()
+        }
+        appContextRef = null
+        prefsHydrated = false
+        cachedUserApiKey = UNINITIALIZED_SENTINEL
+        cachedUserApiBaseUrl = UNINITIALIZED_SENTINEL
     }
 
     /**
-     * Asynchronously pre-warms the public publishable key in the background during plugin load
-     * so cold-start Home Page rendering never stalls waiting on `khophim.top/tai-lieu-api`.
+     * Asynchronously hydrates `SharedPreferences` and pre-warms the public publishable key in the background
+     * during plugin load so cold-start Home Page rendering never stalls waiting on disk or `khophim.top/tai-lieu-api`.
      */
     fun prewarmCredentialsAsync() {
-        if (resolveStaticApiKey(null) != null) return
-        val now = System.currentTimeMillis()
-        val cur = cachedDiscoveredKey
-        if (cur != null && now < cur.expiresAtMs) return
         ensureDiscoveryScope().launch {
+            ensurePrefsHydrated(appContextRef?.get())
+            if (resolveStaticApiKey(null) != null) return@launch
+            val now = System.currentTimeMillis()
+            val cur = cachedDiscoveredKey
+            if (cur != null && now < cur.expiresAtMs) return@launch
             runCatching { discoverPublicPublishableKey(DEFAULT_DOCS_URL, forceRefresh = false, httpFetcher = null) }
         }
     }
 
-    private fun hydratePersistedDiscoveredKey(context: Context) {
-        if (cachedDiscoveredKey != null) return
-        runCatching {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val savedKey = prefs.getString(PREF_KEY_DISCOVERED_PUBLIC_TOKEN, null)?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return
-            val savedAt = prefs.getLong(PREF_KEY_DISCOVERED_PUBLIC_TS, 0L)
-            val now = System.currentTimeMillis()
-            if (savedAt > 0L && (now - savedAt) in 0 until PERSISTED_DISCOVERED_KEY_TTL_MS) {
-                synchronized(discoveryLock) {
-                    if (cachedDiscoveredKey == null) {
-                        cachedDiscoveredKey = DiscoveredKeyEntry(
-                            token = savedKey,
-                            expiresAtMs = savedAt + PERSISTED_DISCOVERED_KEY_TTL_MS,
-                        )
+    private fun ensurePrefsHydrated(context: Context? = appContextRef?.get()) {
+        if (prefsHydrated) return
+        val ctx = context ?: return
+        synchronized(prefsCacheLock) {
+            if (prefsHydrated) return
+            runCatching {
+                val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                if (cachedUserApiKey === UNINITIALIZED_SENTINEL) {
+                    cachedUserApiKey = prefs.getString(PREF_KEY_API_TOKEN, null)
+                        ?.let(::stripBearerPrefix)
+                        ?.takeIf { it.isNotEmpty() }
+                }
+                if (cachedUserApiBaseUrl === UNINITIALIZED_SENTINEL) {
+                    cachedUserApiBaseUrl = prefs.getString(PREF_KEY_API_BASE, null)
+                        ?.trim()
+                        ?.trimEnd('/')
+                        ?.takeIf { it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true) }
+                }
+                if (cachedDiscoveredKey == null) {
+                    val savedKey = prefs.getString(PREF_KEY_DISCOVERED_PUBLIC_TOKEN, null)?.trim()?.takeIf { it.isNotEmpty() }
+                    val savedAt = prefs.getLong(PREF_KEY_DISCOVERED_PUBLIC_TS, 0L)
+                    val now = System.currentTimeMillis()
+                    if (savedKey != null && savedAt > 0L && (now - savedAt) in 0 until PERSISTED_DISCOVERED_KEY_TTL_MS) {
+                        synchronized(discoveryLock) {
+                            if (cachedDiscoveredKey == null) {
+                                cachedDiscoveredKey = DiscoveredKeyEntry(
+                                    token = savedKey,
+                                    expiresAtMs = savedAt + PERSISTED_DISCOVERED_KEY_TTL_MS,
+                                )
+                            }
+                        }
                     }
                 }
             }
+            prefsHydrated = true
         }
     }
 
@@ -127,52 +194,47 @@ object KhoPhimConfig {
     }
 
     fun getUserConfiguredApiKey(context: Context? = appContextRef?.get()): String? {
+        val fast = cachedUserApiKey
+        if (fast !== UNINITIALIZED_SENTINEL) return fast
         val ctx = context ?: return null
-        return runCatching {
-            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(PREF_KEY_API_TOKEN, null)
-                ?.trim()
-                ?.removePrefix("Bearer ")
-                ?.removePrefix("bearer ")
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-        }.getOrNull()
+        ensurePrefsHydrated(ctx)
+        return cachedUserApiKey.takeIf { it !== UNINITIALIZED_SENTINEL }
     }
 
     fun setUserConfiguredApiKey(context: Context, apiKey: String?) {
-        val cleaned = apiKey?.trim()
-            ?.removePrefix("Bearer ")
-            ?.removePrefix("bearer ")
-            ?.trim()
-            .orEmpty()
+        val cleaned = apiKey?.let(::stripBearerPrefix)?.takeIf { it.isNotEmpty() }
+        synchronized(prefsCacheLock) {
+            cachedUserApiKey = cleaned
+        }
         runCatching {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .apply {
-                    if (cleaned.isEmpty()) remove(PREF_KEY_API_TOKEN) else putString(PREF_KEY_API_TOKEN, cleaned)
+                    if (cleaned == null) remove(PREF_KEY_API_TOKEN) else putString(PREF_KEY_API_TOKEN, cleaned)
                 }
                 .apply()
         }
     }
 
     fun getUserConfiguredApiBaseUrl(context: Context? = appContextRef?.get()): String? {
+        val fast = cachedUserApiBaseUrl
+        if (fast !== UNINITIALIZED_SENTINEL) return fast
         val ctx = context ?: return null
-        return runCatching {
-            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(PREF_KEY_API_BASE, null)
-                ?.trim()
-                ?.trimEnd('/')
-                ?.takeIf { it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true) }
-        }.getOrNull()
+        ensurePrefsHydrated(ctx)
+        return cachedUserApiBaseUrl.takeIf { it !== UNINITIALIZED_SENTINEL }
     }
 
     fun setUserConfiguredApiBaseUrl(context: Context, baseUrl: String?) {
-        val cleaned = baseUrl?.trim()?.trimEnd('/').orEmpty()
+        val cleaned = baseUrl?.trim()?.trimEnd('/')
+            ?.takeIf { it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true) }
+        synchronized(prefsCacheLock) {
+            cachedUserApiBaseUrl = cleaned
+        }
         runCatching {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .apply {
-                    if (cleaned.isEmpty()) remove(PREF_KEY_API_BASE) else putString(PREF_KEY_API_BASE, cleaned)
+                    if (cleaned == null) remove(PREF_KEY_API_BASE) else putString(PREF_KEY_API_BASE, cleaned)
                 }
                 .apply()
         }
@@ -181,17 +243,25 @@ object KhoPhimConfig {
     fun resolveEffectiveApiBaseUrl(explicitBaseUrl: String? = null): String {
         explicitBaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }?.let { return it }
         getUserConfiguredApiBaseUrl()?.let { return it }
-        BuildConfig.KHOPHIM_DEFAULT_API_BASE.trim().trimEnd('/').takeIf { it.isNotEmpty() }?.let { return it }
+        buildDefaultApiBase?.let { return it }
         return DEFAULT_API_BASE_URL
+    }
+
+    private fun resolveSystemPropertyApiKey(): String? {
+        val prop = System.getProperty("khophim.api.key")
+        if (prop === cachedSysPropRaw) return cachedSysPropCleaned
+        val cleaned = prop?.trim()?.takeIf { it.isNotEmpty() }?.let(::stripBearerPrefix)
+        cachedSysPropCleaned = cleaned
+        cachedSysPropRaw = prop
+        return cleaned
     }
 
     fun resolveStaticApiKey(explicitApiKey: String? = null): String? {
         explicitApiKey?.trim()?.takeIf { it.isNotEmpty() }?.let { return stripBearerPrefix(it) }
         getUserConfiguredApiKey()?.let { return it }
-        BuildConfig.KHOPHIM_DEFAULT_API_KEY.trim().takeIf { it.isNotEmpty() }?.let { return stripBearerPrefix(it) }
-        System.getProperty("khophim.api.key")?.trim()?.takeIf { it.isNotEmpty() }?.let { return stripBearerPrefix(it) }
-        System.getenv("KHOPHIM_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }?.let { return stripBearerPrefix(it) }
-        System.getenv("PUBLISHER_API_KEY")?.trim()?.takeIf { it.isNotEmpty() }?.let { return stripBearerPrefix(it) }
+        buildDefaultApiKey?.let { return it }
+        resolveSystemPropertyApiKey()?.let { return it }
+        cachedEnvApiKey?.let { return it }
         return null
     }
 
@@ -202,9 +272,9 @@ object KhoPhimConfig {
         explicitApiKey: String? = null,
         docsUrl: String = DEFAULT_DOCS_URL,
         forceRefreshDiscovery: Boolean = false,
+        failedToken: String? = null,
         httpFetcher: (suspend (url: String, headers: Map<String, String>, timeoutSec: Long) -> NguonCApi.HttpResult)? = null,
     ): ResolvedCredentials? {
-        // If explicitApiKey was explicitly passed (even if non-empty custom value), honor it directly without fallback
         if (explicitApiKey != null) {
             val cleaned = stripBearerPrefix(explicitApiKey)
             return if (cleaned.isNotEmpty()) {
@@ -214,6 +284,7 @@ object KhoPhimConfig {
             }
         }
 
+        ensurePrefsHydrated()
         resolveStaticApiKey(null)?.let { configured ->
             return ResolvedCredentials(token = configured, isAutoDiscoveredPublicKey = false)
         }
@@ -221,37 +292,44 @@ object KhoPhimConfig {
         val discovered = discoverPublicPublishableKey(
             docsUrl = docsUrl,
             forceRefresh = forceRefreshDiscovery,
+            failedToken = failedToken,
             httpFetcher = httpFetcher,
         ) ?: return null
 
         return ResolvedCredentials(token = discovered, isAutoDiscoveredPublicKey = true)
     }
 
-    fun invalidateDiscoveredPublicKey() {
+    fun invalidateDiscoveredPublicKey(failedToken: String? = null) {
+        var shouldClearPrefs = false
         synchronized(discoveryLock) {
-            cachedDiscoveredKey = null
+            val cur = cachedDiscoveredKey
+            if (failedToken == null || (cur != null && cur.token == failedToken)) {
+                cachedDiscoveredKey = null
+                shouldClearPrefs = true
+            }
         }
-        val ctx = appContextRef?.get()
-        if (ctx != null) {
-            runCatching {
-                ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit()
-                    .remove(PREF_KEY_DISCOVERED_PUBLIC_TOKEN)
-                    .remove(PREF_KEY_DISCOVERED_PUBLIC_TS)
-                    .apply()
+        if (shouldClearPrefs) {
+            val ctx = appContextRef?.get()
+            if (ctx != null) {
+                runCatching {
+                    ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .remove(PREF_KEY_DISCOVERED_PUBLIC_TOKEN)
+                        .remove(PREF_KEY_DISCOVERED_PUBLIC_TS)
+                        .apply()
+                }
             }
         }
     }
 
     internal fun extractPublicPublishableKeyFromHtml(htmlOrJs: String?): String? {
-        if (htmlOrJs.isNullOrBlank()) return null
+        if (htmlOrJs.isNullOrBlank() || !htmlOrJs.contains("pk_live_")) return null
         return PUBLIC_KEY_REGEX.find(htmlOrJs)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     /**
-     * Streams HTML/JS in small 4 KB chunks with a 144-byte sliding overlap tail and terminates
-     * immediately as soon as a complete `pk_live_*` token (followed by its delimiter or EOF) is found,
-     * avoiding downloading/materializing the full ~102 KB `khophim.top/tai-lieu-api` HTML document.
+     * Streams HTML/JS in small 4 KB chunks with a 144-byte sliding overlap tail and fast
+     * `window.contains("pk_live_")` pre-filtering before invoking [PUBLIC_KEY_REGEX].
      */
     internal fun extractPublicPublishableKeyFromStream(
         inputStream: InputStream,
@@ -262,7 +340,7 @@ object KhoPhimConfig {
         var carry = ""
         var totalRead = 0
         val maxScanBytes = 512 * 1024
-        val overlapTailLen = 144 // "pk_live_" (8) + max 128 token chars + margin
+        val overlapTailLen = 144
 
         while (totalRead < maxScanBytes) {
             val n = inputStream.read(buf)
@@ -271,18 +349,15 @@ object KhoPhimConfig {
 
             val chunkStr = if (n > 0) {
                 totalRead += n
-                // pk_live_[A-Za-z0-9_-]{20,128} is pure 7-bit ASCII; ISO_8859_1 avoids multi-byte split state
                 String(buf, 0, n, StandardCharsets.ISO_8859_1)
             } else {
                 ""
             }
 
             val window = if (carry.isEmpty()) chunkStr else carry + chunkStr
-            if (window.isNotEmpty()) {
+            if (window.contains("pk_live_")) {
                 val match = PUBLIC_KEY_REGEX.find(window)
                 if (match != null) {
-                    // Only return immediately if we already saw the non-token delimiter after the match (or reached EOF),
-                    // preventing premature truncation when a key straddles a 4 KB chunk boundary.
                     if (eof || match.range.last < window.length - 1) {
                         return match.groupValues[1].trim().takeIf { it.isNotEmpty() }
                     }
@@ -329,6 +404,7 @@ object KhoPhimConfig {
     private suspend fun discoverPublicPublishableKey(
         docsUrl: String,
         forceRefresh: Boolean,
+        failedToken: String? = null,
         httpFetcher: (suspend (url: String, headers: Map<String, String>, timeoutSec: Long) -> NguonCApi.HttpResult)?,
     ): String? {
         val now = System.currentTimeMillis()
@@ -336,23 +412,30 @@ object KhoPhimConfig {
             cachedDiscoveredKey?.let { entry ->
                 if (now < entry.expiresAtMs) return entry.token
             }
+        } else if (failedToken != null) {
+            cachedDiscoveredKey?.let { entry ->
+                if (now < entry.expiresAtMs && entry.token != failedToken) return entry.token
+            }
         }
 
         var immediate: String? = null
         val deferred: Deferred<String?>? = synchronized(discoveryLock) {
+            val recheckNow = System.currentTimeMillis()
+            val cur = cachedDiscoveredKey
             if (forceRefresh) {
-                cachedDiscoveredKey = null
-            } else {
-                val recheckNow = System.currentTimeMillis()
-                cachedDiscoveredKey?.let { entry ->
-                    if (recheckNow < entry.expiresAtMs) {
-                        immediate = entry.token
-                        return@synchronized null
-                    }
+                if (cur != null && failedToken != null && cur.token != failedToken && recheckNow < cur.expiresAtMs) {
+                    immediate = cur.token
+                    return@synchronized null
                 }
+                if (failedToken == null || cur?.token == failedToken) {
+                    cachedDiscoveredKey = null
+                }
+            } else if (cur != null && recheckNow < cur.expiresAtMs) {
+                immediate = cur.token
+                return@synchronized null
             }
 
-            inFlightDiscovery ?: run {
+            inFlightDiscovery?.takeIf { !it.isCancelled } ?: run {
                 lateinit var created: Deferred<String?>
                 created = ensureDiscoveryScope().async {
                     try {

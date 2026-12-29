@@ -183,16 +183,30 @@ class VSMOVProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        // Prewarm TMDB in parallel with detail request: lightweight /movie/{tmdbId}/credits for single movies
-        // with tmdbId > 0, or bundled /{type}/{tmdbId} + /season for TV series.
-        enrichmentApi.prewarmExternalMetaBySlug(
-            slugOrUrl = url,
-            sourceSiteUrl = vsmovAdapter.siteUrl,
-            sourceApiBaseUrl = vsmovAdapter.apiBaseUrl,
-            seriesOnly = true,
-        )
-        val bundle = vsmovAdapter.getFilmDetailBundle(url) ?: return null
-        val detail = bundle.detailResponse.movie ?: return null
+        // Only prewarm TMDB when detail is not already cached in memory;
+        // cancel any mismatched speculative prewarm immediately once detail reveals actual media type & completeness.
+        val cachedBundle = vsmovAdapter.getCachedFilmDetailBundle(url)
+        val prewarmHandle = if (cachedBundle == null) {
+            enrichmentApi.prewarmExternalMetaBySlug(
+                slugOrUrl = url,
+                sourceSiteUrl = vsmovAdapter.siteUrl,
+                sourceApiBaseUrl = vsmovAdapter.apiBaseUrl,
+                seriesOnly = true,
+            )
+        } else {
+            null
+        }
+
+        val bundle = cachedBundle ?: vsmovAdapter.getFilmDetailBundle(url)
+        if (bundle == null) {
+            prewarmHandle?.cancel()
+            return null
+        }
+        val detail = bundle.detailResponse.movie
+        if (detail == null) {
+            prewarmHandle?.cancel()
+            return null
+        }
         val extra = bundle.extra
         val preparsed = NguonCParser.preparseDetail(detail, tmdbTypeHint = extra.tmdbType)
 
@@ -201,16 +215,21 @@ class VSMOVProvider(
         }
         val hasDescription = NguonCParser.cleanHtmlDescription(detail.description) != null
         val hasActors = extra.actors.isNotEmpty()
+        val tmdbId = extra.tmdbId?.takeIf { it > 0 }
         val hasImages = !detail.thumbUrl.isNullOrBlank() || !detail.posterUrl.isNullOrBlank()
 
         val skipExternalEnrichment = !preparsed.isSeries &&
             apiScore != null &&
             hasDescription &&
-            hasActors &&
+            (hasActors || tmdbId != null) &&
             hasImages
 
         val externalMeta = if (skipExternalEnrichment) {
-            val tmdbId = extra.tmdbId?.takeIf { it > 0 }
+            if (prewarmHandle != null &&
+                (prewarmHandle.kind != NguonCApi.PrewarmKind.MOVIE_CREDITS_ONLY || prewarmHandle.tmdbId != (tmdbId ?: 0))
+            ) {
+                prewarmHandle.cancel()
+            }
             if (tmdbId != null) {
                 val tmdbActors = enrichmentApi.fetchTmdbCastOnly(
                     tmdbId = tmdbId,
@@ -222,6 +241,13 @@ class VSMOVProvider(
                 null
             }
         } else {
+            if (prewarmHandle != null) {
+                val mismatched = prewarmHandle.kind == NguonCApi.PrewarmKind.MOVIE_CREDITS_ONLY ||
+                    (!preparsed.isSeries && prewarmHandle.kind == NguonCApi.PrewarmKind.FULL_SERIES_BUNDLE)
+                if (mismatched) {
+                    prewarmHandle.cancel()
+                }
+            }
             enrichmentApi.fetchExternalMeta(
                 detail = detail,
                 isSeries = preparsed.isSeries,
@@ -255,11 +281,16 @@ class VSMOVProvider(
         val seenSubUrls = HashSet<String>()
         val seenLinkUrls = HashSet<String>()
         val emittedAnyLink = AtomicBoolean(false)
+        val emittedVietnameseSub = AtomicBoolean(false)
 
         val immediateSubtitleCallback: (SubtitleFile) -> Unit = { sub ->
             if (sub.url.isNotBlank()) {
-                val shouldEmit = synchronized(emitLock) { seenSubUrls.add(sub.url) }
+                val canonicalKey = VSMOVStreamProxy.canonicalSubtitleKey(sub.url)
+                val shouldEmit = synchronized(emitLock) { seenSubUrls.add(canonicalKey) }
                 if (shouldEmit) {
+                    if (isVietnameseSubtitleLanguage(sub.lang)) {
+                        emittedVietnameseSub.set(true)
+                    }
                     subtitleCallback(sub)
                 }
             }
@@ -294,6 +325,58 @@ class VSMOVProvider(
                 logError(e)
                 emittedAnyLink.get()
             }
+        }
+
+        // For 4K episode payloads that attached a sibling Vietsub source (`preserveLeadingSource == true`),
+        // resolve the selected 4K server first; only resolve the sibling Vietsub server if 4K failed
+        // or genuinely lacks Vietnamese subtitles.
+        if (payload.preserveLeadingSource) {
+            val primary = orderedSources[0]
+            if (vsmovResolver.canHandle(primary)) {
+                try {
+                    vsmovResolver.resolveVsmovSourceAndEmit(
+                        providerName = name,
+                        movieSlug = payload.movieSlug,
+                        qualityHint = payload.quality,
+                        source = primary,
+                        isCasting = isCasting,
+                        subtitleCallback = immediateSubtitleCallback,
+                        callback = immediateLinkCallback,
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    logError(e)
+                }
+            }
+
+            if (emittedAnyLink.get() && emittedVietnameseSub.get()) {
+                return true
+            }
+
+            for (idx in 1 until orderedSources.size) {
+                val fallbackSource = orderedSources[idx]
+                if (!vsmovResolver.canHandle(fallbackSource)) continue
+                try {
+                    vsmovResolver.resolveVsmovSourceAndEmit(
+                        providerName = name,
+                        movieSlug = payload.movieSlug,
+                        qualityHint = payload.quality,
+                        source = fallbackSource,
+                        isCasting = isCasting,
+                        subtitleCallback = immediateSubtitleCallback,
+                        callback = immediateLinkCallback,
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    logError(e)
+                }
+                if (emittedAnyLink.get() && emittedVietnameseSub.get()) {
+                    break
+                }
+            }
+            return emittedAnyLink.get()
         }
 
         // Emit each server's ExtractorLink & SubtitleFiles immediately upon completion without
@@ -442,10 +525,8 @@ class VSMOVProvider(
         val plot = NguonCParser.cleanHtmlDescription(detail.description)
         val actorDataList = NguonCParser.mergeActorAndDirectorData(
             externalActors = externalMeta?.actors.orEmpty(),
-            extraActors = NguonCParser.buildActorDataFromNames(extra.actors, extra.directors)
-                .take(NguonCApi.MAX_CAST_MEMBERS),
-            castsCsv = detail.casts,
-            directorCsv = detail.director,
+            cleanActorNames = extra.actors,
+            cleanDirectorNames = extra.directors,
         )
         val resolvedScore = externalMeta?.scoreOutOf10?.takeIf { it in 0.1..10.0 }
             ?: apiScoreOutOf10?.takeIf { it in 0.1..10.0 }
@@ -477,6 +558,15 @@ class VSMOVProvider(
                 m3u8 = src.m3u8,
                 apiSubtitles = mergedApiSubs,
             )
+        }
+
+        // Pre-serialize `movieLevelSubtitles` JSON elements ONCE per load() instead of per-episode reflection
+        val preSerializedMovieLevelSubsElements: String? = if (bundle.movieLevelSubtitles.isEmpty()) {
+            null
+        } else {
+            val subSb = StringBuilder(bundle.movieLevelSubtitles.size * 96)
+            appendVsmovSubtitleTrackListElements(subSb, bundle.movieLevelSubtitles)
+            subSb.toString().takeIf { it.isNotEmpty() }
         }
 
         // 1. Phim lẻ (!isSeries): ALWAYS map to MovieLoadResponse (TvType.Movie)
@@ -540,10 +630,25 @@ class VSMOVProvider(
             val seasonNum = section.seasonNumber
             val is4kSection = section.rawServerName.trim().equals("4K", ignoreCase = true)
             val isVietsubSection = !is4kSection && section.kind == NguonCParser.AudioServerKind.PHU_DE
+            val displayServer = if (is4kSection) "4K" else section.displayName
             for (epEntry in section.episodes) {
-                val source = toVsmovSource(section, epEntry)
+                val src = epEntry.source
+                val lookupKey = VSMOVAdapter.buildSourceSubLookupKey(epEntry.rawSlug, src.embed, src.m3u8)
+                val epApiSubs = bundle.apiSubtitlesBySourceKey[lookupKey].orEmpty()
+                val hasAnyApiSubs = epApiSubs.isNotEmpty() || preSerializedMovieLevelSubsElements != null
+
                 srcBuilder.setLength(0)
-                appendVsmovServerSourceJson(srcBuilder, source)
+                appendVsmovServerSourceJsonFast(
+                    sb = srcBuilder,
+                    serverName = displayServer,
+                    rawServerName = section.rawServerName,
+                    episodeName = src.episodeName,
+                    episodeSlug = src.episodeSlug,
+                    embed = src.embed,
+                    m3u8 = src.m3u8,
+                    episodeSubtitles = epApiSubs,
+                    preSerializedMovieSubsElements = preSerializedMovieLevelSubsElements,
+                )
                 val sourceJson = srcBuilder.toString()
 
                 val canonicalKey = if (hasAny4kSection) canonicalEpisodeMatchKey(epEntry) else ""
@@ -553,7 +658,7 @@ class VSMOVProvider(
                 preparedEntries.add(
                     PreparedSectionEpisode(
                         seasonNumber = seasonNum,
-                        is4kWithoutApiSubs = is4kSection && source.apiSubtitles.isEmpty(),
+                        is4kWithoutApiSubs = is4kSection && !hasAnyApiSubs,
                         epEntry = epEntry,
                         canonicalKey = canonicalKey,
                         sourceJson = sourceJson,
@@ -670,25 +775,89 @@ class VSMOVProvider(
     }
 
     private fun appendVsmovServerSourceJson(sb: StringBuilder, src: VSMOVServerSource) {
+        appendVsmovServerSourceJsonFast(
+            sb = sb,
+            serverName = src.serverName,
+            rawServerName = src.rawServerName,
+            episodeName = src.episodeName,
+            episodeSlug = src.episodeSlug,
+            embed = src.embed,
+            m3u8 = src.m3u8,
+            episodeSubtitles = src.apiSubtitles,
+            preSerializedMovieSubsElements = null,
+        )
+    }
+
+    private fun appendVsmovServerSourceJsonFast(
+        sb: StringBuilder,
+        serverName: String,
+        rawServerName: String,
+        episodeName: String,
+        episodeSlug: String,
+        embed: String?,
+        m3u8: String?,
+        episodeSubtitles: List<VSMOVSubtitleTrackDto>,
+        preSerializedMovieSubsElements: String?,
+    ) {
         sb.append("{\"serverName\":")
-        NguonCParser.appendJsonQuoted(sb, src.serverName)
-        if (src.rawServerName != src.serverName) {
+        NguonCParser.appendJsonQuoted(sb, serverName)
+        if (rawServerName != serverName) {
             sb.append(",\"rawServerName\":")
-            NguonCParser.appendJsonQuoted(sb, src.rawServerName)
+            NguonCParser.appendJsonQuoted(sb, rawServerName)
         }
         sb.append(",\"episodeName\":")
-        NguonCParser.appendJsonQuoted(sb, src.episodeName)
+        NguonCParser.appendJsonQuoted(sb, episodeName)
         sb.append(",\"episodeSlug\":")
-        NguonCParser.appendJsonQuoted(sb, src.episodeSlug)
+        NguonCParser.appendJsonQuoted(sb, episodeSlug)
         sb.append(",\"embed\":")
-        NguonCParser.appendJsonNullableString(sb, src.embed)
+        NguonCParser.appendJsonNullableString(sb, embed)
         sb.append(",\"m3u8\":")
-        NguonCParser.appendJsonNullableString(sb, src.m3u8)
-        if (src.apiSubtitles.isNotEmpty()) {
-            sb.append(",\"apiSubtitles\":")
-            sb.append(NguonCParser.mapper.writeValueAsString(src.apiSubtitles))
+        NguonCParser.appendJsonNullableString(sb, m3u8)
+        if (episodeSubtitles.isNotEmpty() || preSerializedMovieSubsElements != null) {
+            sb.append(",\"apiSubtitles\":[")
+            var wroteAny = false
+            if (episodeSubtitles.isNotEmpty()) {
+                wroteAny = appendVsmovSubtitleTrackListElements(sb, episodeSubtitles)
+            }
+            if (!preSerializedMovieSubsElements.isNullOrEmpty()) {
+                if (wroteAny) sb.append(',')
+                sb.append(preSerializedMovieSubsElements)
+            }
+            sb.append(']')
         }
         sb.append('}')
+    }
+
+    private fun appendVsmovSubtitleTrackListElements(
+        sb: StringBuilder,
+        tracks: List<VSMOVSubtitleTrackDto>,
+    ): Boolean {
+        var count = 0
+        for (t in tracks) {
+            if (count > 0) sb.append(',')
+            sb.append('{')
+            var fieldCount = 0
+            fun writeOpt(name: String, v: String?) {
+                if (v.isNullOrEmpty()) return
+                if (fieldCount > 0) sb.append(',')
+                sb.append('"').append(name).append("\":")
+                NguonCParser.appendJsonQuoted(sb, v)
+                fieldCount++
+            }
+            writeOpt("name", t.name)
+            writeOpt("label", t.label)
+            writeOpt("type", t.type)
+            writeOpt("url", t.url)
+            writeOpt("file", t.file)
+            writeOpt("src", t.src)
+            writeOpt("code", t.code)
+            writeOpt("lang", t.lang)
+            writeOpt("srclang", t.srclang)
+            writeOpt("filename", t.filename)
+            sb.append('}')
+            count++
+        }
+        return count > 0
     }
 
     private fun canonicalEpisodeMatchKey(epEntry: NguonCParser.ServerEpisodeEntry): String {
@@ -760,6 +929,16 @@ class VSMOVProvider(
             return unique
         }
 
+        private fun isVietnameseSubtitleLanguage(rawLang: String?): Boolean {
+            val folded = NguonCParser.foldVietnameseAscii(rawLang)
+            if (folded.isEmpty()) return false
+            return folded == "vi" ||
+                folded == "vie" ||
+                folded.contains("tieng viet") ||
+                folded.contains("vietnamese") ||
+                folded.contains("vietsub")
+        }
+
         private fun serverPriority(source: VSMOVServerSource): Int {
             val combined = "${source.rawServerName} ${source.serverName}".lowercase(Locale.ROOT)
             return when {
@@ -768,30 +947,6 @@ class VSMOVProvider(
                 combined.contains("lồng tiếng") || combined.contains("long tieng") -> 2
                 combined.contains("thuyết minh") || combined.contains("thuyet minh") -> 3
                 else -> 4
-            }
-        }
-
-        internal fun emitPrioritizedDistinctSubtitles(
-            subtitles: List<SubtitleFile>,
-            subtitleCallback: (SubtitleFile) -> Unit,
-        ) {
-            if (subtitles.isEmpty()) return
-            val ordered = subtitles.sortedBy { sub ->
-                val langLower = sub.lang.lowercase(Locale.ROOT)
-                when {
-                    langLower.contains("tiếng việt") || langLower.contains("tieng viet") || langLower == "vi" -> 1
-                    langLower.contains("tiếng anh") || langLower.contains("tieng anh") || langLower == "en" -> 2
-                    langLower.contains("tiếng nhật") -> 3
-                    langLower.contains("tiếng hàn") -> 4
-                    langLower.contains("tiếng trung") -> 5
-                    else -> 20
-                }
-            }
-            val seenUrls = HashSet<String>(ordered.size * 2)
-            for (sub in ordered) {
-                if (sub.url.isNotBlank() && seenUrls.add(sub.url)) {
-                    subtitleCallback(sub)
-                }
             }
         }
     }

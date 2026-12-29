@@ -33,9 +33,13 @@ import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -84,6 +88,36 @@ object FastHttpClient {
 
     @Volatile
     private var externalDiskCachedClient: OkHttpClient? = null
+
+    private const val MAX_CACHED_TIMEOUT_CLIENTS = 16
+    private val customTimeoutClients = ConcurrentHashMap<Long, OkHttpClient>(8)
+    private val dispatcherThreadSeq = AtomicInteger(1)
+
+    internal fun newDaemonDispatcher(
+        threadNamePrefix: String,
+        maxGlobalRequests: Int = MAX_GLOBAL_REQUESTS,
+        maxPerHostRequests: Int = MAX_REQUESTS_PER_HOST,
+    ): Dispatcher {
+        val sysLoader = runCatching { ClassLoader.getSystemClassLoader() }.getOrNull()
+        val pool = ThreadPoolExecutor(
+            0,
+            Int.MAX_VALUE,
+            60L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+        ) { runnable ->
+            Thread(runnable, "$threadNamePrefix-${dispatcherThreadSeq.getAndIncrement()}").apply {
+                isDaemon = true
+                if (sysLoader != null) {
+                    runCatching { contextClassLoader = sysLoader }
+                }
+            }
+        }
+        return Dispatcher(pool).apply {
+            maxRequests = maxGlobalRequests
+            maxRequestsPerHost = maxPerHostRequests
+        }
+    }
 
     private val EXTERNAL_CACHE_CONTROL: CacheControl = CacheControl.Builder()
         .maxAge(30, TimeUnit.MINUTES)
@@ -146,6 +180,29 @@ object FastHttpClient {
         }
     }
 
+    /**
+     * Releases Android `ComponentCallbacks2` registration and shuts down plugin-owned OkHttp
+     * dispatcher threads during `Plugin.beforeUnload()` so `PathClassLoader` can be garbage-collected.
+     */
+    fun unbindApplicationContext() {
+        synchronized(callbacksLock) {
+            unbindApplicationContextLocked()
+        }
+        val oldDisp: Dispatcher?
+        synchronized(clientLock) {
+            oldDisp = sharedDispatcher
+            sharedDispatcher = null
+            dynamicNoDiskCacheClient = null
+            externalDiskCachedClient = null
+            customTimeoutClients.clear()
+            lastBaseClientRef = null
+        }
+        if (oldDisp != null) {
+            runCatching { oldDisp.cancelAll() }
+            runCatching { oldDisp.executorService.shutdown() }
+        }
+    }
+
     fun dispatchMemoryTrim(level: Int) {
         for (ref in trimmables) {
             val target = ref.get()
@@ -177,25 +234,28 @@ object FastHttpClient {
 
     private fun getClient(allowDiskCache: Boolean, timeoutSec: Long): OkHttpClient {
         val currentBase = runCatching { app.baseClient }.getOrNull()
+        val curDisp = sharedDispatcher
         val fastExisting = if (allowDiskCache) externalDiskCachedClient else dynamicNoDiskCacheClient
-        if (fastExisting != null && currentBase === lastBaseClientRef) {
-            return if ( matchesDefaultTimeout(allowDiskCache, timeoutSec) ) {
+        if (fastExisting != null && curDisp != null && !curDisp.executorService.isShutdown && currentBase === lastBaseClientRef) {
+            return if (matchesDefaultTimeout(allowDiskCache, timeoutSec)) {
                 fastExisting
             } else {
-                fastExisting.newBuilder()
-                    .connectTimeout(timeoutSec.coerceAtMost(DEFAULT_CONNECT_TIMEOUT_SEC), TimeUnit.SECONDS)
-                    .readTimeout(timeoutSec, TimeUnit.SECONDS)
-                    .callTimeout(timeoutSec, TimeUnit.SECONDS)
-                    .build()
+                getOrBuildTimeoutClient(fastExisting, allowDiskCache, timeoutSec)
             }
         }
 
         synchronized(clientLock) {
-            if (currentBase !== lastBaseClientRef || sharedDispatcher == null) {
-                val disp = Dispatcher().apply {
-                    maxRequests = MAX_GLOBAL_REQUESTS
-                    maxRequestsPerHost = MAX_REQUESTS_PER_HOST
+            val activeDisp = sharedDispatcher
+            if (currentBase !== lastBaseClientRef || activeDisp == null || activeDisp.executorService.isShutdown) {
+                if (activeDisp != null) {
+                    runCatching { activeDisp.executorService.shutdown() }
                 }
+                customTimeoutClients.clear()
+                val disp = newDaemonDispatcher(
+                    threadNamePrefix = "lotus-fast-http",
+                    maxGlobalRequests = MAX_GLOBAL_REQUESTS,
+                    maxPerHostRequests = MAX_REQUESTS_PER_HOST,
+                )
                 sharedDispatcher = disp
 
                 val baseBuilder = { currentBase?.newBuilder() ?: OkHttpClient.Builder() }
@@ -228,13 +288,28 @@ object FastHttpClient {
             return if (matchesDefaultTimeout(allowDiskCache, timeoutSec)) {
                 target
             } else {
-                target.newBuilder()
-                    .connectTimeout(timeoutSec.coerceAtMost(DEFAULT_CONNECT_TIMEOUT_SEC), TimeUnit.SECONDS)
-                    .readTimeout(timeoutSec, TimeUnit.SECONDS)
-                    .callTimeout(timeoutSec, TimeUnit.SECONDS)
-                    .build()
+                getOrBuildTimeoutClient(target, allowDiskCache, timeoutSec)
             }
         }
+    }
+
+    private fun getOrBuildTimeoutClient(
+        base: OkHttpClient,
+        allowDiskCache: Boolean,
+        timeoutSec: Long,
+    ): OkHttpClient {
+        val safeTimeout = timeoutSec.coerceAtLeast(1L)
+        val cacheKey = (safeTimeout shl 1) or (if (allowDiskCache) 1L else 0L)
+        customTimeoutClients[cacheKey]?.let { return it }
+        val built = base.newBuilder()
+            .connectTimeout(safeTimeout.coerceAtMost(DEFAULT_CONNECT_TIMEOUT_SEC), TimeUnit.SECONDS)
+            .readTimeout(safeTimeout, TimeUnit.SECONDS)
+            .callTimeout(safeTimeout, TimeUnit.SECONDS)
+            .build()
+        if (customTimeoutClients.size < MAX_CACHED_TIMEOUT_CLIENTS) {
+            customTimeoutClients.putIfAbsent(cacheKey, built)?.let { return it }
+        }
+        return built
     }
 
     private fun matchesDefaultTimeout(allowDiskCache: Boolean, timeoutSec: Long): Boolean {
@@ -538,6 +613,97 @@ object FastHttpClient {
             else -> null
         }
     }
+
+    /**
+     * Reference-counted in-flight request handle running on a `SupervisorJob` scope.
+     * Tracks active foreground/background waiters via [waiterCount] so that when the last
+     * waiting coroutine is cancelled (`CancellationException`), [deferred] is cancelled too
+     * (propagating down to `OkHttp Call.cancel()`), while background prefetches ([backgroundPinned])
+     * or shared calls with other active waiters continue uninterrupted.
+     */
+    class CoalescedFlight<V>(
+        val deferred: Deferred<V>,
+        @Volatile var backgroundPinned: Boolean = false,
+    ) {
+        val waiterCount = AtomicInteger(0)
+    }
+
+    suspend fun <K, V> awaitCoalescedFlight(
+        key: K,
+        lock: Any,
+        map: MutableMap<K, CoalescedFlight<V>>,
+        scopeProvider: () -> CoroutineScope,
+        backgroundPinned: Boolean = false,
+        fastPathCheck: (() -> V?)? = null,
+        block: suspend () -> V,
+    ): V {
+        var immediate: V? = null
+        var hasImmediate = false
+        val flight: CoalescedFlight<V>? = synchronized(lock) {
+            if (fastPathCheck != null) {
+                val hit = fastPathCheck()
+                if (hit != null) {
+                    immediate = hit
+                    hasImmediate = true
+                    return@synchronized null
+                }
+            }
+            val existing = map[key]?.takeIf { !it.deferred.isCancelled }
+            val entry = if (existing != null) {
+                if (backgroundPinned) existing.backgroundPinned = true
+                existing
+            } else {
+                lateinit var createdEntry: CoalescedFlight<V>
+                val job = scopeProvider().async {
+                    try {
+                        block()
+                    } finally {
+                        synchronized(lock) {
+                            if (map[key] === createdEntry) {
+                                map.remove(key)
+                            }
+                        }
+                    }
+                }
+                createdEntry = CoalescedFlight(deferred = job, backgroundPinned = backgroundPinned)
+                map[key] = createdEntry
+                createdEntry
+            }
+            entry.waiterCount.incrementAndGet()
+            entry
+        }
+
+        if (hasImmediate) {
+            @Suppress("UNCHECKED_CAST")
+            return immediate as V
+        }
+        val activeFlight = flight!!
+        var cancelled = false
+        return try {
+            activeFlight.deferred.await()
+        } catch (ce: CancellationException) {
+            cancelled = true
+            val shouldCancelUnderlying = synchronized(lock) {
+                val remaining = activeFlight.waiterCount.decrementAndGet()
+                if (remaining <= 0 && !activeFlight.backgroundPinned) {
+                    if (map[key] === activeFlight) {
+                        map.remove(key)
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldCancelUnderlying) {
+                activeFlight.deferred.cancel(ce)
+            }
+            throw ce
+        } finally {
+            if (!cancelled) {
+                activeFlight.waiterCount.decrementAndGet()
+            }
+        }
+    }
 }
 
 /**
@@ -592,7 +758,7 @@ class PreparedCatalogPageCache(
     }
 
     private val inFlightLock = Any()
-    private val inFlightPages = HashMap<String, Deferred<PreparedPage?>>()
+    private val inFlightPages = HashMap<String, FastHttpClient.CoalescedFlight<PreparedPage?>>()
     private val prefetchGate = Semaphore(MAX_CONCURRENT_PREFETCHES)
 
     @Volatile
@@ -625,6 +791,7 @@ class PreparedCatalogPageCache(
     suspend fun getOrLoad(
         cacheKey: String,
         ttlMs: Long,
+        isPrefetch: Boolean = false,
         loader: suspend () -> PreparedPage?,
     ): PreparedPage? {
         val now = System.currentTimeMillis()
@@ -640,42 +807,28 @@ class PreparedCatalogPageCache(
             }
         }
 
-        var immediateHit: PreparedPage? = null
-        val deferred: Deferred<PreparedPage?>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(lock) {
-                val ver = syncVersionLocked()
-                val hit = pageLru[cacheKey]
-                if (hit != null && hit.version == ver && recheckNow < hit.expiresAtMs) {
-                    immediateHit = hit.page
-                    return@synchronized null
+        return FastHttpClient.awaitCoalescedFlight(
+            key = cacheKey,
+            lock = inFlightLock,
+            map = inFlightPages,
+            scopeProvider = ::ensureScope,
+            backgroundPinned = isPrefetch,
+            fastPathCheck = {
+                val recheckNow = System.currentTimeMillis()
+                synchronized(lock) {
+                    val ver = syncVersionLocked()
+                    val hit = pageLru[cacheKey]
+                    if (hit != null && hit.version == ver && recheckNow < hit.expiresAtMs) hit.page else null
                 }
+            },
+        ) {
+            val startVersion = versionSupplier?.invoke() ?: 0
+            val loaded = loader()
+            if (loaded != null && ttlMs > 0L) {
+                putLocked(cacheKey, loaded, ttlMs, startVersion)
             }
-            inFlightPages[cacheKey] ?: run {
-                val startVersion = versionSupplier?.invoke() ?: 0
-                lateinit var created: Deferred<PreparedPage?>
-                created = ensureScope().async {
-                    try {
-                        val loaded = loader()
-                        if (loaded != null && ttlMs > 0L) {
-                            putLocked(cacheKey, loaded, ttlMs, startVersion)
-                        }
-                        loaded
-                    } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlightPages[cacheKey] === created) {
-                                inFlightPages.remove(cacheKey)
-                            }
-                        }
-                    }
-                }
-                inFlightPages[cacheKey] = created
-                created
-            }
+            loaded
         }
-
-        immediateHit?.let { return it }
-        return deferred?.await()
     }
 
     fun scheduleAdaptivePrefetch(
@@ -722,7 +875,7 @@ class PreparedCatalogPageCache(
         ensureScope().launch {
             val nextPrepared = runCatching {
                 prefetchGate.withPermit {
-                    getOrLoad(nextKey, ttlMs) { pageLoader(nextPage) }
+                    getOrLoad(nextKey, ttlMs, isPrefetch = true) { pageLoader(nextPage) }
                 }
             }.getOrNull()
 
@@ -732,7 +885,7 @@ class PreparedCatalogPageCache(
                 if (!isFreshlyCachedOrInFlight(twoAheadKey, System.currentTimeMillis())) {
                     runCatching {
                         prefetchGate.withPermit {
-                            getOrLoad(twoAheadKey, ttlMs) { pageLoader(twoAhead) }
+                            getOrLoad(twoAheadKey, ttlMs, isPrefetch = true) { pageLoader(twoAhead) }
                         }
                     }
                 }
@@ -748,7 +901,7 @@ class PreparedCatalogPageCache(
         ensureScope().launch {
             runCatching {
                 prefetchGate.withPermit {
-                    getOrLoad(cacheKey, ttlMs, loader)
+                    getOrLoad(cacheKey, ttlMs, isPrefetch = true, loader = loader)
                 }
             }
         }

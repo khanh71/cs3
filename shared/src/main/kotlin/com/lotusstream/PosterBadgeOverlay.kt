@@ -92,6 +92,12 @@ object PosterBadgeOverlay {
     @Volatile
     private var registeredInterceptor: Interceptor? = null
 
+    @Volatile
+    private var cachedLeaderLoaderRef: ImageLoader? = null
+
+    @Volatile
+    private var cachedLeaderResult: Boolean = true
+
     // Set true ONLY if hooking SingletonImageLoader threw an unexpected LinkageError/Throwable on an exotic fork
     @Volatile
     private var hookFailedOnIncompatibleHost: Boolean = false
@@ -145,6 +151,7 @@ object PosterBadgeOverlay {
                     .build()
                 SingletonImageLoader.setUnsafe(rebuiltLoader)
                 registeredInterceptor = newInterceptor
+                cachedLeaderLoaderRef = null
                 hookFailedOnIncompatibleHost = false
                 true
             }
@@ -191,6 +198,7 @@ object PosterBadgeOverlay {
                             .components(cleanedRegistry)
                             .build()
                         SingletonImageLoader.setUnsafe(rebuiltLoader)
+                        cachedLeaderLoaderRef = null
                     }
                 }
             }
@@ -416,12 +424,17 @@ object PosterBadgeOverlay {
 
         private fun isActiveLeader(context: Context?): Boolean {
             if (context == null) return true
+            val loader = runCatching { SingletonImageLoader.get(context) }.getOrNull() ?: return true
+            if (loader === cachedLeaderLoaderRef) return cachedLeaderResult
             val firstLotus = runCatching {
-                SingletonImageLoader.get(context).components.interceptors.firstOrNull {
+                loader.components.interceptors.firstOrNull {
                     it.toString().startsWith(INTERCEPTOR_MARKER_PREFIX)
                 }
             }.getOrNull() ?: return true
-            return firstLotus === this
+            val isLeader = firstLotus === this
+            cachedLeaderResult = isLeader
+            cachedLeaderLoaderRef = loader
+            return isLeader
         }
 
         override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
@@ -434,7 +447,8 @@ object PosterBadgeOverlay {
             val parsed = parseBadgeUrl(request.data)
 
             if (parsed == null) {
-                if (imageView != null) {
+                // Fast-path during RecyclerView fling: only post/clear on Main Thread if this ImageView actually carries a badge tag!
+                if (imageView != null && imageView.getTag(LOTUS_BADGE_VIEW_TAG) != null) {
                     runOnMainThread { clearBadgeOverlay(imageView) }
                 }
                 return chain.proceed()
@@ -447,8 +461,10 @@ object PosterBadgeOverlay {
                 return chain.withRequest(strippedRequest).proceed()
             }
 
-            // Immediately remove any previous card's badge before network/disk fetch begins
-            runOnMainThread { clearBadgeOverlay(imageView) }
+            // Immediately remove any previous card's badge before network/disk fetch begins (skip Main Thread post if already clean)
+            if (imageView.getTag(LOTUS_BADGE_VIEW_TAG) != null) {
+                runOnMainThread { clearBadgeOverlay(imageView) }
+            }
 
             val viewRef = WeakReference(imageView)
             val badgeMask = parsed.badgeMask
