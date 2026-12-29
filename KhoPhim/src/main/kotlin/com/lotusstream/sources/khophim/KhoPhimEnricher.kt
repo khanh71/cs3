@@ -1146,10 +1146,10 @@ class KhoPhimEnricher(
         val enById = mediaEn?.credits?.cast.orEmpty()
             .mapNotNull { c -> c.id?.let { it to c } }
             .toMap()
-        val out = ArrayList<ActorData>(24)
+        val out = ArrayList<ActorData>(MAX_CAST_MEMBERS)
         val seen = HashSet<String>()
 
-        for (c in mediaVi.credits?.cast.orEmpty().sortedBy { it.order ?: 999 }.take(24)) {
+        for (c in mediaVi.credits?.cast.orEmpty().sortedBy { it.order ?: 999 }.take(MAX_CAST_MEMBERS)) {
             val en = c.id?.let { enById[it] }
             val rawName = c.name?.trim()?.takeIf { it.isNotEmpty() && !NguonCParser.needsLatinScriptFallback(it) }
                 ?: en?.name?.trim()?.takeIf { it.isNotEmpty() }
@@ -1165,7 +1165,8 @@ class KhoPhimEnricher(
             }
             out.add(ActorData(actor = Actor(rawName, avatar), roleString = rawRole))
         }
-        return out
+        val (withPhoto, withoutPhoto) = out.partition { !it.actor.image.isNullOrBlank() }
+        return if (withPhoto.isNotEmpty()) withPhoto + withoutPhoto else out
     }
 
     private suspend fun searchTmdbCandidates(mediaType: String, query: String): List<RichTmdbSearchItem> {
@@ -1198,9 +1199,9 @@ class KhoPhimEnricher(
             val parsed = runCatching { NguonCParser.mapper.readValue<RichTmdbMediaDto>(body) }.getOrNull()
                 ?: return@getParsedCached null
             val cast = parsed.credits?.cast
-            if (cast != null && cast.size > 24) {
+            if (cast != null && cast.size > MAX_CAST_MEMBERS) {
                 parsed.copy(
-                    credits = TmdbCreditsResponse(cast = cast.sortedBy { it.order ?: 999 }.take(24)),
+                    credits = TmdbCreditsResponse(cast = cast.sortedBy { it.order ?: 999 }.take(MAX_CAST_MEMBERS)),
                     aggregateCredits = null,
                 )
             } else if (parsed.aggregateCredits != null) {
@@ -1221,7 +1222,7 @@ class KhoPhimEnricher(
             val credits = runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull()
                 ?: return@getParsedCached null
             val trimmedCast = credits.cast?.let { list ->
-                if (list.size > 24) list.sortedBy { it.order ?: 999 }.take(24) else list
+                if (list.size > MAX_CAST_MEMBERS) list.sortedBy { it.order ?: 999 }.take(MAX_CAST_MEMBERS) else list
             }
             RichTmdbMediaDto(id = tmdbId, credits = TmdbCreditsResponse(cast = trimmedCast))
         }
@@ -1353,6 +1354,7 @@ class KhoPhimEnricher(
         private const val HTTP_CACHE_TTL_MS = 30 * 60 * 1000L
         private const val MAX_ENRICH_CACHE_ENTRIES = 64
         private const val MAX_HTTP_CACHE_ENTRIES = 160
+        internal const val MAX_CAST_MEMBERS = 10
         private const val CONFIDENT_MATCH_SCORE = 160
         private const val MIN_PLAUSIBLE_MATCH_SCORE = 95
 

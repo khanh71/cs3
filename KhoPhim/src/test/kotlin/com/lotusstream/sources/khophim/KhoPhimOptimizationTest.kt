@@ -359,4 +359,105 @@ class KhoPhimOptimizationTest {
         assertEquals(1, fallbackLinks.size)
         cdnResolver.close()
     }
+
+    @Test
+    fun khoPhimLimitsActorsTo10AndPromotesPhotoBearingActorsInBothParserAndEnricher() = runBlocking {
+        // 1. Source API detail with 14 actors (first actor missing photo, later actors have photos) -> capped at 10, photo first
+        val sourceActorsJson = (0 until 14).joinToString(",") { idx ->
+            val img = if (idx == 0) "null" else "\"https://image.tmdb.org/t/p/original/kp_$idx.jpg\""
+            """{"id":${idx + 1},"name":"KP Actor $idx","character":"KP Role $idx","image_url":$img}"""
+        }
+        val detailWithActorsJson = """
+            {
+              "raw_movie_id": 8801,
+              "slug": "kp-ten-actors",
+              "title": "Phim 10 Diễn Viên",
+              "origin_name": "Ten Actors Movie",
+              "description": "Mô tả đầy đủ.",
+              "poster_url": "https://image.tmdb.org/t/p/original/p8801.jpg",
+              "backdrop_url": "https://image.tmdb.org/t/p/original/b8801.jpg",
+              "year": 2025,
+              "vote_average": 8.0,
+              "status": "completed",
+              "has_seasons": false,
+              "episode_total": 1,
+              "duration": "110 phút",
+              "movie_types": [{"id": 1, "name": "Phim lẻ", "slug": "phim-le"}],
+              "actors": [$sourceActorsJson]
+            }
+        """.trimIndent()
+
+        // 2. Detail without source actors -> falls back to TMDB credits (14 cast members, order=0 lacks profile_path)
+        val detailWithoutActorsJson = """
+            {
+              "raw_movie_id": 8802,
+              "slug": "kp-tmdb-fallback-actors",
+              "title": "Phim Thiếu Cast",
+              "origin_name": "Fallback Cast Movie",
+              "description": "Mô tả đầy đủ.",
+              "poster_url": "https://image.tmdb.org/t/p/original/hash8802.jpg",
+              "backdrop_url": "https://image.tmdb.org/t/p/original/bg8802.jpg",
+              "year": 2025,
+              "vote_average": 8.1,
+              "status": "completed",
+              "has_seasons": false,
+              "episode_total": 1,
+              "duration": "115 phút",
+              "movie_types": [{"id": 1, "name": "Phim lẻ", "slug": "phim-le"}],
+              "actors": []
+            }
+        """.trimIndent()
+
+        val tmdbCastJson = (0 until 14).joinToString(",") { idx ->
+            val profile = if (idx == 0) "null" else "\"/tmdb_kp_$idx.jpg\""
+            """{"id":${700 + idx},"name":"TMDB Actor $idx","character":"TMDB Role $idx","profile_path":$profile,"order":$idx}"""
+        }
+
+        val api = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { url, _, _ ->
+                when {
+                    url.endsWith("/movies/kp-ten-actors") -> NguonCApi.HttpResult(200, detailWithActorsJson)
+                    url.endsWith("/movies/kp-tmdb-fallback-actors") -> NguonCApi.HttpResult(200, detailWithoutActorsJson)
+                    else -> NguonCApi.HttpResult(404, "{}")
+                }
+            }
+        )
+        val enricher = KhoPhimEnricher(
+            httpFetcher = { url, _, _ ->
+                when {
+                    url.contains("/search/movie") -> NguonCApi.HttpResult(
+                        200,
+                        """{"results":[{"id":77001,"title":"Fallback Cast Movie","poster_path":"/hash8802.jpg","release_date":"2025-01-01","vote_count":500}]}""",
+                    )
+                    url.contains("/movie/77001?") -> NguonCApi.HttpResult(
+                        200,
+                        """{"id":77001,"title":"Fallback Cast Movie","overview":"Overview","credits":{"cast":[$tmdbCastJson]}}""",
+                    )
+                    url.contains("/movie/77001/credits") -> NguonCApi.HttpResult(
+                        200,
+                        """{"id":77001,"cast":[$tmdbCastJson]}""",
+                    )
+                    else -> NguonCApi.HttpResult(200, "{}")
+                }
+            }
+        )
+        val provider = KhoPhimProvider(api = api, enricher = enricher)
+
+        val directResp = provider.load("https://khophim.top/phim/kp-ten-actors")!!
+        val directActors = directResp.actors.orEmpty()
+        assertEquals(10, directActors.size)
+        assertTrue(!directActors.first().actor.image.isNullOrBlank())
+        assertEquals("KP Actor 1", directActors.first().actor.name)
+
+        val fallbackResp = provider.load("https://khophim.top/phim/kp-tmdb-fallback-actors")!!
+        val fallbackActors = fallbackResp.actors.orEmpty()
+        assertEquals(10, fallbackActors.size)
+        assertTrue("Photo-bearing actor must be promoted to [0] in buildFallbackTmdbActors", !fallbackActors.first().actor.image.isNullOrBlank())
+        assertEquals("TMDB Actor 1", fallbackActors.first().actor.name)
+        assertEquals("TMDB Actor 0", fallbackActors.last().actor.name)
+        assertNull(fallbackActors.last().actor.image)
+
+        provider.close()
+    }
 }

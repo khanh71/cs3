@@ -3251,16 +3251,20 @@ object NguonCParser {
         castsCsv: String? = null,
         directorCsv: String? = null,
     ): List<ActorData> {
+        val maxActors = NguonCApi.MAX_CAST_MEMBERS
         val directors = splitPeople(directorCsv)
         if (externalActors.isNotEmpty()) {
-            if (directors.isEmpty()) return externalActors
+            if (directors.isEmpty() || externalActors.size >= maxActors) {
+                return if (externalActors.size <= maxActors) externalActors else externalActors.take(maxActors)
+            }
             val seen = HashSet<String>(externalActors.size * 2 + directors.size)
             for (a in externalActors) {
                 seen.add(a.actor.name.lowercase(Locale.ROOT))
             }
-            val merged = ArrayList<ActorData>(externalActors.size + directors.size)
+            val merged = ArrayList<ActorData>(minOf(maxActors, externalActors.size + directors.size))
             merged.addAll(externalActors)
             for (d in directors) {
+                if (merged.size >= maxActors) break
                 if (seen.add(d.lowercase(Locale.ROOT))) {
                     merged.add(ActorData(actor = Actor(d), roleString = "Đạo diễn"))
                 }
@@ -3268,18 +3272,22 @@ object NguonCParser {
             return merged
         }
 
-        if (!extraActors.isNullOrEmpty()) return extraActors
+        if (!extraActors.isNullOrEmpty()) {
+            return if (extraActors.size <= maxActors) extraActors else extraActors.take(maxActors)
+        }
 
         val casts = splitPeople(castsCsv)
         if (directors.isEmpty() && casts.isEmpty()) return emptyList()
-        val list = ArrayList<ActorData>(directors.size + casts.size)
+        val list = ArrayList<ActorData>(minOf(maxActors, directors.size + casts.size))
         val seen = HashSet<String>((directors.size + casts.size) * 2)
         for (d in directors) {
+            if (list.size >= maxActors) break
             if (seen.add("dir:${d.lowercase(Locale.ROOT)}")) {
                 list.add(ActorData(actor = Actor(d), roleString = "Đạo diễn"))
             }
         }
         for (name in casts) {
+            if (list.size >= maxActors) break
             if (seen.add("act:${name.lowercase(Locale.ROOT)}")) {
                 list.add(ActorData(actor = Actor(name)))
             }
@@ -3292,17 +3300,22 @@ object NguonCParser {
         directors: List<String>,
     ): List<ActorData> {
         if (actors.isEmpty() && directors.isEmpty()) return emptyList()
-        val out = ArrayList<ActorData>(directors.size + actors.size)
+        val maxActors = NguonCApi.MAX_CAST_MEMBERS
+        val out = ArrayList<ActorData>(minOf(maxActors, directors.size + actors.size))
         val seen = HashSet<String>((directors.size + actors.size) * 2)
         for (entry in directors) {
+            if (out.size >= maxActors) break
             for (clean in splitPeople(entry)) {
+                if (out.size >= maxActors) break
                 if (seen.add("dir:${clean.lowercase(Locale.ROOT)}")) {
                     out.add(ActorData(actor = Actor(clean), roleString = "Đạo diễn"))
                 }
             }
         }
         for (entry in actors) {
+            if (out.size >= maxActors) break
             for (clean in splitPeople(entry)) {
+                if (out.size >= maxActors) break
                 if (seen.add("act:${clean.lowercase(Locale.ROOT)}")) {
                     out.add(ActorData(actor = Actor(clean)))
                 }

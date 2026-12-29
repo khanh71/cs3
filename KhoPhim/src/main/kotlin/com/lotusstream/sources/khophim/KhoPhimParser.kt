@@ -198,7 +198,7 @@ object KhoPhimParser {
         "null",
     )
 
-    private const val MAX_DISPLAY_ACTORS = 36
+    private const val MAX_DISPLAY_ACTORS = 10
     private const val TMDB_ORIGINAL_PATH_SEGMENT = "image.tmdb.org/t/p/original/"
 
     internal data class PreparedKhoPhimEpisode(

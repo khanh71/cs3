@@ -132,7 +132,7 @@ class KKPhimOptimizationTest {
         // Card 2: poster_url blank -> falls back to thumb_url; lang blank -> falls back to last_episodes ("Thuyết Minh" = mask 2)
         assertEquals("https://phimimg.com/upload/fallback-thumb.jpg#lotus_badge=2", cards[1].posterUrl)
 
-        // Single-movie prewarm check: seriesOnly=true must NOT fire TMDB requests for phim-le-thieu-lang
+        // Single-movie prewarm check: seriesOnly=true prewarms ONLY lightweight /movie/550/credits
         requestedUrls.clear()
         enrichmentApi.prewarmExternalMetaBySlug(
             "https://kkphim1.com/phim/phim-le-thieu-lang",
@@ -141,12 +141,129 @@ class KKPhimOptimizationTest {
             seriesOnly = true,
         )
         kotlinx.coroutines.delay(50)
-        assertTrue("Movie hint must not prewarm TMDB when seriesOnly=true", requestedUrls.none { it.contains("themoviedb.org") })
+        val moviePrewarmTmdb = requestedUrls.filter { it.contains("themoviedb.org") }
+        assertEquals(1, moviePrewarmTmdb.size)
+        assertTrue(moviePrewarmTmdb.single().contains("/movie/550/credits?"))
+        assertFalse(moviePrewarmTmdb.single().contains("append_to_response"))
 
-        // Series load(): prewarms TMDB 219246 + loads detail
+        // Series load(): prewarms TMDB 219246 (without aggregate_credits) + loads detail
+        requestedUrls.clear()
         val loaded = provider.load("https://kkphim1.com/phim/khi-cuoc-doi-cho-ban-qua-quyt") as TvSeriesLoadResponse
         assertEquals("https://kkphim1.com/phim/khi-cuoc-doi-cho-ban-qua-quyt", loaded.url)
         assertTrue(requestedUrls.any { it.contains("api.themoviedb.org/3/tv/219246") })
+        assertTrue(requestedUrls.none { it.contains("aggregate_credits") })
+
+        provider.close()
+        adapter.close()
+        enrichmentApi.close()
+    }
+
+    @Test
+    fun singleMovieLoadsLightweightCreditsInParallelLimitsTo10PrioritizesPhotoAndSkipsSearchWhenNoTmdbId() = runBlocking {
+        val castEntriesJson = (0 until 14).joinToString(",") { idx ->
+            // Top-1 cast (order 0) has null profile_path; order >= 1 have profile_path
+            val profile = if (idx == 0) "null" else "\"/actor_$idx.jpg\""
+            """{"id":${100 + idx},"name":"Actor $idx","character":"Role $idx","profile_path":$profile,"order":$idx}"""
+        }
+        val tmdbUrls = Collections.synchronizedList(ArrayList<String>())
+        val enrichmentApi = NguonCApi(
+            httpFetcher = { url, _, _ ->
+                tmdbUrls.add(url)
+                when {
+                    url.contains("/movie/550/credits") ->
+                        NguonCApi.HttpResult(200, """{"id":550,"cast":[$castEntriesJson]}""")
+                    else -> NguonCApi.HttpResult(500, "")
+                }
+            }
+        )
+        val sourceActorsJson = (1..15).joinToString(",") { "\"Source Actor $it\"" }
+        val adapter = KKPhimAdapter(
+            httpFetcher = { url, _, _ ->
+                when {
+                    url.contains("danh-sach/phim-le") -> NguonCApi.HttpResult(
+                        200,
+                        """
+                        {
+                          "status": true,
+                          "data": {
+                            "APP_DOMAIN_CDN_IMAGE": "https://phimimg.com",
+                            "items": [
+                              {"name":"Fight Club","slug":"fight-club","type":"single","poster_url":"fc.jpg","episode_current":"Full","lang":"Vietsub","tmdb":{"type":"movie","id":"550"}},
+                              {"name":"No Tmdb","slug":"no-tmdb","type":"single","poster_url":"nt.jpg","episode_current":"Full","lang":"Vietsub"}
+                            ],
+                            "params": {"pagination": {"totalItems": 2, "totalItemsPerPage": 24, "currentPage": 1, "totalPages": 1}}
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                    url.contains("/phim/fight-club") -> NguonCApi.HttpResult(
+                        200,
+                        """
+                        {
+                          "status": true,
+                          "movie": {
+                            "name": "Fight Club",
+                            "slug": "fight-club",
+                            "origin_name": "Fight Club",
+                            "content": "Một bộ phim tâm lý kịch tính.",
+                            "type": "single",
+                            "poster_url": "https://phimimg.com/fc.jpg",
+                            "thumb_url": "https://phimimg.com/fc-bg.jpg",
+                            "episode_current": "Full",
+                            "actor": [$sourceActorsJson],
+                            "director": ["David Fincher"],
+                            "tmdb": {"type": "movie", "id": "550", "vote_average": 8.4, "vote_count": 29000}
+                          },
+                          "episodes": [{"server_name": "Vietsub", "server_data": [{"name": "Full", "slug": "full", "link_m3u8": "https://a.kvp1226.com/fc/index.m3u8"}]}]
+                        }
+                        """.trimIndent(),
+                    )
+                    url.contains("/phim/no-tmdb") -> NguonCApi.HttpResult(
+                        200,
+                        """
+                        {
+                          "status": true,
+                          "movie": {
+                            "name": "No Tmdb",
+                            "slug": "no-tmdb",
+                            "content": "Phim không có tmdbId.",
+                            "type": "single",
+                            "poster_url": "https://phimimg.com/nt.jpg",
+                            "episode_current": "Full",
+                            "actor": [$sourceActorsJson],
+                            "tmdb": {"type": null, "id": null, "vote_average": 7.5, "vote_count": 100}
+                          },
+                          "episodes": [{"server_name": "Vietsub", "server_data": [{"name": "Full", "slug": "full", "link_m3u8": "https://a.kvp1226.com/nt/index.m3u8"}]}]
+                        }
+                        """.trimIndent(),
+                    )
+                    else -> NguonCApi.HttpResult(404, "")
+                }
+            }
+        )
+        val provider = KKPhimProvider(kkPhimAdapter = adapter, enrichmentApi = enrichmentApi)
+        provider.getMainPage(1, MainPageRequest("Phim lẻ", "v1/api/danh-sach/phim-le", false))
+
+        // 1. Movie with tmdbId=550: strictly 1 /movie/550/credits request, max 10 actors, photo-bearing actor promoted to [0]
+        tmdbUrls.clear()
+        val loadedWithTmdb = provider.load("https://kkphim1.com/phim/fight-club")!!
+        assertEquals("Expected strictly 1 TMDB /credits call: $tmdbUrls", 1, tmdbUrls.size)
+        assertTrue(tmdbUrls.single().contains("/movie/550/credits?"))
+        val actors = loadedWithTmdb.actors.orEmpty()
+        assertEquals(10, actors.size)
+        assertTrue("First actor must have non-blank avatar URL so CloudStream renders circular avatars", !actors.first().actor.image.isNullOrBlank())
+        assertEquals("Actor 1", actors.first().actor.name)
+        assertEquals("Role 1", actors.first().roleString)
+        // Photo-less Actor 0 is moved after photo-bearing actors
+        assertEquals("Actor 0", actors.last().actor.name)
+        assertNull(actors.last().actor.image)
+
+        // 2. Movie without tmdbId: ZERO TMDB /search or /credits requests, fallback actors capped at 10
+        tmdbUrls.clear()
+        val loadedNoTmdb = provider.load("https://kkphim1.com/phim/no-tmdb")!!
+        assertTrue("Must fire 0 TMDB requests when tmdbId is missing: $tmdbUrls", tmdbUrls.isEmpty())
+        assertEquals(10, loadedNoTmdb.actors.orEmpty().size)
+        assertEquals("Source Actor 1", loadedNoTmdb.actors!!.first().actor.name)
 
         provider.close()
         adapter.close()

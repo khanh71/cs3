@@ -27,7 +27,8 @@ class KKPhimProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        // Only prewarm TMDB when list hint indicates a TV Series (single movies already carry full metadata on KKPhim)
+        // Prewarm TMDB in parallel with detail request: lightweight /movie/{tmdbId}/credits for single movies
+        // with tmdbId > 0, or bundled /{type}/{tmdbId} + /season for TV series.
         enrichmentApi.prewarmExternalMetaBySlug(
             slugOrUrl = url,
             sourceSiteUrl = kkPhimAdapter.siteUrl,
@@ -53,7 +54,17 @@ class KKPhimProvider(
             hasImages
 
         val externalMeta = if (skipExternalEnrichment) {
-            null
+            val tmdbId = extra.tmdbId?.takeIf { it > 0 }
+            if (tmdbId != null) {
+                val tmdbActors = enrichmentApi.fetchTmdbCastOnly(
+                    tmdbId = tmdbId,
+                    isSeries = false,
+                    tmdbType = extra.tmdbType,
+                )
+                if (tmdbActors.isNotEmpty()) NguonCParser.ExternalMeta(actors = tmdbActors) else null
+            } else {
+                null
+            }
         } else {
             enrichmentApi.fetchExternalMeta(
                 detail = detail,
@@ -72,7 +83,7 @@ class KKPhimProvider(
         val fallbackActors = NguonCParser.buildActorDataFromNames(
             actors = extra.actors,
             directors = extra.directors,
-        )
+        ).take(NguonCApi.MAX_CAST_MEMBERS)
 
         return toLoadResponse(
             detail = detail,

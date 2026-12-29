@@ -183,7 +183,8 @@ class VSMOVProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        // Prewarm TMDB media & TV season concurrently only when list hint indicates a Series
+        // Prewarm TMDB in parallel with detail request: lightweight /movie/{tmdbId}/credits for single movies
+        // with tmdbId > 0, or bundled /{type}/{tmdbId} + /season for TV series.
         enrichmentApi.prewarmExternalMetaBySlug(
             slugOrUrl = url,
             sourceSiteUrl = vsmovAdapter.siteUrl,
@@ -209,7 +210,17 @@ class VSMOVProvider(
             hasImages
 
         val externalMeta = if (skipExternalEnrichment) {
-            null
+            val tmdbId = extra.tmdbId?.takeIf { it > 0 }
+            if (tmdbId != null) {
+                val tmdbActors = enrichmentApi.fetchTmdbCastOnly(
+                    tmdbId = tmdbId,
+                    isSeries = false,
+                    tmdbType = extra.tmdbType,
+                )
+                if (tmdbActors.isNotEmpty()) NguonCParser.ExternalMeta(actors = tmdbActors) else null
+            } else {
+                null
+            }
         } else {
             enrichmentApi.fetchExternalMeta(
                 detail = detail,
@@ -431,7 +442,8 @@ class VSMOVProvider(
         val plot = NguonCParser.cleanHtmlDescription(detail.description)
         val actorDataList = NguonCParser.mergeActorAndDirectorData(
             externalActors = externalMeta?.actors.orEmpty(),
-            extraActors = NguonCParser.buildActorDataFromNames(extra.actors, extra.directors),
+            extraActors = NguonCParser.buildActorDataFromNames(extra.actors, extra.directors)
+                .take(NguonCApi.MAX_CAST_MEMBERS),
             castsCsv = detail.casts,
             directorCsv = detail.director,
         )

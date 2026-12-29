@@ -62,6 +62,11 @@ class NguonCApi(
         val topCast: List<RawCastEntry>,
     )
 
+    private data class ParsedTmdbCredits(
+        val topCast: List<RawCastEntry>,
+        val byPersonId: Map<Int, RawCastEntry>,
+    )
+
     private val cacheLock = Any()
     private val metadataCache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean {
@@ -166,10 +171,13 @@ class NguonCApi(
     }
 
     /**
-     * Speculatively warms TMDB media (and primary TV season `vi-VN`) in parallel with `getFilmDetail(url)`
-     * whenever the user taps a card previously seen in `getMainPage` or `search`.
-     * When [seriesOnly] is `true` (used by KKPhim & VSMOV where single movies already carry full metadata),
-     * skips prewarming unless the card was classified as a TV Series.
+     * Speculatively warms TMDB metadata in parallel with `getFilmDetail(url)` whenever the user taps
+     * a card previously seen in `getMainPage` or `search`:
+     * - When [seriesOnly] is `true` (used by KKPhim & VSMOV where single movies already carry full
+     *   rating/synopsis/poster metadata) and the card is a single movie with `tmdbId > 0`, prewarms
+     *   only the lightweight `/movie/{tmdbId}/credits` cast endpoint.
+     * - For TV Series (or when [seriesOnly] is `false`), prewarms `/{type}/{tmdbId}?append_to_response=...`
+     *   (plus primary TV season `vi-VN`).
      */
     fun prewarmExternalMetaBySlug(
         slugOrUrl: String,
@@ -192,10 +200,18 @@ class NguonCApi(
         }
 
         val likelyIsSeries = unpackIsSeries(packedHint)
-        if (seriesOnly && !likelyIsSeries) return
-
         val tmdbId = unpackTmdbId(packedHint)
         val tmdbType = unpackTmdbType(packedHint)
+        if (seriesOnly && !likelyIsSeries) {
+            if (tmdbId > 0) {
+                val mediaType = tmdbType ?: "movie"
+                ensureIoScope().launch {
+                    runCatching { fetchTmdbCreditsParsed(mediaType, tmdbId, "vi-VN") }
+                }
+            }
+            return
+        }
+
         val tmdbSeason = unpackTmdbSeason(packedHint)
         val validImdb = rawImdb?.trim()?.takeIf { NguonCParser.isValidImdbIdFast(it) }
 
@@ -476,6 +492,47 @@ class NguonCApi(
     }
 
     /**
+     * Lightweight cast-only TMDB lookup (`GET /{movie|tv}/{tmdbId}/credits?language=vi-VN`) for single
+     * movies that already carry complete source metadata (rating, synopsis, poster/backdrop).
+     *
+     * - Parses at most [MAX_CAST_MEMBERS] (10) cast members and shares [getParsedExternalCached] with prewarm.
+     * - Falls back to `en-US` `/credits` only when a top-10 actor name or role requires Latin fallback.
+     * - Prioritizes photo-bearing actors first so CloudStream always renders circular cast avatars.
+     * - Never throws; returns `emptyList()` on missing `tmdbId` or network/timeout failure.
+     */
+    suspend fun fetchTmdbCastOnly(
+        tmdbId: Int?,
+        isSeries: Boolean = false,
+        tmdbType: String? = null,
+    ): List<ActorData> {
+        val validId = tmdbId?.takeIf { it > 0 } ?: return emptyList()
+        val resolvedType = tmdbType?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { it == "tv" || it == "movie" }
+            ?: if (isSeries) "tv" else "movie"
+        return try {
+            val viCredits = fetchTmdbCreditsParsed(resolvedType, validId, "vi-VN") ?: return emptyList()
+            val rawCast = viCredits.topCast
+            if (rawCast.isEmpty()) return emptyList()
+
+            val needsEnCast = rawCast.any {
+                NguonCParser.needsLatinScriptFallback(it.name) ||
+                    NguonCParser.needsLatinScriptFallback(it.character)
+            }
+            val enCastById = if (needsEnCast) {
+                fetchTmdbCreditsMapOnly(resolvedType, validId, "en-US")
+            } else {
+                emptyMap()
+            }
+            buildTmdbActorsList(rawCast, enCastById)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            logError(e)
+            emptyList()
+        }
+    }
+
+    /**
      * Enriches film details with cast avatars, localized actor names, character role names,
      * and audience rating (0..10 scale) from TMDB (with Cinemeta IMDb rating fallback).
      * Memoizes resolved [NguonCParser.ExternalMeta] and deduplicates concurrent requests.
@@ -486,6 +543,7 @@ class NguonCApi(
         isSeries: Boolean,
         preparsed: NguonCParser.PreparsedDetail? = null,
         externalRefs: NguonCParser.SourceExternalRefs? = null,
+        allowTitleSearch: Boolean = false,
     ): NguonCParser.ExternalMeta {
         val slugKey = detail.slug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         val effectiveRefs = externalRefs ?: slugKey?.let { key ->
@@ -511,8 +569,20 @@ class NguonCApi(
                 null
             }
         }
+
+        val hasDirectTmdbId = (effectiveRefs?.tmdbId ?: 0) > 0
+        val hasValidImdbId = effectiveRefs?.imdbId?.trim()?.let { IMDB_ID_REGEX.matches(it) } == true
+        if (!hasDirectTmdbId && !hasValidImdbId && !allowTitleSearch) {
+            val genres = preparsed?.genres ?: detail.genres
+            return NguonCParser.ExternalMeta(
+                scoreOutOf10 = effectiveRefs?.knownScoreOutOf10?.takeIf { it in 0.1..10.0 },
+                contentRating = NguonCParser.extractNormalizedContentRating(null, genres),
+            )
+        }
+
         val cacheKey = if (slugKey != null) {
-            "$slugKey|$isSeries|${effectiveRefs?.tmdbId ?: 0}|${effectiveRefs?.imdbId.orEmpty()}"
+            val searchSuffix = if (allowTitleSearch) "|ts" else ""
+            "$slugKey|$isSeries|${effectiveRefs?.tmdbId ?: 0}|${effectiveRefs?.imdbId.orEmpty()}$searchSuffix"
         } else {
             null
         }
@@ -530,7 +600,7 @@ class NguonCApi(
 
         return try {
             if (cacheKey == null) {
-                resolveExternalMetaInternal(detail, isSeries, preparsed, effectiveRefs)
+                resolveExternalMetaInternal(detail, isSeries, preparsed, effectiveRefs, allowTitleSearch)
             } else {
                 var cachedHit: NguonCParser.ExternalMeta? = null
                 val deferred: Deferred<NguonCParser.ExternalMeta>? = synchronized(inFlightLock) {
@@ -546,7 +616,13 @@ class NguonCApi(
                         lateinit var created: Deferred<NguonCParser.ExternalMeta>
                         created = ensureIoScope().async {
                             try {
-                                val resolved = resolveExternalMetaInternal(detail, isSeries, preparsed, effectiveRefs)
+                                val resolved = resolveExternalMetaInternal(
+                                    detail = detail,
+                                    isSeries = isSeries,
+                                    preparsed = preparsed,
+                                    externalRefs = effectiveRefs,
+                                    allowTitleSearch = allowTitleSearch,
+                                )
                                 synchronized(externalMetaCacheLock) {
                                     externalMetaCache[cacheKey] = ExternalMetaCacheEntry(
                                         meta = resolved,
@@ -579,6 +655,7 @@ class NguonCApi(
         isSeries: Boolean,
         preparsed: NguonCParser.PreparsedDetail? = null,
         externalRefs: NguonCParser.SourceExternalRefs? = null,
+        allowTitleSearch: Boolean = false,
     ): NguonCParser.ExternalMeta {
         val preferredType = if (isSeries) "tv" else "movie"
         val alternateType = if (isSeries) "movie" else "tv"
@@ -653,8 +730,8 @@ class NguonCApi(
             }
         }
 
-        // 3. Fallback to TMDB title + year search when neither tmdb.id nor imdb.id resolved
-        if (mediaBundleVi == null) {
+        // 3. Optional title + year search (disabled by default to prevent blind guessing and extra latency when tmdbId is absent)
+        if (mediaBundleVi == null && allowTitleSearch) {
             val queryTitle = detail.originalName?.trim()?.takeIf { it.isNotBlank() }
                 ?: detail.name?.trim()?.takeIf { it.isNotBlank() }
             if (queryTitle != null) {
@@ -1280,7 +1357,7 @@ class NguonCApi(
         language: String,
     ): ParsedTmdbMedia? {
         val append = if (mediaType == "tv") {
-            "credits,aggregate_credits,content_ratings"
+            "credits,content_ratings"
         } else {
             "credits,release_dates"
         }
@@ -1290,10 +1367,28 @@ class NguonCApi(
                 ?.takeIf { (it.id ?: 0) > 0 }
                 ?: return@getParsedExternalCached null
             val topCast = extractMergedTmdbCast(parsed)
-            // Drop potentially huge (1,000+ guest star) credits/aggregateCredits trees from cached heap
+            // Drop credits trees from cached heap once top-10 cast is extracted
             ParsedTmdbMedia(
                 media = parsed.copy(credits = null, aggregateCredits = null),
                 topCast = topCast,
+            )
+        }
+    }
+
+    private suspend fun fetchTmdbCreditsParsed(
+        mediaType: String,
+        tmdbId: Int,
+        language: String,
+    ): ParsedTmdbCredits? {
+        val normalizedType = if (mediaType == "tv") "tv" else "movie"
+        val url = "$TMDB_API_BASE_URL/$normalizedType/$tmdbId/credits?api_key=$TMDB_API_KEY&language=$language"
+        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
+            val credits = runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull()
+                ?: return@getParsedExternalCached null
+            val topCast = extractMergedTmdbCast(TmdbMediaResponse(id = tmdbId, credits = credits))
+            ParsedTmdbCredits(
+                topCast = topCast,
+                byPersonId = if (topCast.isEmpty()) emptyMap() else topCast.associateBy { it.personId },
             )
         }
     }
@@ -1303,20 +1398,7 @@ class NguonCApi(
         tmdbId: Int,
         language: String,
     ): Map<Int, RawCastEntry> {
-        if (mediaType == "tv") {
-            val url = "$TMDB_API_BASE_URL/tv/$tmdbId?api_key=$TMDB_API_KEY&language=$language&append_to_response=credits,aggregate_credits"
-            return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
-                val parsed = runCatching { NguonCParser.mapper.readValue<TmdbMediaResponse>(body) }.getOrNull()
-                    ?: return@getParsedExternalCached null
-                extractMergedTmdbCast(parsed).associateBy { it.personId }
-            }.orEmpty()
-        }
-        val url = "$TMDB_API_BASE_URL/movie/$tmdbId/credits?api_key=$TMDB_API_KEY&language=$language"
-        return getParsedExternalCached(url, EXTERNAL_META_CACHE_TTL_MS) { body ->
-            val credits = runCatching { NguonCParser.mapper.readValue<TmdbCreditsResponse>(body) }.getOrNull()
-                ?: return@getParsedExternalCached null
-            extractMergedTmdbCast(TmdbMediaResponse(id = tmdbId, credits = credits)).associateBy { it.personId }
-        }.orEmpty()
+        return fetchTmdbCreditsParsed(mediaType, tmdbId, language)?.byPersonId.orEmpty()
     }
 
     private suspend fun fetchCinemetaMeta(
@@ -1613,7 +1695,7 @@ class NguonCApi(
         private const val MAX_IMDB_FALLBACK_HINTS = 64
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L
         private const val EXTERNAL_META_CACHE_TTL_MS = 30 * 60 * 1000L
-        private const val MAX_CAST_MEMBERS = 24
+        const val MAX_CAST_MEMBERS = 10
 
         private const val HINT_TMDB_ID_MASK = 0x7FFF_FFFFL
         private const val HINT_FLAG_IS_SERIES = 1L shl 32

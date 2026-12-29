@@ -98,16 +98,18 @@ class VSMOVOptimizationTest {
         assertEquals("Kẻ Đánh Cắp Giấc Mơ (Inception)", movieCard.name)
         assertEquals("https://vsmov.com/storage/images/inception-fallback.jpg", movieCard.posterUrl)
 
-        // Prewarm with seriesOnly=true: Movie must be skipped, Series must prewarm TMDB 1399
+        // Prewarm with seriesOnly=true: Movie prewarms ONLY lightweight /movie/27205/credits, Series prewarms /tv/1399 (without aggregate_credits)
         enrichmentApi.prewarmExternalMetaBySlug(
             movieCard.url,
             sourceSiteUrl = adapter.siteUrl,
             sourceApiBaseUrl = adapter.apiBaseUrl,
             seriesOnly = true,
         )
-        delay(40)
-        assertTrue(tmdbRequests.isEmpty())
+        delay(50)
+        assertEquals(1, tmdbRequests.size)
+        assertTrue(tmdbRequests.single().contains("api.themoviedb.org/3/movie/27205/credits?"))
 
+        tmdbRequests.clear()
         enrichmentApi.prewarmExternalMetaBySlug(
             seriesCard.url,
             sourceSiteUrl = adapter.siteUrl,
@@ -115,7 +117,96 @@ class VSMOVOptimizationTest {
             seriesOnly = true,
         )
         delay(80)
-        assertTrue(tmdbRequests.any { it.contains("api.themoviedb.org/3/tv/1399") })
+        assertTrue(tmdbRequests.any { it.contains("api.themoviedb.org/3/tv/1399?") })
+        assertTrue(tmdbRequests.none { it.contains("aggregate_credits") })
+
+        provider.close()
+        adapter.close()
+        enrichmentApi.close()
+    }
+
+    @Test
+    fun vsmovSingleMovieLoadsLightweightCreditsAndSkipsSearchWhenTmdbIdMissing() = runBlocking {
+        val castJson = (0 until 12).joinToString(",") { idx ->
+            val profile = if (idx == 0) "null" else "\"/vsmov_$idx.jpg\""
+            """{"id":${200 + idx},"name":"Cast $idx","character":"Char $idx","profile_path":$profile,"order":$idx}"""
+        }
+        val tmdbCalls = Collections.synchronizedList(ArrayList<String>())
+        val enrichmentApi = NguonCApi(
+            httpFetcher = { url, _, _ ->
+                tmdbCalls.add(url)
+                if (url.contains("/movie/27205/credits")) {
+                    NguonCApi.HttpResult(200, """{"id":27205,"cast":[$castJson]}""")
+                } else {
+                    NguonCApi.HttpResult(500, "")
+                }
+            }
+        )
+        val actorsArray = (1..14).joinToString(",") { "\"Actor $it\"" }
+        val adapter = VSMOVAdapter(
+            httpFetcher = { url, _, _ ->
+                when {
+                    url.contains("/phim/inception") -> NguonCApi.HttpResult(
+                        200,
+                        """
+                        {
+                          "status": "success",
+                          "movie": {
+                            "name": "Kẻ Đánh Cắp Giấc Mơ",
+                            "origin_name": "Inception",
+                            "slug": "inception",
+                            "content": "Dom Cobb đánh cắp bí mật từ tiềm thức.",
+                            "type": "single",
+                            "thumb_url": "https://vsmov.com/storage/images/inc-v.jpg",
+                            "poster_url": "https://vsmov.com/storage/images/inc-h.jpg",
+                            "episode_current": "Full",
+                            "actor": [$actorsArray],
+                            "tmdb": {"type": "movie", "id": 27205, "vote_average": 8.8, "vote_count": 35000}
+                          },
+                          "episodes": [{"server_name": "Vietsub #1", "server_data": [{"name": "Full", "slug": "full", "link_embed": "https://v1.streamvsmov.com/video/aaaa1111aaaa1111"}]}]
+                        }
+                        """.trimIndent(),
+                    )
+                    url.contains("/phim/no-tmdb-series") -> NguonCApi.HttpResult(
+                        200,
+                        """
+                        {
+                          "status": "success",
+                          "movie": {
+                            "name": "Phim Bộ Không TMDB",
+                            "slug": "no-tmdb-series",
+                            "content": "Phim bộ không có tmdbId.",
+                            "type": "series",
+                            "thumb_url": "https://vsmov.com/storage/images/s-v.jpg",
+                            "episode_current": "Tập 2",
+                            "episode_total": "10",
+                            "actor": [$actorsArray]
+                          },
+                          "episodes": [{"server_name": "Vietsub #1", "server_data": [
+                            {"name": "1", "slug": "tap-1", "link_embed": "https://v1.streamvsmov.com/video/1111"},
+                            {"name": "2", "slug": "tap-2", "link_embed": "https://v1.streamvsmov.com/video/2222"}
+                          ]}]
+                        }
+                        """.trimIndent(),
+                    )
+                    else -> NguonCApi.HttpResult(404, "")
+                }
+            }
+        )
+        val provider = VSMOVProvider(vsmovAdapter = adapter, enrichmentApi = enrichmentApi)
+
+        val movieResp = provider.load("https://vsmov.com/phim/inception")!!
+        assertEquals(1, tmdbCalls.size)
+        assertTrue(tmdbCalls.single().contains("/movie/27205/credits?"))
+        val movieActors = movieResp.actors.orEmpty()
+        assertEquals(10, movieActors.size)
+        assertTrue(!movieActors.first().actor.image.isNullOrBlank())
+        assertEquals("Cast 1", movieActors.first().actor.name)
+
+        tmdbCalls.clear()
+        val seriesNoTmdb = provider.load("https://vsmov.com/phim/no-tmdb-series")!!
+        assertTrue("Series without tmdbId/imdbId must fire 0 /search calls: $tmdbCalls", tmdbCalls.isEmpty())
+        assertEquals(10, seriesNoTmdb.actors.orEmpty().size)
 
         provider.close()
         adapter.close()

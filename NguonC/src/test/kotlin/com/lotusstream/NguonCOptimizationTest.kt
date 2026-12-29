@@ -307,4 +307,95 @@ class NguonCOptimizationTest {
         helperProvider.close()
         cache.close()
     }
+
+    @Test
+    fun tmdbEnrichmentOmitsAggregateCreditsLimitsTo10PrioritizesPhotosAndNeverSearchesWithoutTmdbId() = runBlocking {
+        val requestedUrls = Collections.synchronizedList(ArrayList<String>())
+        val viCastJson = (0 until 15).joinToString(",") { idx ->
+            val name = if (idx == 1) "이정재" else "Diễn viên $idx"
+            val profile = if (idx == 0) "null" else "\"/p_$idx.jpg\""
+            """{"id":${500 + idx},"name":"$name","character":"Vai $idx","profile_path":$profile,"order":$idx}"""
+        }
+        val enCastJson = """{"id":501,"name":"Lee Jung-jae","character":"Seong Gi-hun","profile_path":"/p_1.jpg","order":1}"""
+
+        val api = NguonCApi(
+            httpFetcher = { url, _, _ ->
+                requestedUrls.add(url)
+                when {
+                    url.contains("/film/squid-game") -> NguonCApi.HttpResult(
+                        200,
+                        """
+                        {
+                          "status": "success",
+                          "movie": {
+                            "name": "Trò Chơi Con Mực",
+                            "slug": "squid-game",
+                            "total_episodes": 8,
+                            "current_episode": "Tập 2",
+                            "tmdb": {"type": "tv", "id": 93405, "season": 1},
+                            "episodes": [{"server_name": "Vietsub", "items": [
+                              {"name": "1", "slug": "tap-1", "embed": "https://embed.streamc.xyz/1"},
+                              {"name": "2", "slug": "tap-2", "embed": "https://embed.streamc.xyz/2"}
+                            ]}]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                    url.contains("/film/no-id-film") -> NguonCApi.HttpResult(
+                        200,
+                        """
+                        {
+                          "status": "success",
+                          "movie": {
+                            "name": "Phim Không ID",
+                            "slug": "no-id-film",
+                            "total_episodes": 1,
+                            "current_episode": "Full",
+                            "casts": "${(1..14).joinToString(", ") { "DV $it" }}",
+                            "episodes": [{"server_name": "Vietsub", "items": [{"name": "Full", "slug": "full", "embed": "https://embed.streamc.xyz/f"}]}]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                    url.contains("/tv/93405?") && url.contains("language=vi-VN") -> NguonCApi.HttpResult(
+                        200,
+                        """{"id":93405,"name":"Squid Game","vote_average":7.9,"vote_count":14000,"seasons":[{"season_number":1,"episode_count":8}],"credits":{"cast":[$viCastJson]}}""",
+                    )
+                    url.contains("/tv/93405/credits?") && url.contains("language=en-US") -> NguonCApi.HttpResult(
+                        200,
+                        """{"id":93405,"cast":[$enCastJson]}""",
+                    )
+                    url.contains("/tv/93405/season/1") -> NguonCApi.HttpResult(
+                        200,
+                        """{"id":1,"season_number":1,"episodes":[{"episode_number":1,"name":"Đèn Đỏ, Đèn Xanh"}]}""",
+                    )
+                    else -> NguonCApi.HttpResult(404, "")
+                }
+            }
+        )
+        val provider = NguonCProvider(api = api)
+
+        // 1. TV Series with tmdbId + Hangul actor:
+        //    - Uses append_to_response=credits,content_ratings (NO aggregate_credits)
+        //    - Uses /tv/93405/credits?language=en-US for Latin script fallback
+        //    - Caps cast to 10 and moves photo-bearing Lee Jung-jae ahead of photo-less order-0 actor
+        val seriesResp = provider.load("https://phim.nguonc.com/phim/squid-game")!!
+        assertTrue(requestedUrls.none { it.contains("aggregate_credits") })
+        assertTrue(requestedUrls.any { it.contains("/tv/93405/credits?") && it.contains("language=en-US") })
+        val actors = seriesResp.actors.orEmpty()
+        assertEquals(10, actors.size)
+        assertTrue(!actors.first().actor.image.isNullOrBlank())
+        assertEquals("Lee Jung-jae", actors.first().actor.name)
+        assertEquals("Diễn viên 0", actors.last().actor.name)
+        assertNull(actors.last().actor.image)
+
+        // 2. Film without tmdbId: ZERO /search requests, fallback CSV cast capped at 10
+        requestedUrls.clear()
+        val noIdResp = provider.load("https://phim.nguonc.com/phim/no-id-film")!!
+        assertTrue("Must not call TMDB /search when tmdbId is missing: $requestedUrls", requestedUrls.none { it.contains("themoviedb.org") })
+        assertEquals(10, noIdResp.actors.orEmpty().size)
+
+        provider.close()
+        api.close()
+    }
 }
