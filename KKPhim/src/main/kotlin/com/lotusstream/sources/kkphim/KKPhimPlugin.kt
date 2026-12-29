@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 import com.lotusstream.FastHttpClient
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
+import com.lotusstream.PosterBadgeOverlay
 
 @CloudstreamPlugin
 class KKPhimPlugin : Plugin() {
@@ -16,6 +17,7 @@ class KKPhimPlugin : Plugin() {
 
     override fun load(context: Context) {
         FastHttpClient.bindApplicationContext(context)
+        PosterBadgeOverlay.install(context, KKPhimAdapter.SOURCE_ID)
         LocalHlsProxy.configurePreferredPort(LocalHlsProxy.PORT_KKPHIM)
         val enrichmentApi = NguonCApi()
         val kkPhimAdapter = KKPhimAdapter()
@@ -35,7 +37,7 @@ class KKPhimPlugin : Plugin() {
     }
 
     override fun beforeUnload() {
-        LocalHlsProxy.unregisterAdapter(KKPhimAdapter.SOURCE_ID)
+        PosterBadgeOverlay.uninstall(KKPhimAdapter.SOURCE_ID)
         LocalHlsProxy.stop()
         activeProvider?.close()
         activeKKPhimResolver?.close()

@@ -45,10 +45,6 @@ class NguonCProvider(
         versionSupplier = api.cacheVersion::get,
     )
 
-    init {
-        LocalHlsProxy.bindApi(api)
-    }
-
     override var mainUrl: String = NguonCApi.DEFAULT_SITE_URL
     override var name: String = "Nguồn C"
     override var lang: String = "vi"
@@ -97,6 +93,7 @@ class NguonCProvider(
             currentPage = safePage,
             hasNext = hasNext,
             ttlMs = PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS,
+            currentItemCount = mapped.size,
             pageKeyBuilder = { p -> "cat|$cleanCatalog|$p" },
             pageLoader = { p -> loadPreparedCatalogPage(request.data, p) },
         )
@@ -163,6 +160,7 @@ class NguonCProvider(
             currentPage = safePage,
             hasNext = hasNext,
             ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+            currentItemCount = mapped.size,
             pageKeyBuilder = { p -> "search|$normQuery|$p" },
             pageLoader = { p -> loadPreparedSearchPage(normQuery, p) },
         )

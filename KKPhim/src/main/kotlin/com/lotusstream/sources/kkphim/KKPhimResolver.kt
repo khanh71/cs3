@@ -1,13 +1,13 @@
 package com.lotusstream.sources.kkphim
 
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lotusstream.FastHttpClient
 import com.lotusstream.FilmServerSource
 import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
@@ -173,6 +173,40 @@ class KKPhimStreamResolver(
                 return true
             }
 
+            if (customHttpTransport == null) {
+                // Lazy Master .m3u8 registration: avoids pre-downloading Master .m3u8 across all servers
+                // before opening the player while preserving full HlsAdFilter filtering when ExoPlayer opens
+                // the stream (and emitting the direct HTTPS URL untouched when casting to Chromecast).
+                val origin = NguonCResolver.extractOrigin(candidateUrl) ?: siteUrl
+                val playbackUrl = if (isCasting) {
+                    candidateUrl
+                } else {
+                    LocalHlsProxy.registerLazyPlaylist(
+                        targetPlaylistUrl = candidateUrl,
+                        referer = "$siteUrl/",
+                        userAgent = NguonCApi.USER_AGENT,
+                        adFilterEnabled = true,
+                        proxyDisguisedSegmentsOnly = true,
+                    )
+                }
+                callback.invoke(
+                    newExtractorLink(
+                        source = linkLabel,
+                        name = linkLabel,
+                        url = playbackUrl,
+                        type = ExtractorLinkType.M3U8,
+                    ) {
+                        this.referer = "$origin/"
+                        this.quality = fallbackQuality
+                        this.headers = mapOf(
+                            "User-Agent" to NguonCApi.USER_AGENT,
+                            "Origin" to origin,
+                        )
+                    }
+                )
+                return true
+            }
+
             val verified = verifyAndRegisterHlsPlaylist(candidateUrl)
             if (verified != null) {
                 val playbackUrl = if (isCasting) verified.directEffectiveUrl else verified.proxiedUrl
@@ -317,8 +351,13 @@ class KKPhimStreamResolver(
         timeoutSec: Long,
     ): TransportResponse {
         customHttpTransport?.let { return it.get(url, headers, timeoutSec) }
-        val resp = app.get(url = url, headers = headers, cacheTime = 0, timeout = timeoutSec)
-        return TransportResponse(code = resp.code, body = resp.text, finalUrl = resp.url)
+        val resp = FastHttpClient.executeHttpGet(
+            url = url,
+            headers = FastHttpClient.buildHeaders(headers),
+            timeoutSec = timeoutSec,
+            allowDiskCache = false,
+        )
+        return TransportResponse(code = resp.code, body = resp.body, finalUrl = resp.finalUrl)
     }
 
     companion object {

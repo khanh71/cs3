@@ -18,7 +18,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lotusstream.FilmDetailResponse
 import com.lotusstream.FilmListResponse
 import com.lotusstream.FilmServerSource
-import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCParser
 import com.lotusstream.NguonCParser.mapDistinctSearchResponses
@@ -104,10 +103,6 @@ open class AdapterBackedProvider(
         versionSupplier = { adapter.cacheVersion() xor enrichmentApi.cacheVersion.get() },
     )
 
-    init {
-        LocalHlsProxy.registerAdapter(adapter)
-    }
-
     override var mainUrl: String = adapter.siteUrl
     override var name: String = adapter.displayName
     override var lang: String = "vi"
@@ -147,6 +142,7 @@ open class AdapterBackedProvider(
             currentPage = safePage,
             hasNext = hasNext,
             ttlMs = PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS,
+            currentItemCount = mapped.size,
             pageKeyBuilder = { p -> "cat|$cleanCatalog|$p" },
             pageLoader = { p -> loadPreparedCatalogPage(request.data, p) },
         )
@@ -213,6 +209,7 @@ open class AdapterBackedProvider(
             currentPage = safePage,
             hasNext = hasNext,
             ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+            currentItemCount = mapped.size,
             pageKeyBuilder = { p -> "search|$normQuery|$p" },
             pageLoader = { p -> loadPreparedSearchPage(normQuery, p) },
         )

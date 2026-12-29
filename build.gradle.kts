@@ -87,6 +87,9 @@ subprojects {
 
         cloudstream("com.lagradost:cloudstream3:pre-release")
 
+        // Compile against Coil 3 core/singleton API already bundled in Cloudstream host APK classloader
+        compileOnly("io.coil-kt.coil3:coil:3.0.4")
+
         implementation(kotlin("stdlib"))
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.0")
         implementation("com.github.Blatzar:NiceHttp:0.4.11")
@@ -97,6 +100,7 @@ subprojects {
         testImplementation("junit:junit:4.13.2")
         testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.0")
         testImplementation("org.mozilla:rhino:1.7.15")
+        testImplementation("io.coil-kt.coil3:coil:3.0.4")
     }
 
     afterEvaluate {

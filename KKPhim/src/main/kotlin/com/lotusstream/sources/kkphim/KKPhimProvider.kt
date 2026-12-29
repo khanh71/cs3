@@ -22,7 +22,18 @@ class KKPhimProvider(
     streamResolver = kkPhimResolver,
     enrichmentApi = enrichmentApi,
 ) {
+    init {
+        kkPhimAdapter.bindHintSink(enrichmentApi)
+    }
+
     override suspend fun load(url: String): LoadResponse? {
+        // Only prewarm TMDB when list hint indicates a TV Series (single movies already carry full metadata on KKPhim)
+        enrichmentApi.prewarmExternalMetaBySlug(
+            slugOrUrl = url,
+            sourceSiteUrl = kkPhimAdapter.siteUrl,
+            sourceApiBaseUrl = kkPhimAdapter.apiBaseUrl,
+            seriesOnly = true,
+        )
         val bundle = kkPhimAdapter.getFilmDetailBundle(url) ?: return null
         val detail = bundle.detailResponse.movie ?: return null
         val extra = bundle.extra

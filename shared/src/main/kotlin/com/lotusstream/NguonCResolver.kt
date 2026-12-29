@@ -4,7 +4,6 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.base64DecodeArray
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.newSubtitleFile
@@ -648,8 +647,13 @@ class NguonCResolver(
         timeoutSec: Long,
     ): TransportResponse {
         customHttpTransport?.let { return it.get(url, headers, timeoutSec) }
-        val resp = app.get(url = url, headers = headers, cacheTime = 0, timeout = timeoutSec)
-        return TransportResponse(code = resp.code, body = resp.text, finalUrl = resp.url)
+        val resp = FastHttpClient.executeHttpGet(
+            url = url,
+            headers = FastHttpClient.buildHeaders(headers),
+            timeoutSec = timeoutSec,
+            allowDiskCache = false,
+        )
+        return TransportResponse(code = resp.code, body = resp.body, finalUrl = resp.finalUrl)
     }
 
     private suspend fun httpPostJson(
@@ -660,14 +664,13 @@ class NguonCResolver(
     ): TransportResponse {
         customHttpTransport?.let { return it.postJson(url, jsonBody, headers, timeoutSec) }
         val requestBody = jsonBody.toRequestBody(JSON_MEDIA_TYPE)
-        val resp = app.post(
+        val resp = FastHttpClient.executeHttpPost(
             url = url,
-            headers = headers,
+            headers = FastHttpClient.buildHeaders(headers),
             requestBody = requestBody,
-            cacheTime = 0,
-            timeout = timeoutSec,
+            timeoutSec = timeoutSec,
         )
-        return TransportResponse(code = resp.code, body = resp.text, finalUrl = resp.url)
+        return TransportResponse(code = resp.code, body = resp.body, finalUrl = resp.finalUrl)
     }
 
     companion object {

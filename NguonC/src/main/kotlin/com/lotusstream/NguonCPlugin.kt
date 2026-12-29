@@ -12,6 +12,7 @@ class NguonCPlugin : Plugin() {
 
     override fun load(context: Context) {
         FastHttpClient.bindApplicationContext(context)
+        PosterBadgeOverlay.install(context, PLUGIN_ID)
         LocalHlsProxy.configurePreferredPort(LocalHlsProxy.PORT_NGUONC)
         val api = NguonCApi()
         val resolver = NguonCResolver()
@@ -25,6 +26,7 @@ class NguonCPlugin : Plugin() {
     }
 
     override fun beforeUnload() {
+        PosterBadgeOverlay.uninstall(PLUGIN_ID)
         LocalHlsProxy.stop()
         activeProvider?.close()
         activeResolver?.close()
@@ -32,5 +34,9 @@ class NguonCPlugin : Plugin() {
         activeProvider = null
         activeResolver = null
         activeApi = null
+    }
+
+    companion object {
+        private const val PLUGIN_ID = "nguonc"
     }
 }

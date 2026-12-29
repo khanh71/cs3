@@ -5,10 +5,10 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lotusstream.CinemetaMeta
 import com.lotusstream.CinemetaResponse
+import com.lotusstream.FastHttpClient
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCParser
 import com.lotusstream.TmdbContentRatingsEnvelope
@@ -175,14 +175,6 @@ class KhoPhimEnricher(
         @Volatile var parsed: Any? = null,
     )
 
-    internal data class KhoPhimListHint(
-        val title: String?,
-        val originName: String?,
-        val year: Int?,
-        val likelyIsSeries: Boolean,
-        val imageHashes: Set<String>,
-    )
-
     private val enrichCacheLock = Any()
     private val enrichCache = object : LinkedHashMap<String, CachedEnrichment>(48, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedEnrichment>?): Boolean {
@@ -197,13 +189,6 @@ class KhoPhimEnricher(
         }
     }
 
-    private val hintLock = Any()
-    private val listHints = object : LinkedHashMap<String, KhoPhimListHint>(128, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, KhoPhimListHint>?): Boolean {
-            return size > MAX_LIST_HINTS
-        }
-    }
-
     private val inFlightLock = Any()
     private val inFlightEnrich = HashMap<String, Deferred<EnrichedMeta>>()
     private val inFlightHttp = HashMap<String, Deferred<ParsedHttpEntry?>>()
@@ -215,6 +200,7 @@ class KhoPhimEnricher(
         "Accept" to "application/json",
         "User-Agent" to NguonCApi.USER_AGENT,
     )
+    private val okHeaders = FastHttpClient.buildHeaders(headers)
 
     private fun ensureIoScope(): CoroutineScope {
         val current = ioScope
@@ -238,98 +224,29 @@ class KhoPhimEnricher(
         synchronized(httpCacheLock) {
             httpCache.clear()
         }
-        synchronized(hintLock) {
-            listHints.clear()
-        }
-    }
-
-    internal fun buildHintForItem(
-        item: KhoPhimMovieListItemDto,
-        yearVal: Int?,
-        likelyIsSeries: Boolean,
-    ): KhoPhimListHint {
-        val hashes = HashSet<String>(4)
-        extractImageFilename(item.resolvedPosterString())?.let { hashes.add(it) }
-        extractImageFilename(item.resolvedThumbString())?.let { hashes.add(it) }
-        extractImageFilename(item.resolvedBackdropString())?.let { hashes.add(it) }
-        extractImageFilename(item.resolvedImageString())?.let { hashes.add(it) }
-        return KhoPhimListHint(
-            title = item.title,
-            originName = item.originName,
-            year = yearVal,
-            likelyIsSeries = likelyIsSeries,
-            imageHashes = hashes,
-        )
-    }
-
-    internal fun recordPrecomputedHints(entries: List<Pair<String, KhoPhimListHint>>) {
-        if (entries.isEmpty()) return
-        synchronized(hintLock) {
-            for ((slug, hint) in entries) {
-                listHints[slug] = hint
-            }
-        }
-    }
-
-    /**
-     * Records lightweight title + TMDB image hash hints from KhoPhim catalog/search items
-     * so `load(url)` can overlap TMDB candidate search concurrently with `api.getMovieDetail(url)`.
-     */
-    fun recordListHints(items: List<KhoPhimMovieListItemDto>?, catalogPath: String? = null) {
-        if (items.isNullOrEmpty()) return
-        val catalogLower = catalogPath?.lowercase(Locale.ROOT).orEmpty()
-        val catalogIsMovie = catalogLower.contains("movie_type/phim-le")
-        val catalogIsSeries = catalogLower.contains("movie_type/phim-bo") ||
-            catalogLower.contains("chuong-trinh-truyen-h") ||
-            catalogLower.contains("talk-show")
-        synchronized(hintLock) {
-            for (item in items) {
-                val slug = item.slug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: continue
-                val likelySeries = KhoPhimParser.classifyListItemIsSeriesFlags(item, catalogIsMovie, catalogIsSeries)
-                listHints[slug] = buildHintForItem(
-                    item = item,
-                    yearVal = NguonCParser.parseYear(item.year),
-                    likelyIsSeries = likelySeries,
-                )
-            }
-        }
-    }
-
-    /**
-     * Pre-warms TMDB candidate search in parallel with `api.getMovieDetail(url)` when a card hint exists.
-     * Shares `httpCache` and `inFlightHttp` so `findBestTmdbMatch` hits 0ms cached responses with zero duplicate requests.
-     */
-    fun prewarmFromListHint(slugOrUrl: String) {
-        val slug = KhoPhimParser.extractMovieSlug(slugOrUrl)?.lowercase(Locale.ROOT) ?: return
-        val hint = synchronized(hintLock) { listHints[slug] } ?: return
-        if (!hint.likelyIsSeries) return
-        val cleanOrigin = stripSeasonSuffix(hint.originName)
-        val cleanTitle = stripSeasonSuffix(hint.title)
-        val queries = buildSearchQueryCandidates(cleanOrigin, cleanTitle).take(3)
-        if (queries.isEmpty()) return
-
-        val scope = ensureIoScope()
-        for (q in queries) {
-            scope.launch {
-                runCatching { searchTmdbCandidates("tv", q) }
-            }
-        }
     }
 
     /**
      * Overlaps TMDB search, `vi-VN` media details, `en-US`/Cinemeta metadata, AND primary TV season episodes
-     * concurrently while KhoPhim's `GET /movies/{raw_movie_id}/episodes` is still in flight!
-     * Awaits [preparedEpisodesDeferred] only at the final episode reconciliation stage.
+     * concurrently while KhoPhim's `GET /movies/{raw_movie_id}/episodes` is still in flight.
+     * When [skipSeasonEpisodes] is `true` (e.g. `detail.schedule.episodes` already supplies specific episode titles),
+     * skips TMDB `/tv/{id}/season/{s}` fetches completely.
      */
     internal suspend fun fetchEnrichedMetaConcurrent(
         detail: KhoPhimMovieDetailDto,
         preliminaryIsSeries: Boolean,
         preparedEpisodesDeferred: Deferred<List<KhoPhimParser.PreparedKhoPhimEpisode>>,
+        skipSeasonEpisodes: Boolean = KhoPhimParser.hasSpecificScheduleEpisodeTitles(detail),
     ): Pair<Boolean, EnrichedMeta> {
         if (preparedEpisodesDeferred.isCompleted) {
             val completedEps = preparedEpisodesDeferred.await()
             val finalSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, completedEps)
-            return finalSeries to fetchEnrichedMetaPrepared(detail, completedEps, finalSeries)
+            return finalSeries to fetchEnrichedMetaPrepared(
+                detail = detail,
+                preparedEpisodes = completedEps,
+                isSeries = finalSeries,
+                skipSeasonEpisodes = skipSeasonEpisodes,
+            )
         }
 
         val slugLower = detail.slug?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -344,7 +261,6 @@ class KhoPhimEnricher(
             ?.let { NguonCParser.parseYear(it.year) }
             ?: if (targetSeason == 1) detailYear else null
 
-        // Stage 1 (runs concurrently with KhoPhim `/episodes` HTTP call!): resolve TMDB ID & `vi-VN` media
         val match = findBestTmdbMatch(
             detail = detail,
             preferredType = preferredType,
@@ -360,8 +276,7 @@ class KhoPhimEnricher(
             fetchRichTmdbMedia(resolvedType, resolvedTmdbId, "vi-VN", includeCredits = !khoPhimHasActors)
         }
 
-        // If `resolvedType == "tv"`, even kick off the primary TMDB season `vi-VN` fetch on ioScope before awaiting episodes!
-        if (match != null && match.first == "tv" && preloadedMediaVi != null) {
+        if (!skipSeasonEpisodes && match != null && match.first == "tv" && preloadedMediaVi != null) {
             val positiveSummaries = preloadedMediaVi.seasons.orEmpty()
                 .filter { (it.seasonNumber ?: 0) > 0 }
                 .sortedBy { it.seasonNumber }
@@ -383,7 +298,7 @@ class KhoPhimEnricher(
         val preparedEpisodes = preparedEpisodesDeferred.await()
         val finalIsSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, preparedEpisodes)
 
-        val cacheKey = "$slugLower|$finalIsSeries|s$targetSeason|e${preparedEpisodes.size}"
+        val cacheKey = "$slugLower|$finalIsSeries|s$targetSeason|e${preparedEpisodes.size}|skipS=$skipSeasonEpisodes"
         val now = System.currentTimeMillis()
         synchronized(enrichCacheLock) {
             val hit = enrichCache[cacheKey]
@@ -401,6 +316,7 @@ class KhoPhimEnricher(
             match = match,
             mediaVi = preloadedMediaVi,
             khoPhimHasActors = khoPhimHasActors,
+            skipSeasonEpisodes = skipSeasonEpisodes,
         )
         synchronized(enrichCacheLock) {
             enrichCache[cacheKey] = CachedEnrichment(
@@ -417,18 +333,24 @@ class KhoPhimEnricher(
         isSeries: Boolean,
     ): EnrichedMeta {
         val prepared = KhoPhimParser.prepareSortedEpisodes(episodes)
-        return fetchEnrichedMetaPrepared(detail, prepared, isSeries)
+        return fetchEnrichedMetaPrepared(
+            detail = detail,
+            preparedEpisodes = prepared,
+            isSeries = isSeries,
+            skipSeasonEpisodes = KhoPhimParser.hasSpecificScheduleEpisodeTitles(detail),
+        )
     }
 
     internal suspend fun fetchEnrichedMetaPrepared(
         detail: KhoPhimMovieDetailDto,
         preparedEpisodes: List<KhoPhimParser.PreparedKhoPhimEpisode>,
         isSeries: Boolean,
+        skipSeasonEpisodes: Boolean = KhoPhimParser.hasSpecificScheduleEpisodeTitles(detail),
     ): EnrichedMeta {
         val slug = detail.slug?.trim().orEmpty()
         val targetSeason = inferKhoPhimTargetSeason(detail)
         val maxEpCount = preparedEpisodes.size
-        val cacheKey = "${slug.lowercase(Locale.ROOT)}|$isSeries|s$targetSeason|e$maxEpCount"
+        val cacheKey = "${slug.lowercase(Locale.ROOT)}|$isSeries|s$targetSeason|e$maxEpCount|skipS=$skipSeasonEpisodes"
 
         val now = System.currentTimeMillis()
         synchronized(enrichCacheLock) {
@@ -452,7 +374,7 @@ class KhoPhimEnricher(
                 lateinit var created: Deferred<EnrichedMeta>
                 created = ensureIoScope().async {
                     try {
-                        resolveEnrichedMetaPrepared(detail, preparedEpisodes, isSeries, targetSeason).also { res ->
+                        resolveEnrichedMetaPrepared(detail, preparedEpisodes, isSeries, targetSeason, skipSeasonEpisodes).also { res ->
                             synchronized(enrichCacheLock) {
                                 enrichCache[cacheKey] = CachedEnrichment(
                                     value = res,
@@ -493,6 +415,7 @@ class KhoPhimEnricher(
         preparedEpisodes: List<KhoPhimParser.PreparedKhoPhimEpisode>,
         isSeries: Boolean,
         targetSeason: Int,
+        skipSeasonEpisodes: Boolean,
     ): EnrichedMeta {
         val preferredType = if (isSeries) "tv" else "movie"
         val alternateType = if (isSeries) "movie" else "tv"
@@ -527,6 +450,7 @@ class KhoPhimEnricher(
             match = match,
             mediaVi = mediaVi,
             khoPhimHasActors = khoPhimHasActors,
+            skipSeasonEpisodes = skipSeasonEpisodes,
         )
     }
 
@@ -539,6 +463,7 @@ class KhoPhimEnricher(
         match: Pair<String, Int>?,
         mediaVi: RichTmdbMediaDto?,
         khoPhimHasActors: Boolean,
+        skipSeasonEpisodes: Boolean = false,
     ): EnrichedMeta {
         val rawGenreNames = detail.genres.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
         val rawMovieTypeNames = detail.movieTypes.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
@@ -588,7 +513,7 @@ class KhoPhimEnricher(
                 }
             }
             val epsDeferred = async {
-                if (isSeries && resolvedType == "tv") {
+                if (isSeries && resolvedType == "tv" && !skipSeasonEpisodes) {
                     fetchTvSeasonEpisodesBilingual(
                         detail = detail,
                         preparedEpisodes = preparedEpisodes,
@@ -612,7 +537,7 @@ class KhoPhimEnricher(
             Triple(enDeferred.await(), epsDeferred.await(), cmDeferred.await())
         }
 
-        val mergedEpisodes = if (isSeries && resolvedType == "tv") {
+        val mergedEpisodes = if (isSeries && resolvedType == "tv" && !skipSeasonEpisodes) {
             mergeCinemetaAndInlineEpisodeFallbacks(
                 base = seasonEpisodes,
                 cinemeta = cinemeta,
@@ -687,19 +612,15 @@ class KhoPhimEnricher(
     ): Pair<String, Int>? {
         val cleanOrigin = stripSeasonSuffix(detail.originName)
         val cleanTitle = stripSeasonSuffix(detail.title)
-        val queries = buildSearchQueryCandidates(cleanOrigin, cleanTitle)
+        val queries = buildSearchQueryCandidates(cleanOrigin, cleanTitle).toList()
 
         if (queries.isEmpty()) return null
 
-        val primaryQueries = queries.take(3)
-        val primaryCandidates = coroutineScope {
-            primaryQueries.map { q ->
-                async { searchTmdbCandidates(preferredType, q) }
-            }.map { it.await() }.flatten()
-        }
-
-        val bestPrimary = scoreAndPickBestCandidate(
-            candidates = primaryCandidates,
+        // 1. Search with primary query first (`detail.originName` when present) instead of blasting
+        //    3 parallel `/search` requests up front; return immediately on a confident match.
+        val firstCandidates = searchTmdbCandidates(preferredType, queries[0])
+        val bestFirst = scoreAndPickBestCandidate(
+            candidates = firstCandidates,
             cleanOrigin = cleanOrigin,
             cleanTitle = cleanTitle,
             knownImageHashes = knownImageHashes,
@@ -707,6 +628,30 @@ class KhoPhimEnricher(
             season1Year = season1Year,
             targetSeason = targetSeason,
         )
+        if (bestFirst != null && bestFirst.second >= CONFIDENT_MATCH_SCORE) {
+            return preferredType to bestFirst.first
+        }
+
+        // 2. Fallback to remaining primary title variants only if the first query was not confident
+        val remainingPrimaryQueries = queries.drop(1).take(2)
+        val bestPrimary = if (remainingPrimaryQueries.isNotEmpty()) {
+            val extraPrimaryCandidates = coroutineScope {
+                remainingPrimaryQueries.map { q ->
+                    async { searchTmdbCandidates(preferredType, q) }
+                }.map { it.await() }.flatten()
+            }
+            scoreAndPickBestCandidate(
+                candidates = firstCandidates + extraPrimaryCandidates,
+                cleanOrigin = cleanOrigin,
+                cleanTitle = cleanTitle,
+                knownImageHashes = knownImageHashes,
+                detailYear = detailYear,
+                season1Year = season1Year,
+                targetSeason = targetSeason,
+            ) ?: bestFirst
+        } else {
+            bestFirst
+        }
         if (bestPrimary != null && bestPrimary.second >= CONFIDENT_MATCH_SCORE) {
             return preferredType to bestPrimary.first
         }
@@ -1387,14 +1332,12 @@ class KhoPhimEnricher(
             if (custom != null) {
                 custom(url, headers, timeoutSec)
             } else {
-                val r = app.get(
+                FastHttpClient.executeTextGet(
                     url = url,
-                    headers = headers,
-                    cacheTime = 30,
-                    cacheUnit = TimeUnit.MINUTES,
-                    timeout = timeoutSec,
+                    headers = okHeaders,
+                    timeoutSec = timeoutSec,
+                    allowDiskCache = true,
                 )
-                NguonCApi.HttpResult(r.code, r.text)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -1410,7 +1353,6 @@ class KhoPhimEnricher(
         private const val HTTP_CACHE_TTL_MS = 30 * 60 * 1000L
         private const val MAX_ENRICH_CACHE_ENTRIES = 64
         private const val MAX_HTTP_CACHE_ENTRIES = 160
-        private const val MAX_LIST_HINTS = 256
         private const val CONFIDENT_MATCH_SCORE = 160
         private const val MIN_PLAUSIBLE_MATCH_SCORE = 95
 

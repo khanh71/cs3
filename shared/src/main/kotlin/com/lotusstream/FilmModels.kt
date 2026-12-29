@@ -48,6 +48,7 @@ data class FilmItem(
     @JsonProperty("total_episodes") val totalEpisodes: Any? = null,
     @JsonProperty("current_episode") val currentEpisode: String? = null,
     @JsonProperty("language") val language: String? = null,
+    @Transient val tmdbType: String? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)

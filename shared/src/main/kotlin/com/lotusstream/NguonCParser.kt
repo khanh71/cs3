@@ -385,17 +385,19 @@ object NguonCParser {
         val hasSourceEpisodeTitles: Boolean = false,
     )
 
-    fun parseListResponse(json: String?): FilmListResponse? = parseListResponse(json, null, null)
+    fun parseListResponse(json: String?): FilmListResponse? =
+        parseListResponse(json, catalogPath = null, hintSink = null, includeOriginName = true)
 
     internal fun parseListResponse(
         json: String?,
         catalogPath: String? = null,
-        hintsOut: MutableList<Pair<String, NguonCApi.FilmDetailHint>>? = null,
+        hintSink: NguonCApi? = null,
+        includeOriginName: Boolean = true,
     ): FilmListResponse? {
         if (json.isNullOrBlank()) return null
         return try {
             mapper.factory.createParser(json).use { p ->
-                parseListStream(p, catalogPath, hintsOut)
+                parseListStream(p, catalogPath, hintSink, includeOriginName)
             }
         } catch (e: Exception) {
             logError(e)
@@ -403,16 +405,18 @@ object NguonCParser {
         }
     }
 
-    fun parseListStream(inputStream: InputStream): FilmListResponse? = parseListStream(inputStream, null, null)
+    fun parseListStream(inputStream: InputStream): FilmListResponse? =
+        parseListStream(inputStream, catalogPath = null, hintSink = null, includeOriginName = true)
 
     internal fun parseListStream(
         inputStream: InputStream,
         catalogPath: String? = null,
-        hintsOut: MutableList<Pair<String, NguonCApi.FilmDetailHint>>? = null,
+        hintSink: NguonCApi? = null,
+        includeOriginName: Boolean = true,
     ): FilmListResponse? {
         return try {
             mapper.factory.createParser(inputStream).use { p ->
-                parseListStream(p, catalogPath, hintsOut)
+                parseListStream(p, catalogPath, hintSink, includeOriginName)
             }
         } catch (e: Exception) {
             logError(e)
@@ -422,15 +426,19 @@ object NguonCParser {
 
     /**
      * Single-pass UTF-8 streaming parser for Nguồn C catalog & search responses.
-     * Skips bulky unused list fields (`description` HTML, `casts`, `director`, `created`, `modified`, `time`)
-     * directly at the byte-tokenizer level without allocating UTF-16 strings or intermediate AST nodes.
+     * Reads strictly the minimal card fields (`slug`, `name`, 1 WebP-first vertical poster URL,
+     * `quality`, `total_episodes`, `current_episode`, `language`, and compact integer TMDB/IMDb hint),
+     * skipping `cat`, `year`, horizontal `poster_url`s (when vertical `thumb_url` is present), and
+     * `original_name` (on non-search catalog pages when `name` is non-empty).
      */
-    fun parseListStream(p: JsonParser): FilmListResponse? = parseListStream(p, null, null)
+    fun parseListStream(p: JsonParser): FilmListResponse? =
+        parseListStream(p, catalogPath = null, hintSink = null, includeOriginName = true)
 
     internal fun parseListStream(
         p: JsonParser,
         catalogPath: String? = null,
-        hintsOut: MutableList<Pair<String, NguonCApi.FilmDetailHint>>? = null,
+        hintSink: NguonCApi? = null,
+        includeOriginName: Boolean = true,
     ): FilmListResponse? {
         if (p.nextToken() != JsonToken.START_OBJECT) return null
 
@@ -441,8 +449,9 @@ object NguonCParser {
         var status: String? = null
         var message: String? = null
         var paginate: FilmPaginate? = null
-        var cat: FilmCatalogMeta? = null
         var items: List<FilmItem>? = null
+
+        val hintBuffer = if (hintSink != null) CompactHintCollector() else null
 
         while (p.nextToken() != JsonToken.END_OBJECT) {
             val field = p.currentName ?: continue
@@ -454,20 +463,45 @@ object NguonCParser {
                 }
                 "message" -> message = readTrimmedScalar(p, tok)
                 "paginate" -> paginate = parseStreamPaginate(p, tok)
-                "cat" -> cat = parseStreamCatalogMeta(p, tok)
-                "items" -> items = parseStreamFilmItems(p, tok, catalogIsMovie, catalogIsSeries, hintsOut)
+                "items" -> items = parseStreamFilmItems(p, tok, catalogIsMovie, catalogIsSeries, includeOriginName, hintBuffer)
                 else -> if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) p.skipChildren()
             }
         }
 
         if (status.equals("error", ignoreCase = true)) return null
+        if (hintSink != null && hintBuffer != null && hintBuffer.size > 0) {
+            hintSink.recordBatchHints(hintBuffer.slugs, hintBuffer.packedHints, hintBuffer.rawImdbIds, hintBuffer.size)
+        }
         return FilmListResponse(
             status = status,
             message = message,
             paginate = paginate,
-            cat = cat,
+            cat = null,
             items = items,
         )
+    }
+
+    internal class CompactHintCollector(initialCapacity: Int = 24) {
+        val slugs = ArrayList<String>(initialCapacity)
+        var packedHints = LongArray(initialCapacity)
+        var rawImdbIds: Array<String?>? = null
+        var size = 0
+
+        fun add(slugLower: String, packedHint: Long, rawImdbId: String? = null) {
+            val idx = size
+            if (idx >= packedHints.size) {
+                val newCap = packedHints.size * 2
+                packedHints = packedHints.copyOf(newCap)
+                rawImdbIds = rawImdbIds?.copyOf(newCap)
+            }
+            slugs.add(slugLower)
+            packedHints[idx] = packedHint
+            if (!rawImdbId.isNullOrEmpty()) {
+                val arr = rawImdbIds ?: arrayOfNulls<String>(packedHints.size).also { rawImdbIds = it }
+                arr[idx] = rawImdbId
+            }
+            size = idx + 1
+        }
     }
 
     internal fun readTrimmedScalar(p: JsonParser, tok: JsonToken? = p.currentToken): String? {
@@ -479,6 +513,12 @@ object NguonCParser {
         val raw = p.valueAsString ?: return null
         val t = raw.trim()
         return t.ifEmpty { null }
+    }
+
+    private fun skipIfContainer(p: JsonParser, tok: JsonToken) {
+        if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) {
+            p.skipChildren()
+        }
     }
 
     private fun parseStreamPaginate(p: JsonParser, tok: JsonToken): FilmPaginate? {
@@ -509,45 +549,25 @@ object NguonCParser {
         )
     }
 
-    private fun parseStreamCatalogMeta(p: JsonParser, tok: JsonToken): FilmCatalogMeta? {
-        if (tok != JsonToken.START_OBJECT) {
-            if (tok == JsonToken.START_ARRAY) p.skipChildren()
-            return null
-        }
-        var name: String? = null
-        var title: String? = null
-        var slug: String? = null
-        while (p.nextToken() != JsonToken.END_OBJECT) {
-            val f = p.currentName ?: continue
-            val t = p.nextToken() ?: break
-            when (f) {
-                "name" -> name = readTrimmedScalar(p, t)
-                "title" -> title = readTrimmedScalar(p, t)
-                "slug" -> slug = readTrimmedScalar(p, t)
-                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
-            }
-        }
-        return FilmCatalogMeta(name = name, title = title, slug = slug)
-    }
-
     private fun parseStreamFilmItems(
         p: JsonParser,
         tok: JsonToken,
         catalogIsMovie: Boolean,
         catalogIsSeries: Boolean,
-        hintsOut: MutableList<Pair<String, NguonCApi.FilmDetailHint>>?,
+        includeOriginName: Boolean,
+        hintCollector: CompactHintCollector?,
     ): List<FilmItem>? {
         if (tok == JsonToken.VALUE_NULL) return null
         if (tok == JsonToken.START_OBJECT) {
-            return listOf(parseSingleStreamFilmItem(p, catalogIsMovie, catalogIsSeries, hintsOut))
+            return listOf(parseSingleStreamFilmItem(p, catalogIsMovie, catalogIsSeries, includeOriginName, hintCollector))
         }
         if (tok != JsonToken.START_ARRAY) return null
-        val out = ArrayList<FilmItem>(24)
+        val out = ArrayList<FilmItem>(16)
         while (true) {
             val elemTok = p.nextToken() ?: break
             if (elemTok == JsonToken.END_ARRAY) break
             if (elemTok == JsonToken.START_OBJECT) {
-                out.add(parseSingleStreamFilmItem(p, catalogIsMovie, catalogIsSeries, hintsOut))
+                out.add(parseSingleStreamFilmItem(p, catalogIsMovie, catalogIsSeries, includeOriginName, hintCollector))
             } else if (elemTok == JsonToken.START_ARRAY) {
                 p.skipChildren()
             }
@@ -559,22 +579,24 @@ object NguonCParser {
         p: JsonParser,
         catalogIsMovie: Boolean,
         catalogIsSeries: Boolean,
-        hintsOut: MutableList<Pair<String, NguonCApi.FilmDetailHint>>?,
+        includeOriginName: Boolean,
+        hintCollector: CompactHintCollector?,
     ): FilmItem {
         var name: String? = null
         var slug: String? = null
         var originalName: String? = null
-        var thumbUrl: String? = null
         var thumbUrlWebp: String? = null
-        var posterUrl: String? = null
-        var posterUrlWebp: String? = null
+        var thumbUrl: String? = null
+        var fallbackPosterWebp: String? = null
+        var fallbackPoster: String? = null
         var totalEpisodes: Any? = null
         var currentEpisode: String? = null
         var quality: String? = null
         var language: String? = null
-        var year: Any? = null
-        var tmdb: RawNguonCTmdbDto? = null
-        var imdb: RawNguonCImdbDto? = null
+        var tmdbId = 0
+        var tmdbType: String? = null
+        var tmdbSeason = 0
+        var rawImdbId: String? = null
 
         while (p.nextToken() != JsonToken.END_OBJECT) {
             val f = p.currentName ?: continue
@@ -582,100 +604,112 @@ object NguonCParser {
             when (f) {
                 "name" -> name = readTrimmedScalar(p, t)
                 "slug" -> slug = readTrimmedScalar(p, t)
-                "original_name" -> originalName = readTrimmedScalar(p, t)
-                "thumb_url" -> thumbUrl = readTrimmedScalar(p, t)
+                "original_name" -> {
+                    if (includeOriginName || name == null) {
+                        originalName = readTrimmedScalar(p, t)
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
                 "thumb_url_webp" -> thumbUrlWebp = readTrimmedScalar(p, t)
-                "poster_url" -> posterUrl = readTrimmedScalar(p, t)
-                "poster_url_webp" -> posterUrlWebp = readTrimmedScalar(p, t)
+                "thumb_url" -> {
+                    if (thumbUrlWebp == null) {
+                        thumbUrl = readTrimmedScalar(p, t)
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
+                "poster_url_webp" -> {
+                    if (thumbUrlWebp == null && thumbUrl == null) {
+                        fallbackPosterWebp = readTrimmedScalar(p, t)
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
+                "poster_url" -> {
+                    if (thumbUrlWebp == null && thumbUrl == null && fallbackPosterWebp == null) {
+                        fallbackPoster = readTrimmedScalar(p, t)
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
                 "total_episodes" -> totalEpisodes = FastHttpClient.readTotalEpisodesScalar(p, t)
                 "current_episode" -> currentEpisode = readTrimmedScalar(p, t)
                 "quality" -> quality = readTrimmedScalar(p, t)
                 "language" -> language = readTrimmedScalar(p, t)
-                "year" -> year = FastHttpClient.readYearOrRawScalar(p, t)
-                "tmdb" -> if (hintsOut != null) tmdb = parseStreamTmdbInfo(p, t) else if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
-                "imdb" -> if (hintsOut != null) imdb = parseStreamImdbInfo(p, t) else if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
-                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+                "tmdb" -> {
+                    if (t == JsonToken.START_OBJECT) {
+                        while (p.nextToken() != JsonToken.END_OBJECT) {
+                            val tf = p.currentName ?: continue
+                            val tt = p.nextToken() ?: break
+                            when (tf) {
+                                "id" -> tmdbId = FastHttpClient.readNullableInt(p, tt) ?: 0
+                                "type" -> tmdbType = readTrimmedScalar(p, tt)
+                                "season" -> tmdbSeason = FastHttpClient.readNullableInt(p, tt) ?: 0
+                                else -> skipIfContainer(p, tt)
+                            }
+                        }
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
+                "imdb" -> {
+                    if (hintCollector != null && tmdbId <= 0 && t == JsonToken.START_OBJECT) {
+                        while (p.nextToken() != JsonToken.END_OBJECT) {
+                            val imf = p.currentName ?: continue
+                            val imt = p.nextToken() ?: break
+                            if (imf == "id") {
+                                rawImdbId = readTrimmedScalar(p, imt)
+                            } else {
+                                skipIfContainer(p, imt)
+                            }
+                        }
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
+                else -> skipIfContainer(p, t)
             }
         }
 
+        val resolvedName = name ?: originalName
+        val keptOriginName = if (includeOriginName) originalName else null
+        val singleVerticalPoster = thumbUrlWebp ?: thumbUrl ?: fallbackPosterWebp ?: fallbackPoster
+        val cleanTmdbType = tmdbType?.lowercase(Locale.ROOT)?.takeIf { it == "tv" || it == "movie" }
+
         val item = FilmItem(
             slug = slug,
-            name = name,
-            originalName = originalName,
-            thumbUrl = thumbUrl ?: thumbUrlWebp,
-            posterUrl = posterUrl ?: posterUrlWebp,
-            year = year,
+            name = resolvedName,
+            originalName = keptOriginName,
+            thumbUrl = singleVerticalPoster,
+            posterUrl = null,
+            year = null,
             quality = quality,
             totalEpisodes = totalEpisodes,
             currentEpisode = currentEpisode,
             language = language,
+            tmdbType = cleanTmdbType,
         )
 
-        if (hintsOut != null && !slug.isNullOrBlank()) {
-            val tmdbId = tmdb?.id?.takeIf { it > 0 }
-            val imdbId = imdb?.id?.trim()?.takeIf { isValidImdbIdFast(it) }
-            if (tmdbId != null || imdbId != null) {
-                val tmdbType = tmdb?.type?.trim()?.lowercase(Locale.ROOT)
-                val foldedCur = foldVietnameseAscii(currentEpisode)
-                val likelySeries = isSeriesFromListItemWithFoldedCur(
-                    item = item,
-                    foldedCur = foldedCur,
-                    catalogIsMovie = catalogIsMovie,
-                    catalogIsSeries = catalogIsSeries,
-                    tmdbTypeHint = tmdbType,
-                )
-                hintsOut.add(
-                    slug.lowercase(Locale.ROOT) to NguonCApi.FilmDetailHint(
-                        tmdbId = tmdbId,
-                        tmdbType = tmdbType,
-                        tmdbSeason = tmdb?.season?.takeIf { it > 0 },
-                        imdbId = imdbId,
-                        likelyIsSeries = likelySeries,
-                    )
-                )
-            }
+        if (hintCollector != null && !slug.isNullOrBlank() && (tmdbId > 0 || !rawImdbId.isNullOrEmpty())) {
+            val foldedCur = foldVietnameseAscii(currentEpisode)
+            val likelySeries = isSeriesFromListItemWithFoldedCur(
+                item = item,
+                foldedCur = foldedCur,
+                catalogIsMovie = catalogIsMovie,
+                catalogIsSeries = catalogIsSeries,
+                tmdbTypeHint = cleanTmdbType,
+            )
+            val packed = NguonCApi.packTmdbHint(
+                tmdbId = tmdbId,
+                likelyIsSeries = likelySeries,
+                tmdbType = cleanTmdbType,
+                tmdbSeason = tmdbSeason,
+            )
+            hintCollector.add(slug.lowercase(Locale.ROOT), packed, if (tmdbId > 0) null else rawImdbId)
         }
 
         return item
-    }
-
-    private fun parseStreamTmdbInfo(p: JsonParser, tok: JsonToken): RawNguonCTmdbDto? {
-        if (tok != JsonToken.START_OBJECT) {
-            if (tok == JsonToken.START_ARRAY) p.skipChildren()
-            return null
-        }
-        var id: Int? = null
-        var type: String? = null
-        var season: Int? = null
-        while (p.nextToken() != JsonToken.END_OBJECT) {
-            val f = p.currentName ?: continue
-            val t = p.nextToken() ?: break
-            when (f) {
-                "id" -> id = FastHttpClient.readNullableInt(p, t)
-                "type" -> type = readTrimmedScalar(p, t)
-                "season" -> season = FastHttpClient.readNullableInt(p, t)
-                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
-            }
-        }
-        if (id == null && type == null && season == null) return null
-        return RawNguonCTmdbDto(id = id, type = type, season = season)
-    }
-
-    private fun parseStreamImdbInfo(p: JsonParser, tok: JsonToken): RawNguonCImdbDto? {
-        if (tok != JsonToken.START_OBJECT) {
-            if (tok == JsonToken.START_ARRAY) p.skipChildren()
-            return null
-        }
-        var id: String? = null
-        while (p.nextToken() != JsonToken.END_OBJECT) {
-            val f = p.currentName ?: continue
-            val t = p.nextToken() ?: break
-            when (f) {
-                "id" -> id = readTrimmedScalar(p, t)
-                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
-            }
-        }
-        return if (id != null) RawNguonCImdbDto(id = id) else null
     }
 
     fun parseDetailBundle(json: String?): NguonCParsedDetailBundle? {
@@ -706,8 +740,8 @@ object NguonCParser {
                 slug = raw.slug,
                 name = raw.name,
                 originalName = raw.originalName,
-                thumbUrl = raw.thumbUrl ?: raw.thumbUrlWebp,
-                posterUrl = raw.posterUrl ?: raw.posterUrlWebp,
+                thumbUrl = raw.thumbUrlWebp ?: raw.thumbUrl,
+                posterUrl = raw.posterUrlWebp ?: raw.posterUrl,
                 description = raw.description,
                 year = resolvedYear,
                 time = raw.time,
@@ -1880,6 +1914,7 @@ object NguonCParser {
 
         return when {
             catalogIsMovie && (totalEps == null || totalEps <= 1) && !curIndicatesSeries -> false
+            totalEps == 1 && curIndicatesFullMovie && tmdbType == "movie" -> false
             catalogIsSeries -> true
             (totalEps ?: 0) > 1 -> true
             curIndicatesSeries -> true
@@ -2670,7 +2705,7 @@ object NguonCParser {
 
     /**
      * Single-pass mapping for catalog/search pages, hoisting per-page constants (`mainUrlClean`,
-     * `sourceId`, `proxyPort`, `catalogIsMovie`, `catalogIsSeries`) out of the item loop.
+     * `posterHeaders`, `catalogIsMovie`, `catalogIsSeries`) out of the item loop without starting `LocalHlsProxy`.
      */
     fun MainAPI.mapDistinctSearchResponses(
         items: List<FilmItem>?,
@@ -2679,8 +2714,7 @@ object NguonCParser {
     ): List<SearchResponse> {
         if (items.isNullOrEmpty()) return emptyList()
         val mainUrlClean = this.mainUrl.trimEnd('/')
-        val sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(mainUrlClean)
-        val proxyPort = LocalHlsProxy.start()
+        val posterHeaders = PosterBadgeOverlay.buildRefererHeaders(mainUrlClean)
         val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
         val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
             catalogPath?.contains("tv-shows", ignoreCase = true) == true
@@ -2692,8 +2726,7 @@ object NguonCParser {
                 item = item,
                 fromSearch = fromSearch,
                 mainUrlClean = mainUrlClean,
-                sourceId = sourceId,
-                proxyPort = proxyPort,
+                posterHeaders = posterHeaders,
                 catalogIsMovie = catalogIsMovie,
                 catalogIsSeries = catalogIsSeries,
             )?.let { result.add(it) }
@@ -2744,8 +2777,7 @@ object NguonCParser {
             item = item,
             fromSearch = fromSearch,
             mainUrlClean = mainUrlClean,
-            sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(mainUrlClean),
-            proxyPort = LocalHlsProxy.start(),
+            posterHeaders = PosterBadgeOverlay.buildRefererHeaders(mainUrlClean),
             catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true,
             catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
                 catalogPath?.contains("tv-shows", ignoreCase = true) == true,
@@ -2756,8 +2788,7 @@ object NguonCParser {
         item: FilmItem,
         fromSearch: Boolean,
         mainUrlClean: String,
-        sourceId: String?,
-        proxyPort: Int,
+        posterHeaders: Map<String, String>,
         catalogIsMovie: Boolean,
         catalogIsSeries: Boolean,
     ): SearchResponse? {
@@ -2765,14 +2796,17 @@ object NguonCParser {
         val primaryName = item.name?.trim()?.takeIf { it.isNotBlank() }
             ?: item.originalName?.trim()?.takeIf { it.isNotBlank() }
             ?: return null
-        val origName = item.originalName?.trim()?.takeIf {
-            it.isNotBlank() && !it.equals(primaryName, ignoreCase = true)
-        }
 
-        // In search mode, expose both Vietnamese and original/alternate title so users searching
-        // by English/Romaji/original_name immediately recognize the matched film.
-        val displayTitle = if (fromSearch && origName != null && !primaryName.contains(origName, ignoreCase = true)) {
-            "$primaryName ($origName)"
+        // Only parse/merge originalName in search mode so users searching by English/Romaji recognize the film.
+        val displayTitle = if (fromSearch) {
+            val origName = item.originalName?.trim()?.takeIf {
+                it.isNotBlank() && !it.equals(primaryName, ignoreCase = true)
+            }
+            if (origName != null && !primaryName.contains(origName, ignoreCase = true)) {
+                "$primaryName ($origName)"
+            } else {
+                primaryName
+            }
         } else {
             primaryName
         }
@@ -2782,24 +2816,21 @@ object NguonCParser {
         } else {
             fixUrlNull("/phim/$slug") ?: "${this.mainUrl}/phim/$slug"
         }
-        val verticalPoster = resolveVerticalPoster(
-            item.thumbUrl,
-            item.posterUrl,
-            baseUrl = mainUrlClean,
-        )
-        val parsedYear = parseYear(item.year)
+        val verticalPoster = normalizeHttpUrl(item.thumbUrl, mainUrlClean)
+            ?: normalizeHttpUrl(item.posterUrl, mainUrlClean)
         val searchQuality = parseSearchQuality(item.quality, item.currentEpisode)
         val foldedCur = foldVietnameseAscii(item.currentEpisode)
-        val isSeries = isSeriesFromListItemWithFoldedCur(item, foldedCur, catalogIsMovie, catalogIsSeries)
+        val isSeries = isSeriesFromListItemWithFoldedCur(
+            item = item,
+            foldedCur = foldedCur,
+            catalogIsMovie = catalogIsMovie,
+            catalogIsSeries = catalogIsSeries,
+            tmdbTypeHint = item.tmdbType,
+        )
 
         val badgeMask = computePosterBadgeMaskFromFoldedCur(item.language, foldedCur)
         val badgedPosterUrl = verticalPoster?.let { rawUrl ->
-            LocalHlsProxy.buildPosterUrlFast(
-                rawPosterUrl = rawUrl,
-                badgeMask = badgeMask,
-                sourceId = sourceId,
-                knownPort = proxyPort,
-            )
+            PosterBadgeOverlay.buildPosterUrl(rawPosterUrl = rawUrl, badgeMask = badgeMask)
         }
 
         return if (isSeries) {
@@ -2810,8 +2841,7 @@ object NguonCParser {
                 fix = false,
             ) {
                 this.posterUrl = badgedPosterUrl
-                this.year = parsedYear
-                this.otherName = origName
+                this.posterHeaders = posterHeaders
                 this.quality = searchQuality
             }
         } else {
@@ -2822,7 +2852,7 @@ object NguonCParser {
                 fix = false,
             ) {
                 this.posterUrl = badgedPosterUrl
-                this.year = parsedYear
+                this.posterHeaders = posterHeaders
                 this.quality = searchQuality
             }
         }

@@ -3,7 +3,6 @@ package com.lotusstream.sources.khophim
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.amap
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.base64DecodeArray
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.newSubtitleFile
@@ -14,6 +13,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.httpsify
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lotusstream.FastHttpClient
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCParser
 import com.lotusstream.NguonCResolver
@@ -404,6 +404,16 @@ class KhoPhimResolver(
         )
     }
 
+    private fun hasPlayableSource(ep: KhoPhimEpisodeDto): Boolean {
+        return ep.sources.orEmpty().any { !it.embedUrl.isNullOrBlank() || KhoPhimParser.extractJsonString(it.playUrl) != null }
+    }
+
+    private fun isTrailerEpisode(ep: KhoPhimEpisodeDto): Boolean {
+        val labelFolded = NguonCParser.foldVietnameseAscii(ep.episodeLabel)
+        val slugFolded = NguonCParser.foldVietnameseAscii(ep.slug)
+        return labelFolded.contains("trailer") || slugFolded.contains("trailer")
+    }
+
     private fun selectAndOrderEpisodeSources(
         episodes: List<KhoPhimEpisodeDto>,
         payload: KhoPhimLinkPayload,
@@ -422,7 +432,13 @@ class KhoPhimResolver(
                 ?: (payload.episodeLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { label ->
                     episodes.firstOrNull { it.episodeLabel?.trim().equals(label, ignoreCase = true) }
                 })
-                ?: if (payload.isMovie) episodes.firstOrNull() else null
+                ?: if (payload.isMovie) {
+                    episodes.firstOrNull { hasPlayableSource(it) && !isTrailerEpisode(it) }
+                        ?: episodes.firstOrNull { hasPlayableSource(it) }
+                        ?: episodes.firstOrNull()
+                } else {
+                    null
+                }
         }
 
         val rawSources = matchedEpisode?.sources.orEmpty().filter { src ->
@@ -543,7 +559,10 @@ class KhoPhimResolver(
                 if (!isValidPlayableHlsManifest(decodedPlaylist)) continue
 
                 val effectivePlaylistUrl = plResp.finalUrl.takeIf { NguonCResolver.isHttpUrl(it) } ?: streamUrl
-                if (!verifyFirstPlaylistSegmentHealthy(
+                // Only run the 16-byte first-segment magic probe for `tier=cdn` (where ibyteimg.com may
+                // accidentally transcode PNG->JPEG and strip tsXd chunks); skip this extra RTT for clean/b2!
+                if (tier.equals("cdn", ignoreCase = true) &&
+                    !verifyFirstPlaylistSegmentHealthy(
                         manifest = decodedPlaylist,
                         basePlaylistUrl = effectivePlaylistUrl,
                         tier = tier,
@@ -804,8 +823,13 @@ class KhoPhimResolver(
         timeoutSec: Long,
     ): TransportResponse {
         customHttpTransport?.let { return it.get(url, headers, timeoutSec) }
-        val resp = app.get(url = url, headers = headers, cacheTime = 0, timeout = timeoutSec)
-        return TransportResponse(code = resp.code, body = resp.text, finalUrl = resp.url)
+        val resp = FastHttpClient.executeHttpGet(
+            url = url,
+            headers = FastHttpClient.buildHeaders(headers),
+            timeoutSec = timeoutSec,
+            allowDiskCache = false,
+        )
+        return TransportResponse(code = resp.code, body = resp.body, finalUrl = resp.finalUrl)
     }
 
     private suspend fun relabelExtractorLink(link: ExtractorLink, label: String): ExtractorLink {

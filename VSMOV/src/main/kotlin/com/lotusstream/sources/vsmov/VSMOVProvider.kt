@@ -30,15 +30,16 @@ import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lotusstream.FilmDetail
 import com.lotusstream.FilmItem
-import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCParser
+import com.lotusstream.PosterBadgeOverlay
 import com.lotusstream.PreparedCatalogPageCache
 import com.lotusstream.adapter.AdapterBackedProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Independent Cloudstream Provider for VSMOV (`https://vsmov.com` / `https://vsmov.com/api`).
@@ -68,6 +69,9 @@ class VSMOVProvider(
     streamResolver = vsmovResolver,
     enrichmentApi = enrichmentApi,
 ) {
+    init {
+        vsmovAdapter.bindHintSink(enrichmentApi)
+    }
 
     override suspend fun getMainPage(
         page: Int,
@@ -91,6 +95,7 @@ class VSMOVProvider(
             currentPage = safePage,
             hasNext = hasNext,
             ttlMs = PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS,
+            currentItemCount = mapped.size,
             pageKeyBuilder = { p -> "vsmov_cat|$cleanCatalog|$p" },
             pageLoader = { p -> loadPreparedVsmovCatalogPage(request.data, p) },
         )
@@ -153,6 +158,7 @@ class VSMOVProvider(
             currentPage = safePage,
             hasNext = hasNext,
             ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+            currentItemCount = mapped.size,
             pageKeyBuilder = { p -> "vsmov_search|$normQuery|$p" },
             pageLoader = { p -> loadPreparedVsmovSearchPage(normQuery, p) },
         )
@@ -177,6 +183,13 @@ class VSMOVProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
+        // Prewarm TMDB media & TV season concurrently only when list hint indicates a Series
+        enrichmentApi.prewarmExternalMetaBySlug(
+            slugOrUrl = url,
+            sourceSiteUrl = vsmovAdapter.siteUrl,
+            sourceApiBaseUrl = vsmovAdapter.apiBaseUrl,
+            seriesOnly = true,
+        )
         val bundle = vsmovAdapter.getFilmDetailBundle(url) ?: return null
         val detail = bundle.detailResponse.movie ?: return null
         val extra = bundle.extra
@@ -227,98 +240,76 @@ class VSMOVProvider(
         )
         if (orderedSources.isEmpty()) return false
 
+        val emitLock = Any()
+        val seenSubUrls = HashSet<String>()
+        val seenLinkUrls = HashSet<String>()
+        val emittedAnyLink = AtomicBoolean(false)
+
+        val immediateSubtitleCallback: (SubtitleFile) -> Unit = { sub ->
+            if (sub.url.isNotBlank()) {
+                val shouldEmit = synchronized(emitLock) { seenSubUrls.add(sub.url) }
+                if (shouldEmit) {
+                    subtitleCallback(sub)
+                }
+            }
+        }
+        val immediateLinkCallback: (ExtractorLink) -> Unit = { link ->
+            if (link.url.isNotBlank()) {
+                val shouldEmit = synchronized(emitLock) { seenLinkUrls.add(link.url) }
+                if (shouldEmit) {
+                    emittedAnyLink.set(true)
+                    callback(link)
+                }
+            }
+        }
+
         if (orderedSources.size == 1) {
             val source = orderedSources[0]
             if (!vsmovResolver.canHandle(source)) return false
-            val collectedSubs = ArrayList<SubtitleFile>(4)
-            val emittedLinkUrls = HashSet<String>()
-            val ok = try {
-                vsmovResolver.resolveVsmovSourceAndEmit(
+            return try {
+                val ok = vsmovResolver.resolveVsmovSourceAndEmit(
                     providerName = name,
                     movieSlug = payload.movieSlug,
                     qualityHint = payload.quality,
                     source = source,
                     isCasting = isCasting,
-                    subtitleCallback = { sub ->
-                        if (sub.url.isNotBlank()) collectedSubs.add(sub)
-                    },
-                    callback = { link ->
-                        if (link.url.isNotBlank() && emittedLinkUrls.add(link.url)) {
-                            callback(link)
-                        }
-                    },
+                    subtitleCallback = immediateSubtitleCallback,
+                    callback = immediateLinkCallback,
                 )
+                ok && emittedAnyLink.get()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
                 logError(e)
-                false
+                emittedAnyLink.get()
             }
-            if (ok && emittedLinkUrls.isNotEmpty()) {
-                emitPrioritizedDistinctSubtitles(collectedSubs, subtitleCallback)
-                return true
-            }
-            return false
         }
 
-        data class SourceResolution(
-            val succeeded: Boolean,
-            val subtitles: List<SubtitleFile>,
-            val links: List<ExtractorLink>,
-        )
-
+        // Emit each server's ExtractorLink & SubtitleFiles immediately upon completion without
+        // waiting for the slowest server in `amap` to finish.
         val concurrencyGate = Semaphore(MAX_CONCURRENT_RESOLUTIONS)
-        val resolutions = orderedSources.amap { source ->
+        orderedSources.amap { source ->
             concurrencyGate.withPermit {
-                if (!vsmovResolver.canHandle(source)) {
-                    return@withPermit SourceResolution(false, emptyList(), emptyList())
-                }
-                val localSubs = ArrayList<SubtitleFile>(4)
-                val localLinks = ArrayList<ExtractorLink>(2)
-                val ok = try {
+                if (!vsmovResolver.canHandle(source)) return@withPermit
+                try {
                     vsmovResolver.resolveVsmovSourceAndEmit(
                         providerName = name,
                         movieSlug = payload.movieSlug,
                         qualityHint = payload.quality,
                         source = source,
                         isCasting = isCasting,
-                        subtitleCallback = { synchronized(localSubs) { localSubs.add(it) } },
-                        callback = { synchronized(localLinks) { localLinks.add(it) } },
+                        subtitleCallback = immediateSubtitleCallback,
+                        callback = immediateLinkCallback,
                     )
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
                     logError(e)
-                    false
-                }
-                SourceResolution(
-                    succeeded = ok && localLinks.isNotEmpty(),
-                    subtitles = localSubs,
-                    links = localLinks,
-                )
-            }
-        }
-
-        // Collect all subtitles across ALL sibling servers (even if user switches servers in-player!)
-        val allSubtitles = ArrayList<SubtitleFile>(8)
-        for (res in resolutions) {
-            allSubtitles.addAll(res.subtitles)
-        }
-        emitPrioritizedDistinctSubtitles(allSubtitles, subtitleCallback)
-
-        var emittedAnyLink = false
-        val emittedLinkUrls = HashSet<String>()
-        for (res in resolutions) {
-            if (res.succeeded) {
-                for (link in res.links) {
-                    if (link.url.isNotBlank() && emittedLinkUrls.add(link.url)) {
-                        emittedAnyLink = true
-                        callback(link)
-                    }
                 }
             }
         }
-        return emittedAnyLink
+
+        return emittedAnyLink.get()
     }
 
     private fun mapVsmovSearchResponses(
@@ -328,13 +319,13 @@ class VSMOVProvider(
     ): List<SearchResponse> {
         if (items.isNullOrEmpty()) return emptyList()
         val mainUrlClean = mainUrl.trimEnd('/')
-        val sourceId = LocalHlsProxy.resolveSourceIdForMainUrl(mainUrlClean) ?: VSMOVAdapter.SOURCE_ID
+        val posterHeaders = PosterBadgeOverlay.buildRefererHeaders(mainUrlClean)
         val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
-        val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true
-        val catalogIsSeriesForParser = catalogIsSeries || catalogPath?.contains("tv-shows", ignoreCase = true) == true
+        val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
+            catalogPath?.contains("truyen-hinh-thuc-te", ignoreCase = true) == true ||
+            catalogPath?.contains("tv-shows", ignoreCase = true) == true
         val seenSlugs = HashSet<String>(items.size * 2)
         val result = ArrayList<SearchResponse>(items.size)
-        var proxyPort = -1
 
         for (item in items) {
             val slug = item.slug?.trim()?.takeIf { it.isNotBlank() } ?: continue
@@ -344,44 +335,38 @@ class VSMOVProvider(
             val primaryName = item.name?.trim()?.takeIf { it.isNotBlank() }
                 ?: item.originalName?.trim()?.takeIf { it.isNotBlank() }
                 ?: continue
-            val origName = item.originalName?.trim()?.takeIf {
-                it.isNotBlank() && !it.equals(primaryName, ignoreCase = true)
-            }
-            val displayTitle = if (fromSearch && origName != null && !primaryName.contains(origName, ignoreCase = true)) {
-                "$primaryName ($origName)"
+            val displayTitle = if (fromSearch) {
+                val origName = item.originalName?.trim()?.takeIf {
+                    it.isNotBlank() && !it.equals(primaryName, ignoreCase = true)
+                }
+                if (origName != null && !primaryName.contains(origName, ignoreCase = true)) {
+                    "$primaryName ($origName)"
+                } else {
+                    primaryName
+                }
             } else {
                 primaryName
             }
 
             val itemUrl = "$mainUrlClean/phim/$slug"
-            val verticalPoster = NguonCParser.resolveVerticalPoster(
-                item.thumbUrl,
-                item.posterUrl,
-                baseUrl = mainUrlClean,
-            )
-            val parsedYear = NguonCParser.parseYear(item.year)
+            val verticalPoster = NguonCParser.normalizeHttpUrl(item.thumbUrl, mainUrlClean)
+                ?: NguonCParser.normalizeHttpUrl(item.posterUrl, mainUrlClean)
             val searchQuality = NguonCParser.parseSearchQuality(item.quality, item.currentEpisode)
             val foldedCur = NguonCParser.foldVietnameseAscii(item.currentEpisode)
-            val parserIsSeries = NguonCParser.isSeriesFromListItemWithFoldedCur(
+            val isSeries = NguonCParser.isSeriesFromListItemWithFoldedCur(
                 item = item,
                 foldedCur = foldedCur,
                 catalogIsMovie = catalogIsMovie,
-                catalogIsSeries = catalogIsSeriesForParser,
+                catalogIsSeries = catalogIsSeries,
+                tmdbTypeHint = item.tmdbType,
             )
-            val isSeries = parserIsSeries || (!catalogIsMovie && catalogIsSeries)
 
-            // Only render server/trailer badge overlay when list item genuinely includes language or episode status;
-            // lazily start LocalHlsProxy ONLY if at least one card actually needs a rendered badge!
+            // Only attach #lotus_badge=<mask> when list item genuinely includes language or episode status
+            // (never start LocalHlsProxy or render false "Trailer" badges when VSMOV omits status fields).
             val hasExplicitBadgeFields = !item.language.isNullOrBlank() || !item.currentEpisode.isNullOrBlank()
             val finalPosterUrl = if (verticalPoster != null && hasExplicitBadgeFields) {
-                if (proxyPort <= 0) proxyPort = LocalHlsProxy.start()
                 val badgeMask = NguonCParser.computePosterBadgeMaskFromFoldedCur(item.language, foldedCur)
-                LocalHlsProxy.buildPosterUrlFast(
-                    rawPosterUrl = verticalPoster,
-                    badgeMask = badgeMask,
-                    sourceId = sourceId,
-                    knownPort = proxyPort,
-                )
+                PosterBadgeOverlay.buildPosterUrl(rawPosterUrl = verticalPoster, badgeMask = badgeMask)
             } else {
                 verticalPoster
             }
@@ -394,8 +379,7 @@ class VSMOVProvider(
                     fix = false,
                 ) {
                     this.posterUrl = finalPosterUrl
-                    this.year = parsedYear
-                    this.otherName = origName
+                    this.posterHeaders = posterHeaders
                     this.quality = searchQuality
                 }
             } else {
@@ -406,7 +390,7 @@ class VSMOVProvider(
                     fix = false,
                 ) {
                     this.posterUrl = finalPosterUrl
-                    this.year = parsedYear
+                    this.posterHeaders = posterHeaders
                     this.quality = searchQuality
                 }
             }

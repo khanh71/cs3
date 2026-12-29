@@ -25,8 +25,8 @@ import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lotusstream.FastHttpClient
-import com.lotusstream.LocalHlsProxy
 import com.lotusstream.NguonCParser
+import com.lotusstream.PosterBadgeOverlay
 import java.io.InputStream
 import java.util.Locale
 
@@ -400,11 +400,14 @@ object KhoPhimParser {
         }
     }
 
-    fun parsePagedMoviesJson(json: String?): KhoPhimPagedMoviesResponse? {
+    fun parsePagedMoviesJson(
+        json: String?,
+        includeOriginName: Boolean = true,
+    ): KhoPhimPagedMoviesResponse? {
         if (json.isNullOrBlank()) return null
         return try {
             NguonCParser.mapper.factory.createParser(json).use { p ->
-                parsePagedMoviesStream(p)
+                parsePagedMoviesStream(p, includeOriginName)
             }
         } catch (e: Exception) {
             logError(e)
@@ -412,10 +415,13 @@ object KhoPhimParser {
         }
     }
 
-    fun parsePagedMoviesStream(inputStream: InputStream): KhoPhimPagedMoviesResponse? {
+    fun parsePagedMoviesStream(
+        inputStream: InputStream,
+        includeOriginName: Boolean = true,
+    ): KhoPhimPagedMoviesResponse? {
         return try {
             NguonCParser.mapper.factory.createParser(inputStream).use { p ->
-                parsePagedMoviesStream(p)
+                parsePagedMoviesStream(p, includeOriginName)
             }
         } catch (e: Exception) {
             logError(e)
@@ -425,10 +431,14 @@ object KhoPhimParser {
 
     /**
      * Single-pass UTF-8 streaming parser for KhoPhim `/movies`, `/updated`, `/search`, and `/category` pages.
-     * Skips bulky unused fields (`description`, `genres`, `track_langs`, `last_change`, `schedule` arrays,
-     * `views`, `updated_at`, `synced_at`) directly at the byte-stream level without allocating `JsonNode` trees.
+     * Reads strictly the minimal card fields (`id`, `slug`, `title`, 1 vertical poster URL, `languages`,
+     * `quality`, `has_seasons`, `episode_total`, `episode_current`, `latest_episode`), skipping `year`,
+     * horizontal `backdrop_url`, and `origin_name` (on non-search catalog pages when `title` exists).
      */
-    fun parsePagedMoviesStream(p: JsonParser): KhoPhimPagedMoviesResponse? {
+    fun parsePagedMoviesStream(
+        p: JsonParser,
+        includeOriginName: Boolean = true,
+    ): KhoPhimPagedMoviesResponse? {
         if (p.nextToken() != JsonToken.START_OBJECT) return null
 
         var status: String? = null
@@ -445,7 +455,7 @@ object KhoPhimParser {
                 "page" -> page = FastHttpClient.readNullableInt(p, t)
                 "page_size" -> pageSize = FastHttpClient.readNullableInt(p, t)
                 "total" -> total = FastHttpClient.readNullableInt(p, t)
-                "items" -> items = parseStreamKhoPhimListItems(p, t)
+                "items" -> items = parseStreamKhoPhimListItems(p, t, includeOriginName)
                 else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
             }
         }
@@ -459,7 +469,11 @@ object KhoPhimParser {
         )
     }
 
-    private fun parseStreamKhoPhimListItems(p: JsonParser, tok: JsonToken): List<KhoPhimMovieListItemDto>? {
+    private fun parseStreamKhoPhimListItems(
+        p: JsonParser,
+        tok: JsonToken,
+        includeOriginName: Boolean,
+    ): List<KhoPhimMovieListItemDto>? {
         if (tok == JsonToken.VALUE_NULL) return null
         if (tok != JsonToken.START_ARRAY) {
             if (tok == JsonToken.START_OBJECT) p.skipChildren()
@@ -470,7 +484,7 @@ object KhoPhimParser {
             val t = p.nextToken() ?: break
             if (t == JsonToken.END_ARRAY) break
             if (t == JsonToken.START_OBJECT) {
-                out.add(parseSingleStreamKhoPhimListItem(p))
+                out.add(parseSingleStreamKhoPhimListItem(p, includeOriginName))
             } else if (t == JsonToken.START_ARRAY) {
                 p.skipChildren()
             }
@@ -478,7 +492,16 @@ object KhoPhimParser {
         return out
     }
 
-    private fun parseSingleStreamKhoPhimListItem(p: JsonParser): KhoPhimMovieListItemDto {
+    private fun skipIfContainer(p: JsonParser, tok: JsonToken) {
+        if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) {
+            p.skipChildren()
+        }
+    }
+
+    private fun parseSingleStreamKhoPhimListItem(
+        p: JsonParser,
+        includeOriginName: Boolean,
+    ): KhoPhimMovieListItemDto {
         var itemType: String? = null
         var id: Long? = null
         var slug: String? = null
@@ -486,10 +509,8 @@ object KhoPhimParser {
         var originName: String? = null
         var languages: ArrayList<String>? = null
         var rawPosterUrl: String? = null
-        var rawThumbUrl: String? = null
-        var rawBackdropUrl: String? = null
-        var rawImageUrl: String? = null
-        var year: Any? = null
+        var fallbackThumbUrl: String? = null
+        var fallbackImageUrl: String? = null
         var quality: String? = null
         var hasSeasons: Boolean? = null
         var episodeTotal: Int? = null
@@ -504,7 +525,13 @@ object KhoPhimParser {
                 "id" -> id = FastHttpClient.readNullableLong(p, t)
                 "slug" -> slug = NguonCParser.readTrimmedScalar(p, t)
                 "title" -> title = NguonCParser.readTrimmedScalar(p, t)
-                "origin_name" -> originName = NguonCParser.readTrimmedScalar(p, t)
+                "origin_name" -> {
+                    if (includeOriginName || title == null) {
+                        originName = NguonCParser.readTrimmedScalar(p, t)
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
                 "languages" -> {
                     if (t == JsonToken.START_ARRAY) {
                         while (true) {
@@ -515,41 +542,52 @@ object KhoPhimParser {
                                 (languages ?: ArrayList<String>(2).also { languages = it }).add(langStr)
                             }
                         }
-                    } else if (t == JsonToken.START_OBJECT) {
-                        p.skipChildren()
+                    } else {
+                        skipIfContainer(p, t)
                     }
                 }
                 "poster_url" -> rawPosterUrl = FastHttpClient.readNullableCleanString(p, t)
-                "thumb_url" -> rawThumbUrl = FastHttpClient.readNullableCleanString(p, t)
-                "backdrop_url" -> rawBackdropUrl = FastHttpClient.readNullableCleanString(p, t)
-                "image_url" -> rawImageUrl = FastHttpClient.readNullableCleanString(p, t)
-                "year" -> year = FastHttpClient.readYearOrRawScalar(p, t)
+                "thumb_url" -> {
+                    if (rawPosterUrl == null) {
+                        fallbackThumbUrl = FastHttpClient.readNullableCleanString(p, t)
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
+                "image_url" -> {
+                    if (rawPosterUrl == null && fallbackThumbUrl == null) {
+                        fallbackImageUrl = FastHttpClient.readNullableCleanString(p, t)
+                    } else {
+                        skipIfContainer(p, t)
+                    }
+                }
                 "quality" -> quality = NguonCParser.readTrimmedScalar(p, t)
                 "has_seasons" -> hasSeasons = FastHttpClient.readNullableBoolean(p, t)
                 "episode_total" -> episodeTotal = FastHttpClient.readNullableInt(p, t)
                 "episode_current" -> episodeCurrent = FastHttpClient.readNullableInt(p, t)
                 "latest_episode" -> latestEpisode = NguonCParser.readTrimmedScalar(p, t)
-                else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+                else -> skipIfContainer(p, t)
             }
         }
+
+        val resolvedTitle = title ?: originName
+        val keptOriginName = if (includeOriginName) originName else null
+        val singleVerticalPoster = rawPosterUrl ?: fallbackThumbUrl ?: fallbackImageUrl
 
         return KhoPhimMovieListItemDto(
             itemType = itemType,
             id = id,
             slug = slug,
-            title = title,
-            originName = originName,
+            title = resolvedTitle,
+            originName = keptOriginName,
             languages = languages,
-            year = year,
+            year = null,
             quality = quality,
             hasSeasons = hasSeasons,
             episodeTotal = episodeTotal,
             episodeCurrent = episodeCurrent,
             latestEpisode = latestEpisode,
-            rawPosterUrl = rawPosterUrl,
-            rawThumbUrl = rawThumbUrl,
-            rawBackdropUrl = rawBackdropUrl,
-            rawImageUrl = rawImageUrl,
+            rawPosterUrl = singleVerticalPoster,
         )
     }
 
@@ -557,11 +595,11 @@ object KhoPhimParser {
         items: List<KhoPhimMovieListItemDto>?,
         fromSearch: Boolean,
         catalogPath: String? = null,
-        hintSink: KhoPhimEnricher? = null,
+        idHintSink: KhoPhimApi? = null,
     ): List<SearchResponse> {
         if (items.isNullOrEmpty()) return emptyList()
         val mainUrlClean = this.mainUrl.trimEnd('/')
-        var proxyPort = -1
+        val posterHeaders = PosterBadgeOverlay.buildRefererHeaders(mainUrlClean)
         val catalogLower = catalogPath?.lowercase(Locale.ROOT).orEmpty()
         val catalogIsMovie = catalogLower.contains("movie_type/phim-le")
         val catalogIsSeries = catalogLower.contains("movie_type/phim-bo") ||
@@ -570,11 +608,9 @@ object KhoPhimParser {
 
         val seenSlugs = HashSet<String>(items.size * 2)
         val out = ArrayList<SearchResponse>(items.size)
-        val collectedHints = if (hintSink != null) {
-            ArrayList<Pair<String, KhoPhimEnricher.KhoPhimListHint>>(items.size)
-        } else {
-            null
-        }
+        val hintSlugs = if (idHintSink != null) ArrayList<String>(items.size) else null
+        val hintIds = if (idHintSink != null) LongArray(items.size) else null
+        var hintCount = 0
 
         for (item in items) {
             if (item.itemType != null &&
@@ -590,44 +626,48 @@ object KhoPhimParser {
             val primaryTitle = item.title?.trim()?.takeIf { it.isNotEmpty() }
                 ?: item.originName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: continue
-            val origTitle = item.originName?.trim()?.takeIf {
-                it.isNotBlank() && !it.equals(primaryTitle, ignoreCase = true)
-            }
-
-            val displayTitle = if (fromSearch && origTitle != null && !primaryTitle.contains(origTitle, ignoreCase = true)) {
-                "$primaryTitle ($origTitle)"
+            val displayTitle = if (fromSearch) {
+                val origTitle = item.originName?.trim()?.takeIf {
+                    it.isNotBlank() && !it.equals(primaryTitle, ignoreCase = true)
+                }
+                if (origTitle != null && !primaryTitle.contains(origTitle, ignoreCase = true)) {
+                    "$primaryTitle ($origTitle)"
+                } else {
+                    primaryTitle
+                }
             } else {
                 primaryTitle
             }
 
             val itemUrl = "$mainUrlClean/phim/$slug"
-            val verticalPoster = normalizeImageUrlString(item.resolvedPosterString(), TmdbImageSize.CARD_POSTER, mainUrlClean)
-                ?: normalizeImageUrlString(item.resolvedThumbString(), TmdbImageSize.CARD_POSTER, mainUrlClean)
-                ?: normalizeImageUrlString(item.resolvedImageString(), TmdbImageSize.CARD_POSTER, mainUrlClean)
+            val singleRawPoster = item.resolvedPosterString()
+                ?: item.resolvedThumbString()
+                ?: item.resolvedImageString()
+            val verticalPoster = normalizeImageUrlString(singleRawPoster, TmdbImageSize.CARD_POSTER, mainUrlClean)
 
             val languageJoined = joinNonBlankLanguagesFast(item.languages)
             val currentEpMarker = deriveListCurrentEpisodeMarker(item)
             val hasExplicitBadgeData = languageJoined != null || currentEpMarker != null
 
             val finalPosterUrl = if (verticalPoster != null && hasExplicitBadgeData) {
-                if (proxyPort <= 0) proxyPort = LocalHlsProxy.start()
                 val badgeMask = NguonCParser.computePosterBadgeMask(languageJoined, currentEpMarker)
-                LocalHlsProxy.buildPosterUrlFast(
-                    rawPosterUrl = verticalPoster,
-                    badgeMask = badgeMask,
-                    sourceId = SOURCE_ID,
-                    knownPort = proxyPort,
-                )
+                PosterBadgeOverlay.buildPosterUrl(rawPosterUrl = verticalPoster, badgeMask = badgeMask)
             } else {
                 verticalPoster
             }
 
-            val yearVal = NguonCParser.parseYear(item.year)
             val searchQuality = NguonCParser.parseSearchQuality(item.quality, item.latestEpisode)
             val isSeries = classifyListItemIsSeriesFlags(item, catalogIsMovie, catalogIsSeries)
 
-            if (hintSink != null && collectedHints != null) {
-                collectedHints.add(slugLower to hintSink.buildHintForItem(item, yearVal, isSeries))
+            val rawId = item.id
+            if (hintSlugs != null && hintIds != null && rawId != null && rawId > 0L) {
+                val clearlySingleFromList = !isSeries && (
+                    catalogIsMovie ||
+                        (item.hasSeasons == false && (item.episodeTotal ?: 1) <= 1 &&
+                            (item.episodeCurrent == 1 || item.latestEpisode.equals("Full", ignoreCase = true)))
+                    )
+                hintSlugs.add(slugLower)
+                hintIds[hintCount++] = if (clearlySingleFromList) -rawId else rawId
             }
 
             val card = if (isSeries) {
@@ -638,8 +678,7 @@ object KhoPhimParser {
                     fix = false,
                 ) {
                     this.posterUrl = finalPosterUrl
-                    this.year = yearVal
-                    this.otherName = origTitle
+                    this.posterHeaders = posterHeaders
                     this.quality = searchQuality
                 }
             } else {
@@ -650,15 +689,15 @@ object KhoPhimParser {
                     fix = false,
                 ) {
                     this.posterUrl = finalPosterUrl
-                    this.year = yearVal
+                    this.posterHeaders = posterHeaders
                     this.quality = searchQuality
                 }
             }
             out.add(card)
         }
 
-        if (hintSink != null && !collectedHints.isNullOrEmpty()) {
-            hintSink.recordPrecomputedHints(collectedHints)
+        if (idHintSink != null && hintSlugs != null && hintIds != null && hintCount > 0) {
+            idHintSink.recordBatchMovieIdHints(hintSlugs, hintIds, hintCount)
         }
         return out
     }
@@ -706,6 +745,37 @@ object KhoPhimParser {
             val slugFolded = NguonCParser.foldVietnameseAscii(onlyEp.slug)
             if (labelFolded == "full" || slugFolded == "tap-full" || slugFolded == "full") {
                 return false
+            }
+        }
+        return false
+    }
+
+    internal fun isClearlySingleMovie(detail: KhoPhimMovieDetailDto): Boolean {
+        if (detail.hasSeasons == true) return false
+        if ((detail.episodeTotal ?: 1) > 1) return false
+        val movieTypeNames = detail.movieTypes.orEmpty().mapNotNull { it.name?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        var hasPhimLe = false
+        for (name in movieTypeNames) {
+            val folded = NguonCParser.foldVietnameseAscii(name)
+            if (folded.contains("phim bo")) return false
+            if (folded.contains("phim le")) hasPhimLe = true
+        }
+        return hasPhimLe
+    }
+
+    internal fun isComingSoonStatus(status: String?): Boolean {
+        return when (status?.trim()?.lowercase(Locale.ROOT)) {
+            "trailer", "upcoming" -> true
+            else -> false
+        }
+    }
+
+    internal fun hasSpecificScheduleEpisodeTitles(detail: KhoPhimMovieDetailDto): Boolean {
+        val scheduleEps = detail.schedule?.episodes ?: return false
+        for (sch in scheduleEps) {
+            val epNum = sch.episode?.takeIf { it > 0 } ?: continue
+            if (NguonCParser.normalizeExternalEpisodeTitle(sch.name, epNum) != null) {
+                return true
             }
         }
         return false
@@ -771,6 +841,7 @@ object KhoPhimParser {
         preparedEpisodes: List<PreparedKhoPhimEpisode>,
         isSeries: Boolean,
         enrichedMeta: KhoPhimEnricher.EnrichedMeta? = null,
+        skipEpisodesForSingleMovie: Boolean = false,
     ): LoadResponse? {
         val slug = detail.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val rawMovieId = detail.rawMovieId ?: detail.fallbackId ?: return null
@@ -821,26 +892,47 @@ object KhoPhimParser {
         val imdbId = enrichedMeta?.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
         val tmdbId = enrichedMeta?.tmdbId?.takeIf { it > 0 }?.toString()
 
-        // 1. Phim lẻ (!isSeries): Strictly MovieLoadResponse (TvType.Movie) with zero fake episodes
+        // 1. Phim lẻ (!isSeries): Strictly MovieLoadResponse (TvType.Movie) with zero fake episodes.
+        //    When skipEpisodesForSingleMovie == true (clear Phim lẻ), omits GET /episodes in load() completely,
+        //    deriving comingSoon directly from detail.status (trailer/upcoming) and resolving /episodes in loadLinks().
         if (!isSeries) {
-            val playableMovieEpisode = preparedEpisodes.firstOrNull { prep ->
-                prep.dto.sources.orEmpty().any { !it.embedUrl.isNullOrBlank() || extractJsonString(it.playUrl) != null }
-            }?.dto
-            val payloadJson = if (playableMovieEpisode == null) {
-                ""
-            } else {
-                toJson(
-                    KhoPhimLinkPayload(
-                        rawMovieId = rawMovieId,
-                        movieSlug = slug,
-                        isMovie = true,
-                        episodeId = playableMovieEpisode.id,
-                        episodeSlug = playableMovieEpisode.slug,
-                        episodeOrderIndex = playableMovieEpisode.orderIndex,
-                        episodeLabel = playableMovieEpisode.episodeLabel,
-                        qualityHint = detail.quality,
+            val isComingSoon: Boolean
+            val payloadJson: String
+            if (skipEpisodesForSingleMovie && preparedEpisodes.isEmpty()) {
+                isComingSoon = isComingSoonStatus(detail.status)
+                payloadJson = if (isComingSoon) {
+                    ""
+                } else {
+                    toJson(
+                        KhoPhimLinkPayload(
+                            rawMovieId = rawMovieId,
+                            movieSlug = slug,
+                            isMovie = true,
+                            qualityHint = detail.quality,
+                        )
                     )
-                )
+                }
+            } else {
+                val playableMovieEpisode = preparedEpisodes.firstOrNull { prep ->
+                    prep.dto.sources.orEmpty().any { !it.embedUrl.isNullOrBlank() || extractJsonString(it.playUrl) != null }
+                }?.dto
+                isComingSoon = playableMovieEpisode == null
+                payloadJson = if (playableMovieEpisode == null) {
+                    ""
+                } else {
+                    toJson(
+                        KhoPhimLinkPayload(
+                            rawMovieId = rawMovieId,
+                            movieSlug = slug,
+                            isMovie = true,
+                            episodeId = playableMovieEpisode.id,
+                            episodeSlug = playableMovieEpisode.slug,
+                            episodeOrderIndex = playableMovieEpisode.orderIndex,
+                            episodeLabel = playableMovieEpisode.episodeLabel,
+                            qualityHint = detail.quality,
+                        )
+                    )
+                }
             }
 
             return newMovieLoadResponse(
@@ -857,7 +949,7 @@ object KhoPhimParser {
                 this.contentRating = contentRating
                 this.tags = pureGenreTags.takeIf { it.isNotEmpty() }
                 this.duration = durationMinutes
-                this.comingSoon = playableMovieEpisode == null
+                this.comingSoon = isComingSoon
                 this.actors = actorsList.takeIf { it.isNotEmpty() }
                 this.recommendations = otherSeasonRecs.takeIf { it.isNotEmpty() }
                 if (imdbId != null) addImdbId(imdbId)

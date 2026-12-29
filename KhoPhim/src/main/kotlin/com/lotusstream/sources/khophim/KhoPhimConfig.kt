@@ -12,7 +12,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.lang.ref.WeakReference
+import java.nio.charset.StandardCharsets
 
 /**
  * Secure configuration and Bearer token resolver for KhoPhim Publisher API.
@@ -245,6 +248,59 @@ object KhoPhimConfig {
         return PUBLIC_KEY_REGEX.find(htmlOrJs)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * Streams HTML/JS in small 4 KB chunks with a 144-byte sliding overlap tail and terminates
+     * immediately as soon as a complete `pk_live_*` token (followed by its delimiter or EOF) is found,
+     * avoiding downloading/materializing the full ~102 KB `khophim.top/tai-lieu-api` HTML document.
+     */
+    internal fun extractPublicPublishableKeyFromStream(
+        inputStream: InputStream,
+        chunkSize: Int = 4096,
+    ): String? {
+        val safeChunk = chunkSize.coerceIn(64, 16_384)
+        val buf = ByteArray(safeChunk)
+        var carry = ""
+        var totalRead = 0
+        val maxScanBytes = 512 * 1024
+        val overlapTailLen = 144 // "pk_live_" (8) + max 128 token chars + margin
+
+        while (totalRead < maxScanBytes) {
+            val n = inputStream.read(buf)
+            val eof = n < 0
+            if (n == 0) continue
+
+            val chunkStr = if (n > 0) {
+                totalRead += n
+                // pk_live_[A-Za-z0-9_-]{20,128} is pure 7-bit ASCII; ISO_8859_1 avoids multi-byte split state
+                String(buf, 0, n, StandardCharsets.ISO_8859_1)
+            } else {
+                ""
+            }
+
+            val window = if (carry.isEmpty()) chunkStr else carry + chunkStr
+            if (window.isNotEmpty()) {
+                val match = PUBLIC_KEY_REGEX.find(window)
+                if (match != null) {
+                    // Only return immediately if we already saw the non-token delimiter after the match (or reached EOF),
+                    // preventing premature truncation when a key straddles a 4 KB chunk boundary.
+                    if (eof || match.range.last < window.length - 1) {
+                        return match.groupValues[1].trim().takeIf { it.isNotEmpty() }
+                    }
+                    carry = window.substring(match.range.first)
+                    continue
+                }
+            }
+
+            if (eof) break
+            carry = if (window.length <= overlapTailLen) {
+                window
+            } else {
+                window.substring(window.length - overlapTailLen)
+            }
+        }
+        return null
+    }
+
     fun redactSecrets(message: String?): String {
         if (message.isNullOrBlank()) return ""
         return message
@@ -344,22 +400,30 @@ object KhoPhimConfig {
         httpFetcher: (suspend (url: String, headers: Map<String, String>, timeoutSec: Long) -> NguonCApi.HttpResult)?,
     ): String? {
         return try {
-            val resp = if (httpFetcher != null) {
+            if (httpFetcher != null) {
                 val headers = mapOf(
                     "User-Agent" to NguonCApi.USER_AGENT,
                     "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 )
-                httpFetcher(docsUrl, headers, 12L)
-            } else {
-                FastHttpClient.executeTextGet(
+                val resp = httpFetcher(docsUrl, headers, 12L)
+                if (resp.code != 200 || resp.body.isBlank()) return null
+                return extractPublicPublishableKeyFromStream(
+                    ByteArrayInputStream(resp.body.toByteArray(StandardCharsets.UTF_8))
+                )
+            }
+
+            when (
+                val outcome = FastHttpClient.executeStreamingGet(
                     url = docsUrl,
                     headers = docsOkHeaders,
                     timeoutSec = 12L,
                     allowDiskCache = false,
+                    streamParser = { stream -> extractPublicPublishableKeyFromStream(stream) },
                 )
+            ) {
+                is FastHttpClient.StreamOutcome.Success -> outcome.data
+                else -> null
             }
-            if (resp.code != 200 || resp.body.isBlank()) return null
-            extractPublicPublishableKeyFromHtml(resp.body)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {

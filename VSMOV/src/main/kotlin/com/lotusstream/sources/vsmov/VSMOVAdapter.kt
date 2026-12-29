@@ -133,9 +133,17 @@ class VSMOVAdapter(
 
     private val inFlightLock = Any()
     private val inFlightRequests = HashMap<String, Deferred<CacheEntry?>>()
+    private val inFlightListRequests = HashMap<String, Deferred<FilmListResponse?>>()
 
     @Volatile
     private var ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var boundHintSink: NguonCApi? = null
+
+    internal fun bindHintSink(api: NguonCApi?) {
+        boundHintSink = api
+    }
 
     private val requestHeaders: Map<String, String> = mapOf(
         "Accept" to "application/json",
@@ -171,14 +179,13 @@ class VSMOVAdapter(
         val isFixed24Latest = cleanPath.startsWith("danh-sach/phim-moi-cap-nhat", ignoreCase = true)
         val limitSuffix = if (isFixed24Latest || cleanPath.contains("limit=")) "" else "&limit=$DEFAULT_PAGE_LIMIT"
         val url = "$apiBaseUrl/$cleanPath${separator}page=$safePage$limitSuffix"
-        val ttl = if (safePage == 1) HOME_LIST_CACHE_TTL_MS else LIST_CACHE_TTL_MS
-        return getListResponseCached(url, ttl)
+        return fetchListCoalesced(url, catalogPath = cleanPath, includeOriginName = false)
     }
 
     /** `GET /api/danh-sach/phim-moi-cap-nhat?page={page}` (fixed 24 items/page per VSMOV docs). */
     suspend fun getLatestFilms(page: Int = 1): FilmListResponse? {
         val safePage = page.coerceAtLeast(1)
-        return getListResponseCached("$apiBaseUrl/danh-sach/phim-moi-cap-nhat?page=$safePage", LIST_CACHE_TTL_MS)
+        return fetchListCoalesced("$apiBaseUrl/danh-sach/phim-moi-cap-nhat?page=$safePage", includeOriginName = false)
     }
 
     /** `GET /api/danh-sach` or `GET /api/danh-sach/{slug}` with full VSMOV query filters. */
@@ -280,7 +287,7 @@ class VSMOVAdapter(
         val safeLimit = limit.coerceIn(1, 64)
         val encodedKeyword = URLEncoder.encode(normalized, "UTF-8")
         val url = "$apiBaseUrl/tim-kiem?keyword=$encodedKeyword&page=$safePage&limit=$safeLimit"
-        return getListResponseCached(url, SEARCH_CACHE_TTL_MS)
+        return fetchListCoalesced(url, catalogPath = null, includeOriginName = true)
     }
 
     override suspend fun getFilmDetail(slugOrUrl: String): FilmDetailResponse? {
@@ -350,8 +357,10 @@ class VSMOVAdapter(
 
     override fun close() {
         FastHttpClient.unregisterTrimmable(this)
+        boundHintSink = null
         synchronized(inFlightLock) {
             inFlightRequests.clear()
+            inFlightListRequests.clear()
             ioScope.cancel()
         }
         clearCache()
@@ -379,12 +388,13 @@ class VSMOVAdapter(
         filters: FilterOptions?,
     ): FilmListResponse? {
         val safePage = page.coerceAtLeast(1)
+        val cleanBase = basePath.trim('/')
         val effectiveFilters = filters ?: FilterOptions(limit = DEFAULT_PAGE_LIMIT)
         val querySuffix = buildFilterQuerySuffix(
             if (effectiveFilters.limit == null) effectiveFilters.copy(limit = DEFAULT_PAGE_LIMIT) else effectiveFilters
         )
-        val url = "$apiBaseUrl/${basePath.trim('/')}?page=$safePage$querySuffix"
-        return getListResponseCached(url, LIST_CACHE_TTL_MS)
+        val url = "$apiBaseUrl/$cleanBase?page=$safePage$querySuffix"
+        return fetchListCoalesced(url, catalogPath = cleanBase, includeOriginName = false)
     }
 
     private fun buildFilterQuerySuffix(filters: FilterOptions?): String {
@@ -403,19 +413,6 @@ class VSMOVAdapter(
         return sb.toString()
     }
 
-    private fun parseCachedList(entry: CacheEntry?): FilmListResponse? {
-        if (entry == null) return null
-        (entry.parsed as? FilmListResponse)?.let { return it }
-        synchronized(entry) {
-            (entry.parsed as? FilmListResponse)?.let { return it }
-            val raw = entry.body ?: return null
-            return parseListJson(raw, imageCdnUrl)?.also {
-                entry.parsed = it
-                entry.body = null
-            }
-        }
-    }
-
     private fun parseCachedDetailBundle(entry: CacheEntry?): ParsedDetailBundle? {
         if (entry == null) return null
         (entry.parsed as? ParsedDetailBundle)?.let { return it }
@@ -429,71 +426,59 @@ class VSMOVAdapter(
         }
     }
 
-    private suspend fun getListResponseCached(
+    /**
+     * Fetches and stream-parses a VSMOV list/search page with in-flight deduplication only
+     * (avoiding duplicate Tier-2 [metadataCache] storage on top of `PreparedCatalogPageCache`).
+     */
+    private suspend fun fetchListCoalesced(
         url: String,
-        ttlMs: Long,
+        catalogPath: String? = null,
+        includeOriginName: Boolean = false,
     ): FilmListResponse? {
-        if (httpFetcher != null) {
-            return parseCachedList(getJsonEntryCached(url, ttlMs))
-        }
-
-        val now = System.currentTimeMillis()
-        synchronized(cacheLock) {
-            val hit = metadataCache[url]
-            if (hit != null) {
-                if (now < hit.expiresAtMs) {
-                    return parseCachedList(hit)
-                } else {
-                    metadataCache.remove(url)
-                }
-            }
-        }
-
-        var immediateHit: CacheEntry? = null
-        val deferred: Deferred<CacheEntry?>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(cacheLock) {
-                val hit = metadataCache[url]
-                if (hit != null && recheckNow < hit.expiresAtMs) {
-                    immediateHit = hit
-                    return@synchronized null
-                }
-            }
-            inFlightRequests[url] ?: run {
-                lateinit var created: Deferred<CacheEntry?>
+        val deferred: Deferred<FilmListResponse?> = synchronized(inFlightLock) {
+            inFlightListRequests[url] ?: run {
+                lateinit var created: Deferred<FilmListResponse?>
                 created = ensureIoScope().async {
                     try {
-                        val parsed = fetchListStreamWithSingleRetry(url)
-                        if (parsed != null) {
-                            val entry = CacheEntry(
-                                body = null,
-                                expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
-                                parsed = parsed,
+                        val hintSink = boundHintSink
+                        if (httpFetcher != null) {
+                            val raw = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
+                            parseListJson(
+                                json = raw,
+                                defaultCdnUrl = imageCdnUrl,
+                                catalogPath = catalogPath,
+                                includeOriginName = includeOriginName,
+                                hintSink = hintSink,
                             )
-                            if (ttlMs > 0L) {
-                                synchronized(cacheLock) {
-                                    metadataCache[url] = entry
-                                }
-                            }
-                            entry
                         } else {
-                            null
+                            fetchListStreamWithSingleRetry(
+                                url = url,
+                                catalogPath = catalogPath,
+                                includeOriginName = includeOriginName,
+                                hintSink = hintSink,
+                            )
                         }
                     } finally {
                         synchronized(inFlightLock) {
-                            inFlightRequests.remove(url, created)
+                            if (inFlightListRequests[url] === created) {
+                                inFlightListRequests.remove(url)
+                            }
                         }
                     }
                 }
-                inFlightRequests[url] = created
+                inFlightListRequests[url] = created
                 created
             }
         }
-
-        return parseCachedList(immediateHit ?: deferred?.await())
+        return deferred.await()
     }
 
-    private suspend fun fetchListStreamWithSingleRetry(url: String): FilmListResponse? {
+    private suspend fun fetchListStreamWithSingleRetry(
+        url: String,
+        catalogPath: String? = null,
+        includeOriginName: Boolean = false,
+        hintSink: NguonCApi? = null,
+    ): FilmListResponse? {
         var attempt = 0
         while (attempt < MAX_ATTEMPTS) {
             attempt++
@@ -503,7 +488,15 @@ class VSMOVAdapter(
                     headers = okRequestHeaders,
                     timeoutSec = REQUEST_TIMEOUT_SECONDS,
                     allowDiskCache = false,
-                    streamParser = { stream -> parseListStream(stream, imageCdnUrl) },
+                    streamParser = { stream ->
+                        parseListStream(
+                            inputStream = stream,
+                            defaultCdnUrl = imageCdnUrl,
+                            catalogPath = catalogPath,
+                            includeOriginName = includeOriginName,
+                            hintSink = hintSink,
+                        )
+                    },
                 )
             ) {
                 is FastHttpClient.StreamOutcome.Success -> return outcome.data
@@ -640,9 +633,6 @@ class VSMOVAdapter(
         private const val MAX_ATTEMPTS = 2
         private const val RETRY_DELAY_MS = 450L
         private const val MAX_CACHE_ENTRIES = 64
-        private const val HOME_LIST_CACHE_TTL_MS = 3 * 60 * 1000L
-        private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
-        private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L
         private const val TAXONOMY_CACHE_TTL_MS = 30 * 60 * 1000L
 
@@ -770,13 +760,11 @@ class VSMOVAdapter(
             val slug: String,
             val name: String,
             val originName: String?,
-            val rawThumbUrl: String?,
-            val rawPosterUrl: String?,
-            val inferredTotalEps: Any?,
-            val currentEpisode: String?,
-            val quality: String?,
-            val language: String?,
-            val year: Any?,
+            val rawVerticalUrl: String?,
+            val tmdbId: Int,
+            val tmdbType: String?,
+            val tmdbSeason: Int,
+            val rawImdbId: String?,
         )
 
         private data class StreamVsmovPag(
@@ -789,10 +777,13 @@ class VSMOVAdapter(
         internal fun parseListStream(
             inputStream: InputStream,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
+            catalogPath: String? = null,
+            includeOriginName: Boolean = true,
+            hintSink: NguonCApi? = null,
         ): FilmListResponse? {
             return try {
                 NguonCParser.mapper.factory.createParser(inputStream).use { p ->
-                    parseListStream(p, defaultCdnUrl)
+                    parseListStream(p, defaultCdnUrl, catalogPath, includeOriginName, hintSink)
                 }
             } catch (e: Exception) {
                 logError(e)
@@ -803,11 +794,14 @@ class VSMOVAdapter(
         internal fun parseListJson(
             json: String?,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
+            catalogPath: String? = null,
+            includeOriginName: Boolean = true,
+            hintSink: NguonCApi? = null,
         ): FilmListResponse? {
             if (json.isNullOrBlank()) return null
             return try {
                 NguonCParser.mapper.factory.createParser(json).use { p ->
-                    parseListStream(p, defaultCdnUrl)
+                    parseListStream(p, defaultCdnUrl, catalogPath, includeOriginName, hintSink)
                 }
             } catch (e: Exception) {
                 logError(e)
@@ -816,13 +810,17 @@ class VSMOVAdapter(
         }
 
         /**
-         * Single-pass UTF-8 streaming parser for VSMOV list & search responses.
-         * Skips `{}` malformed image objects without allocating `JsonNode` trees and skips bulky
-         * unused fields (`content`, `actor`, `director`, `category`, `country`, `subtitles`, `created`, `modified`).
+         * Single-pass UTF-8 streaming parser tailored strictly to the 10 real fields of VSMOV's list API:
+         * reads `slug`, `name`, `origin_name` (search/fallback only), 1 vertical `thumb_url` (with `poster_url`
+         * fallback only if `thumb_url` is absent), and `tmdb.id`/`tmdb.type`/`tmdb.season` (plus raw `imdb.id`)
+         * for accurate `TvSeries`/`Movie` classification and detail prewarming.
          */
         internal fun parseListStream(
             p: JsonParser,
             defaultCdnUrl: String = DEFAULT_IMAGE_CDN_URL,
+            catalogPath: String? = null,
+            includeOriginName: Boolean = true,
+            hintSink: NguonCApi? = null,
         ): FilmListResponse? {
             if (p.nextToken() != JsonToken.START_OBJECT) return null
 
@@ -837,6 +835,8 @@ class VSMOVAdapter(
             var topPag: StreamVsmovPag? = null
             var dataPag: StreamVsmovPag? = null
 
+            val collectHints = hintSink != null
+
             while (p.nextToken() != JsonToken.END_OBJECT) {
                 val field = p.currentName ?: continue
                 val tok = p.nextToken() ?: break
@@ -848,7 +848,7 @@ class VSMOVAdapter(
                     "msg" -> msg = NguonCParser.readTrimmedScalar(p, tok)
                     "message" -> message = NguonCParser.readTrimmedScalar(p, tok)
                     "pathImage" -> topPathImage = NguonCParser.readTrimmedScalar(p, tok)
-                    "items" -> topItems = parseStreamVsmovItemsArray(p, tok)
+                    "items" -> topItems = parseStreamVsmovItemsArray(p, tok, includeOriginName, collectHints)
                     "pagination" -> topPag = parseStreamVsmovPagination(p, tok)
                     "data" -> {
                         if (tok == JsonToken.START_OBJECT) {
@@ -858,7 +858,7 @@ class VSMOVAdapter(
                                 when (df) {
                                     "APP_DOMAIN_CDN_IMAGE" -> dataAppDomainCdn = NguonCParser.readTrimmedScalar(p, dt)
                                     "pathImage" -> dataPathImage = NguonCParser.readTrimmedScalar(p, dt)
-                                    "items" -> dataItems = parseStreamVsmovItemsArray(p, dt)
+                                    "items" -> dataItems = parseStreamVsmovItemsArray(p, dt, includeOriginName, collectHints)
                                     "pagination" -> dataPag = parseStreamVsmovPagination(p, dt)
                                     else -> if (dt == JsonToken.START_OBJECT || dt == JsonToken.START_ARRAY) p.skipChildren()
                                 }
@@ -897,24 +897,45 @@ class VSMOVAdapter(
                 null
             }
 
+            val catalogIsMovie = catalogPath?.contains("phim-le", ignoreCase = true) == true
+            val catalogIsSeries = catalogPath?.contains("phim-bo", ignoreCase = true) == true ||
+                catalogPath?.contains("truyen-hinh-thuc-te", ignoreCase = true) == true ||
+                catalogPath?.contains("tv-shows", ignoreCase = true) == true
+            val hintCollector = if (hintSink != null) NguonCParser.CompactHintCollector(rawItems.size) else null
+
             val mappedItems = ArrayList<FilmItem>(rawItems.size)
             for (r in rawItems) {
-                val verticalPoster = resolveImageUrlString(r.rawThumbUrl, cdnBase)
-                val horizontalBackdrop = resolveImageUrlString(r.rawPosterUrl, cdnBase)
-                mappedItems.add(
-                    FilmItem(
-                        slug = r.slug,
-                        name = r.name,
-                        originalName = r.originName,
-                        thumbUrl = verticalPoster ?: horizontalBackdrop,
-                        posterUrl = horizontalBackdrop ?: verticalPoster,
-                        year = r.year,
-                        quality = r.quality,
-                        totalEpisodes = r.inferredTotalEps,
-                        currentEpisode = r.currentEpisode,
-                        language = r.language,
-                    )
+                val singleVerticalPoster = resolveImageUrlString(r.rawVerticalUrl, cdnBase)
+                val item = FilmItem(
+                    slug = r.slug,
+                    name = r.name,
+                    originalName = r.originName,
+                    thumbUrl = singleVerticalPoster,
+                    posterUrl = null,
+                    year = null,
+                    tmdbType = r.tmdbType,
                 )
+                mappedItems.add(item)
+
+                if (hintCollector != null && (r.tmdbId > 0 || !r.rawImdbId.isNullOrEmpty())) {
+                    val likelySeries = when {
+                        catalogIsMovie -> false
+                        catalogIsSeries -> true
+                        r.tmdbType == "tv" -> true
+                        else -> false
+                    }
+                    val packed = NguonCApi.packTmdbHint(
+                        tmdbId = r.tmdbId,
+                        likelyIsSeries = likelySeries,
+                        tmdbType = r.tmdbType,
+                        tmdbSeason = r.tmdbSeason,
+                    )
+                    hintCollector.add(r.slug.lowercase(Locale.ROOT), packed, if (r.tmdbId > 0) null else r.rawImdbId)
+                }
+            }
+
+            if (hintSink != null && hintCollector != null && hintCollector.size > 0) {
+                hintSink.recordBatchHints(hintCollector.slugs, hintCollector.packedHints, hintCollector.rawImdbIds, hintCollector.size)
             }
 
             return FilmListResponse(
@@ -953,7 +974,12 @@ class VSMOVAdapter(
             )
         }
 
-        private fun parseStreamVsmovItemsArray(p: JsonParser, tok: JsonToken): List<StreamRawVsmovItem>? {
+        private fun parseStreamVsmovItemsArray(
+            p: JsonParser,
+            tok: JsonToken,
+            includeOriginName: Boolean,
+            collectHints: Boolean,
+        ): List<StreamRawVsmovItem>? {
             if (tok == JsonToken.VALUE_NULL) return null
             if (tok != JsonToken.START_ARRAY) {
                 if (tok == JsonToken.START_OBJECT) p.skipChildren()
@@ -964,7 +990,7 @@ class VSMOVAdapter(
                 val t = p.nextToken() ?: break
                 if (t == JsonToken.END_ARRAY) break
                 if (t == JsonToken.START_OBJECT) {
-                    parseSingleStreamVsmovItem(p)?.let { out.add(it) }
+                    parseSingleStreamVsmovItem(p, includeOriginName, collectHints)?.let { out.add(it) }
                 } else if (t == JsonToken.START_ARRAY) {
                     p.skipChildren()
                 }
@@ -972,62 +998,98 @@ class VSMOVAdapter(
             return out
         }
 
-        private fun parseSingleStreamVsmovItem(p: JsonParser): StreamRawVsmovItem? {
+        private fun skipIfContainer(p: JsonParser, tok: JsonToken) {
+            if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) {
+                p.skipChildren()
+            }
+        }
+
+        private fun parseSingleStreamVsmovItem(
+            p: JsonParser,
+            includeOriginName: Boolean,
+            collectHints: Boolean,
+        ): StreamRawVsmovItem? {
             var name: String? = null
             var originName: String? = null
             var slug: String? = null
-            var type: String? = null
-            var status: String? = null
-            var posterUrl: String? = null
             var thumbUrl: String? = null
-            var episodeCurrent: String? = null
-            var episodeTotal: Any? = null
-            var quality: String? = null
-            var lang: String? = null
-            var year: Any? = null
+            var fallbackPosterUrl: String? = null
+            var tmdbId = 0
+            var tmdbType: String? = null
+            var tmdbSeason = 0
+            var rawImdbId: String? = null
 
             while (p.nextToken() != JsonToken.END_OBJECT) {
                 val f = p.currentName ?: continue
                 val t = p.nextToken() ?: break
                 when (f) {
                     "name" -> name = NguonCParser.readTrimmedScalar(p, t)
-                    "origin_name" -> originName = NguonCParser.readTrimmedScalar(p, t)
+                    "origin_name" -> {
+                        if (includeOriginName || name == null) {
+                            originName = NguonCParser.readTrimmedScalar(p, t)
+                        } else {
+                            skipIfContainer(p, t)
+                        }
+                    }
                     "slug" -> slug = NguonCParser.readTrimmedScalar(p, t)
-                    "type" -> type = NguonCParser.readTrimmedScalar(p, t)
-                    "status" -> status = NguonCParser.readTrimmedScalar(p, t)
-                    "poster_url" -> posterUrl = FastHttpClient.readNullableCleanString(p, t)
                     "thumb_url" -> thumbUrl = FastHttpClient.readNullableCleanString(p, t)
-                    "episode_current" -> episodeCurrent = NguonCParser.readTrimmedScalar(p, t)
-                    "episode_total" -> episodeTotal = FastHttpClient.readTotalEpisodesScalar(p, t)
-                    "quality" -> quality = NguonCParser.readTrimmedScalar(p, t)
-                    "lang" -> lang = NguonCParser.readTrimmedScalar(p, t)
-                    "year" -> year = FastHttpClient.readYearOrRawScalar(p, t)
-                    else -> if (t == JsonToken.START_OBJECT || t == JsonToken.START_ARRAY) p.skipChildren()
+                    "poster_url" -> {
+                        // On VSMOV thumb_url is vertical 2:3; only read horizontal poster_url if thumb_url is absent
+                        if (thumbUrl == null) {
+                            fallbackPosterUrl = FastHttpClient.readNullableCleanString(p, t)
+                        } else {
+                            skipIfContainer(p, t)
+                        }
+                    }
+                    "tmdb" -> {
+                        if (t == JsonToken.START_OBJECT) {
+                            while (p.nextToken() != JsonToken.END_OBJECT) {
+                                val tf = p.currentName ?: continue
+                                val tt = p.nextToken() ?: break
+                                when (tf) {
+                                    "id" -> tmdbId = FastHttpClient.readNullableInt(p, tt) ?: 0
+                                    "type" -> tmdbType = NguonCParser.readTrimmedScalar(p, tt)
+                                    "season" -> tmdbSeason = FastHttpClient.readNullableInt(p, tt) ?: 0
+                                    else -> skipIfContainer(p, tt)
+                                }
+                            }
+                        } else {
+                            skipIfContainer(p, t)
+                        }
+                    }
+                    "imdb" -> {
+                        if (collectHints && tmdbId <= 0 && t == JsonToken.START_OBJECT) {
+                            while (p.nextToken() != JsonToken.END_OBJECT) {
+                                val imf = p.currentName ?: continue
+                                val imt = p.nextToken() ?: break
+                                if (imf == "id") {
+                                    rawImdbId = NguonCParser.readTrimmedScalar(p, imt)
+                                } else {
+                                    skipIfContainer(p, imt)
+                                }
+                            }
+                        } else {
+                            skipIfContainer(p, t)
+                        }
+                    }
+                    else -> skipIfContainer(p, t)
                 }
             }
 
             val cleanSlug = slug ?: return null
             val cleanName = name ?: originName ?: return null
-
-            val normalizedType = type?.lowercase(Locale.ROOT).orEmpty()
-            val explicitTotalEps = NguonCParser.parsePositiveInt(episodeTotal)
-            val inferredTotalEps: Any? = when {
-                explicitTotalEps != null -> explicitTotalEps
-                normalizedType == "single" -> 1
-                else -> episodeTotal
-            }
+            val keptOriginName = if (includeOriginName) originName else null
+            val cleanTmdbType = tmdbType?.lowercase(Locale.ROOT)?.takeIf { it == "tv" || it == "movie" }
 
             return StreamRawVsmovItem(
                 slug = cleanSlug,
                 name = cleanName,
-                originName = originName,
-                rawThumbUrl = thumbUrl,
-                rawPosterUrl = posterUrl,
-                inferredTotalEps = inferredTotalEps,
-                currentEpisode = resolveCurrentEpisodeStatus(episodeCurrent, status),
-                quality = quality,
-                language = lang,
-                year = year,
+                originName = keptOriginName,
+                rawVerticalUrl = thumbUrl ?: fallbackPosterUrl,
+                tmdbId = tmdbId,
+                tmdbType = cleanTmdbType,
+                tmdbSeason = tmdbSeason,
+                rawImdbId = rawImdbId,
             )
         }
 

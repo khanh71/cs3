@@ -16,21 +16,17 @@ import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lotusstream.FilmDetailResponse
 import com.lotusstream.FilmListResponse
-import com.lotusstream.LocalHlsProxy
 import com.lotusstream.PreparedCatalogPageCache
 import com.lotusstream.adapter.FilmSourceAdapter
 import com.lotusstream.sources.khophim.KhoPhimParser.buildKhoPhimLoadResponsePrepared
 import com.lotusstream.sources.khophim.KhoPhimParser.mapKhoPhimSearchResponses
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 
 /**
  * Independent Cloudstream Extension Provider for KhoPhim (`https://khophim.top` / `https://kp.streamhub.solutions/publisher`).
- *
- * Implements [FilmSourceAdapter] solely to register its `siteUrl` (`https://khophim.top`) with
- * [LocalHlsProxy] for `/poster` badge `Referer` resolution — completely independent of `NguonC`,
- * `KKPhim`, and `VSMOV`.
  */
 class KhoPhimProvider(
     val api: KhoPhimApi = KhoPhimApi(),
@@ -48,10 +44,6 @@ class KhoPhimProvider(
     )
 
     override fun cacheVersion(): Int = api.cacheVersion.get()
-
-    init {
-        LocalHlsProxy.registerAdapter(this)
-    }
 
     override var mainUrl: String = api.siteUrl
     override var name: String = displayName
@@ -92,6 +84,7 @@ class KhoPhimProvider(
             currentPage = safePage,
             hasNext = hasNext,
             ttlMs = PreparedCatalogPageCache.SCROLL_PAGE_TTL_MS,
+            currentItemCount = mapped.size,
             pageKeyBuilder = { p -> "kp_cat|$cleanCatalog|$p" },
             pageLoader = { p -> loadPreparedCatalogPage(request.data, request.name, p) },
         )
@@ -120,7 +113,7 @@ class KhoPhimProvider(
             items = response.items,
             fromSearch = false,
             catalogPath = catalogPath,
-            hintSink = enricher,
+            idHintSink = api,
         )
         val hasNext = KhoPhimParser.hasNextPage(
             response = response,
@@ -164,6 +157,7 @@ class KhoPhimProvider(
             currentPage = safePage,
             hasNext = hasNext,
             ttlMs = PreparedCatalogPageCache.SEARCH_PAGE_TTL_MS,
+            currentItemCount = mapped.size,
             pageKeyBuilder = { p -> "kp_search|$cleanQuery|$p" },
             pageLoader = { p -> loadPreparedSearchPage(cleanQuery, p) },
         )
@@ -178,7 +172,7 @@ class KhoPhimProvider(
         val mapped = mapKhoPhimSearchResponses(
             items = response.items,
             fromSearch = true,
-            hintSink = enricher,
+            idHintSink = api,
         )
         val hasNext = KhoPhimParser.hasNextPage(
             response = response,
@@ -188,25 +182,102 @@ class KhoPhimProvider(
         return PreparedCatalogPageCache.PreparedPage(items = mapped, hasNext = hasNext)
     }
 
-    override suspend fun load(url: String): LoadResponse? {
-        enricher.prewarmFromListHint(url)
-        val detail = api.getMovieDetail(url) ?: return null
-        val rawMovieId = detail.rawMovieId ?: detail.fallbackId ?: return null
+    override suspend fun load(url: String): LoadResponse? = coroutineScope {
+        val signedIdHint = api.lookupMovieIdHint(url)
+        val hintedRawId = signedIdHint?.let { kotlin.math.abs(it) }?.takeIf { it > 0L }
+        val hintSaysClearlySingleMovie = signedIdHint != null && signedIdHint < 0L
 
-        val preliminaryIsSeries = KhoPhimParser.classifyDetailIsSeries(detail, emptyList())
-
-        // Fast-path for Phim lẻ: when KhoPhim's detail endpoint already provides vote_average, actors,
-        // backdrop_url, description, and duration, skip KhoPhimEnricher completely (zero TMDB/Cinemeta HTTP calls).
-        if (!preliminaryIsSeries && KhoPhimParser.hasCompleteMovieMetadata(detail)) {
-            val rawEps = api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty()
-            val preparedEpisodes = KhoPhimParser.prepareSortedEpisodes(rawEps)
-            val finalIsSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, preparedEpisodes)
-            val enrichedMeta = if (finalIsSeries) {
-                enricher.fetchEnrichedMetaPrepared(detail, preparedEpisodes, isSeries = true)
+        // If we know rawMovieId from the list/search item and it is NOT clearly a single movie,
+        // launch GET /movies/{rawMovieId}/episodes immediately in parallel with GET /movies/{slug}
+        // without firing any blind TMDB search before knowing if detail metadata is already complete.
+        val earlyPreparedEpsDeferred: Deferred<List<KhoPhimParser.PreparedKhoPhimEpisode>>? =
+            if (hintedRawId != null && !hintSaysClearlySingleMovie) {
+                async {
+                    val rawEps = api.getMovieEpisodes(hintedRawId, forceRefresh = false).orEmpty()
+                    KhoPhimParser.prepareSortedEpisodes(rawEps)
+                }
             } else {
                 null
             }
-            return buildKhoPhimLoadResponsePrepared(
+
+        val detail = api.getMovieDetail(url)
+        if (detail == null) {
+            earlyPreparedEpsDeferred?.cancel()
+            return@coroutineScope null
+        }
+
+        val rawMovieId = detail.rawMovieId ?: detail.fallbackId ?: hintedRawId
+        if (rawMovieId == null) {
+            earlyPreparedEpsDeferred?.cancel()
+            return@coroutineScope null
+        }
+
+        // Fast-path for clear Phim lẻ (`movie_types` == "Phim lẻ", `has_seasons != true`, `episode_total <= 1`):
+        // omit GET /movies/{raw_movie_id}/episodes in load() completely (deferring /episodes until loadLinks),
+        // and derive comingSoon directly from detail.status (trailer/upcoming).
+        if (KhoPhimParser.isClearlySingleMovie(detail)) {
+            earlyPreparedEpsDeferred?.cancel()
+            val enrichedMeta = if (KhoPhimParser.hasCompleteMovieMetadata(detail)) {
+                null
+            } else {
+                enricher.fetchEnrichedMetaPrepared(
+                    detail = detail,
+                    preparedEpisodes = emptyList(),
+                    isSeries = false,
+                    skipSeasonEpisodes = true,
+                )
+            }
+            return@coroutineScope buildKhoPhimLoadResponsePrepared(
+                detail = detail,
+                preparedEpisodes = emptyList(),
+                isSeries = false,
+                enrichedMeta = enrichedMeta,
+                skipEpisodesForSingleMovie = true,
+            )
+        }
+
+        val preparedEpsDeferred: Deferred<List<KhoPhimParser.PreparedKhoPhimEpisode>> =
+            if (earlyPreparedEpsDeferred != null && hintedRawId == rawMovieId) {
+                earlyPreparedEpsDeferred
+            } else {
+                earlyPreparedEpsDeferred?.cancel()
+                async {
+                    val rawEps = api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty()
+                    KhoPhimParser.prepareSortedEpisodes(rawEps)
+                }
+            }
+
+        val scheduleHasEpisodeTitles = KhoPhimParser.hasSpecificScheduleEpisodeTitles(detail)
+        val detailHasCompleteMeta = KhoPhimParser.hasCompleteMovieMetadata(detail)
+
+        // When detail already has full movie/show metadata AND schedule.episodes already carries specific
+        // episode titles (or the item turns out to be a single movie), skip TMDB/Cinemeta calls completely.
+        if (detailHasCompleteMeta && scheduleHasEpisodeTitles) {
+            val preparedEpisodes = preparedEpsDeferred.await()
+            val finalIsSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, preparedEpisodes)
+            return@coroutineScope buildKhoPhimLoadResponsePrepared(
+                detail = detail,
+                preparedEpisodes = preparedEpisodes,
+                isSeries = finalIsSeries,
+                enrichedMeta = null,
+            )
+        }
+
+        val preliminaryIsSeries = KhoPhimParser.classifyDetailIsSeries(detail, emptyList())
+        if (!preliminaryIsSeries && detailHasCompleteMeta) {
+            val preparedEpisodes = preparedEpsDeferred.await()
+            val finalIsSeries = KhoPhimParser.classifyDetailIsSeriesPrepared(detail, preparedEpisodes)
+            val enrichedMeta = if (finalIsSeries && !scheduleHasEpisodeTitles) {
+                enricher.fetchEnrichedMetaPrepared(
+                    detail = detail,
+                    preparedEpisodes = preparedEpisodes,
+                    isSeries = true,
+                    skipSeasonEpisodes = false,
+                )
+            } else {
+                null
+            }
+            return@coroutineScope buildKhoPhimLoadResponsePrepared(
                 detail = detail,
                 preparedEpisodes = preparedEpisodes,
                 isSeries = finalIsSeries,
@@ -214,25 +285,18 @@ class KhoPhimProvider(
             )
         }
 
-        // Run KhoPhim `/episodes` AND external TMDB/Cinemeta enrichment concurrently,
-        // preparing and sorting episode specs once across the entire load() pipeline.
-        val (preparedEpisodes, finalPair) = coroutineScope {
-            val preparedEpsDeferred = async {
-                val rawEps = api.getMovieEpisodes(rawMovieId, forceRefresh = false).orEmpty()
-                KhoPhimParser.prepareSortedEpisodes(rawEps)
-            }
-            val enrichDeferred = async {
-                enricher.fetchEnrichedMetaConcurrent(
-                    detail = detail,
-                    preliminaryIsSeries = preliminaryIsSeries,
-                    preparedEpisodesDeferred = preparedEpsDeferred,
-                )
-            }
-            preparedEpsDeferred.await() to enrichDeferred.await()
+        val enrichDeferred = async {
+            enricher.fetchEnrichedMetaConcurrent(
+                detail = detail,
+                preliminaryIsSeries = preliminaryIsSeries,
+                preparedEpisodesDeferred = preparedEpsDeferred,
+                skipSeasonEpisodes = scheduleHasEpisodeTitles,
+            )
         }
+        val preparedEpisodes = preparedEpsDeferred.await()
+        val (finalIsSeries, enrichedMeta) = enrichDeferred.await()
 
-        val (finalIsSeries, enrichedMeta) = finalPair
-        return buildKhoPhimLoadResponsePrepared(
+        buildKhoPhimLoadResponsePrepared(
             detail = detail,
             preparedEpisodes = preparedEpisodes,
             isSeries = finalIsSeries,

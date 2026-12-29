@@ -98,8 +98,18 @@ class KhoPhimApi(
         }
     }
 
+    // Ultra-lightweight `slug -> signedRawMovieId` table populated from `list.id` (`list.id == detail.raw_movie_id`).
+    // Negative sign encodes `clearlySingleMovie = true`; positive sign means series or uncertain type.
+    private val idHintLock = Any()
+    private val movieIdHints = object : LinkedHashMap<String, Long>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+            return size > MAX_MOVIE_ID_HINTS
+        }
+    }
+
     private val inFlightLock = Any()
     private val inFlightRequests = HashMap<String, Deferred<ApiOutcome<CacheEntry>>>()
+    private val inFlightPagedRequests = HashMap<String, Deferred<KhoPhimPagedMoviesResponse?>>()
     private val inFlightEpisodes = HashMap<Long, Deferred<List<KhoPhimEpisodeDto>?>>()
 
     // Matches the 8 parallel homepage catalogs so all 8 rows multiplex in 1 single HTTP/2 wave
@@ -147,6 +157,27 @@ class KhoPhimApi(
         }
     }
 
+    internal fun recordBatchMovieIdHints(
+        slugs: List<String>,
+        signedMovieIds: LongArray,
+        count: Int,
+    ) {
+        if (count <= 0) return
+        synchronized(idHintLock) {
+            for (i in 0 until count) {
+                val id = signedMovieIds[i]
+                if (id != 0L) {
+                    movieIdHints[slugs[i]] = id
+                }
+            }
+        }
+    }
+
+    internal fun lookupMovieIdHint(slugOrUrl: String): Long? {
+        val slug = KhoPhimParser.extractMovieSlug(slugOrUrl)?.lowercase(Locale.ROOT) ?: return null
+        return synchronized(idHintLock) { movieIdHints[slug] }
+    }
+
     fun clearCache() {
         cacheVersion.incrementAndGet()
         synchronized(cacheLock) {
@@ -154,6 +185,9 @@ class KhoPhimApi(
         }
         synchronized(episodeCacheLock) {
             shortEpisodeBurstCache.clear()
+        }
+        synchronized(idHintLock) {
+            movieIdHints.clear()
         }
     }
 
@@ -184,6 +218,7 @@ class KhoPhimApi(
         FastHttpClient.unregisterTrimmable(this)
         synchronized(inFlightLock) {
             inFlightRequests.clear()
+            inFlightPagedRequests.clear()
             inFlightEpisodes.clear()
             ioScope.cancel()
         }
@@ -202,8 +237,7 @@ class KhoPhimApi(
         val safePage = page.coerceAtLeast(1)
         val safeSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
         val url = "$apiBaseUrl/movies?sort=$normalizedSort&page=$safePage&page_size=$safeSize"
-        val ttl = if (safePage == 1) HOME_LIST_CACHE_TTL_MS else LIST_CACHE_TTL_MS
-        return fetchPagedMoviesCached(url, ttl)
+        return fetchPagedMoviesCoalesced(url, includeOriginName = false)
     }
 
     /**
@@ -231,7 +265,7 @@ class KhoPhimApi(
         if (cleanSince != null) {
             sb.append("&since=").append(encodeQueryValue(cleanSince))
         }
-        return fetchPagedMoviesCached(sb.toString(), UPDATED_CACHE_TTL_MS)
+        return fetchPagedMoviesCoalesced(sb.toString(), includeOriginName = false)
     }
 
     /**
@@ -257,7 +291,7 @@ class KhoPhimApi(
         val safeSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
         val encodedQ = encodeQueryValue(cleaned)
         val url = "$apiBaseUrl/search?q=$encodedQ&page=$safePage&page_size=$safeSize"
-        return fetchPagedMoviesCached(url, SEARCH_CACHE_TTL_MS)
+        return fetchPagedMoviesCoalesced(url, includeOriginName = true)
     }
 
     /**
@@ -318,12 +352,11 @@ class KhoPhimApi(
         val normalizedSort = if (sort.equals(SORT_HOT, ignoreCase = true)) SORT_HOT else SORT_NEWEST
         val safePage = page.coerceAtLeast(1)
         val safeSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
-        val ttl = if (safePage == 1) HOME_LIST_CACHE_TTL_MS else LIST_CACHE_TTL_MS
 
         val slugCacheKey = "${type.wireName}:$cleanSlug"
         val effectiveSlug = resolvedCategorySlugs[slugCacheKey] ?: cleanSlug
         val primaryUrl = "$apiBaseUrl/category/${type.wireName}/${encodePathSegment(effectiveSlug)}?sort=$normalizedSort&page=$safePage&page_size=$safeSize"
-        val primary = fetchPagedMoviesCached(primaryUrl, ttl)
+        val primary = fetchPagedMoviesCoalesced(primaryUrl, includeOriginName = false)
         if (primary != null && (!primary.items.isNullOrEmpty() || (primary.total ?: 0) > 0 || safePage > 1)) {
             return primary
         }
@@ -334,7 +367,7 @@ class KhoPhimApi(
             if (resolvedSlug != null && !resolvedSlug.equals(effectiveSlug, ignoreCase = true)) {
                 resolvedCategorySlugs[slugCacheKey] = resolvedSlug
                 val altUrl = "$apiBaseUrl/category/${type.wireName}/${encodePathSegment(resolvedSlug)}?sort=$normalizedSort&page=$safePage&page_size=$safeSize"
-                val alt = fetchPagedMoviesCached(altUrl, ttl)
+                val alt = fetchPagedMoviesCoalesced(altUrl, includeOriginName = false)
                 if (alt != null) return alt
             }
         }
@@ -600,93 +633,54 @@ class KhoPhimApi(
         return false
     }
 
-    private suspend fun fetchPagedMoviesCached(
+    /**
+     * Fetches and stream-parses a paged list/search endpoint with in-flight deduplication ONLY
+     * (does not duplicate [KhoPhimPagedMoviesResponse] in [metadataCache], as `PreparedCatalogPageCache`
+     * already caches mapped `List<SearchResponse>` + `hasNext`).
+     */
+    private suspend fun fetchPagedMoviesCoalesced(
         url: String,
-        ttlMs: Long,
+        includeOriginName: Boolean,
     ): KhoPhimPagedMoviesResponse? {
-        if (httpFetcher != null) {
-            return fetchParsedCached(url, ttlMs) { raw ->
-                KhoPhimParser.parsePagedMoviesJson(raw) ?: error("Invalid KhoPhim paged JSON")
-            }
-        }
-
-        val now = System.currentTimeMillis()
-        synchronized(cacheLock) {
-            val hit = metadataCache[url]
-            if (hit != null) {
-                if (now < hit.expiresAtMs) {
-                    (hit.parsed as? KhoPhimPagedMoviesResponse)?.let { return it }
-                    val raw = hit.body
-                    if (raw != null) {
-                        return KhoPhimParser.parsePagedMoviesJson(raw)?.also {
-                            hit.parsed = it
-                            hit.body = null
-                        }
-                    }
-                } else {
-                    metadataCache.remove(url)
-                }
-            }
-        }
-
-        var immediateHit: KhoPhimPagedMoviesResponse? = null
-        val deferred: Deferred<ApiOutcome<CacheEntry>>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(cacheLock) {
-                val hit = metadataCache[url]
-                if (hit != null && recheckNow < hit.expiresAtMs) {
-                    immediateHit = hit.parsed as? KhoPhimPagedMoviesResponse
-                    if (immediateHit != null) return@synchronized null
-                }
-            }
-            inFlightRequests[url] ?: run {
-                lateinit var created: Deferred<ApiOutcome<CacheEntry>>
+        val deferred: Deferred<KhoPhimPagedMoviesResponse?> = synchronized(inFlightLock) {
+            inFlightPagedRequests[url] ?: run {
+                lateinit var created: Deferred<KhoPhimPagedMoviesResponse?>
                 created = ensureIoScope().async {
                     try {
-                        when (
-                            val streamed = executeAuthenticatedStreamGet(url) { stream ->
-                                KhoPhimParser.parsePagedMoviesStream(stream)
-                            }
-                        ) {
-                            is ApiOutcome.Success -> {
-                                val entry = CacheEntry(
-                                    body = null,
-                                    expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
-                                    parsed = streamed.data,
+                        if (httpFetcher != null) {
+                            when (val fetched = executeAuthenticatedJsonGet(url)) {
+                                is ApiOutcome.Success -> KhoPhimParser.parsePagedMoviesJson(
+                                    json = fetched.data,
+                                    includeOriginName = includeOriginName,
                                 )
-                                if (ttlMs > 0L) {
-                                    synchronized(cacheLock) {
-                                        metadataCache[url] = entry
-                                    }
-                                }
-                                ApiOutcome.Success(entry)
+                                else -> null
                             }
-                            is ApiOutcome.HttpError -> streamed
-                            ApiOutcome.MissingApiKey -> ApiOutcome.MissingApiKey
-                            ApiOutcome.NetworkOrParseError -> ApiOutcome.NetworkOrParseError
+                        } else {
+                            when (
+                                val streamed = executeAuthenticatedStreamGet(url) { stream ->
+                                    KhoPhimParser.parsePagedMoviesStream(
+                                        inputStream = stream,
+                                        includeOriginName = includeOriginName,
+                                    )
+                                }
+                            ) {
+                                is ApiOutcome.Success -> streamed.data
+                                else -> null
+                            }
                         }
                     } finally {
                         synchronized(inFlightLock) {
-                            if (inFlightRequests[url] === created) {
-                                inFlightRequests.remove(url)
+                            if (inFlightPagedRequests[url] === created) {
+                                inFlightPagedRequests.remove(url)
                             }
                         }
                     }
                 }
-                inFlightRequests[url] = created
+                inFlightPagedRequests[url] = created
                 created
             }
         }
-
-        immediateHit?.let { return it }
-        val outcome = deferred?.await() ?: return null
-        val entry = (outcome as? ApiOutcome.Success)?.data ?: return null
-        (entry.parsed as? KhoPhimPagedMoviesResponse)?.let { return it }
-        val raw = entry.body ?: return null
-        return KhoPhimParser.parsePagedMoviesJson(raw)?.also {
-            entry.parsed = it
-            entry.body = null
-        }
+        return deferred.await()
     }
 
     private suspend fun <T : Any> executeAuthenticatedStreamGet(
@@ -987,10 +981,8 @@ class KhoPhimApi(
         private const val MAX_CONCURRENT_API_REQUESTS = 8
         private const val MAX_CACHE_ENTRIES = 64
         private const val MAX_EPISODE_BURST_ENTRIES = 24
-        private const val HOME_LIST_CACHE_TTL_MS = 3 * 60 * 1000L
+        private const val MAX_MOVIE_ID_HINTS = 512
         private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
-        private const val UPDATED_CACHE_TTL_MS = 60 * 1000L
-        private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
         private const val DETAIL_CACHE_TTL_MS = 4 * 60 * 1000L
         private const val TAXONOMY_CACHE_TTL_MS = 30 * 60 * 1000L
         // Strict 45s cap (well below KhoPhim's ~5-minute signed embed_url expiry)

@@ -26,6 +26,7 @@ import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
 import java.io.IOException
 import java.io.InputStream
@@ -300,15 +301,21 @@ object FastHttpClient {
         }
     }
 
+    data class HttpTextResponse(
+        val code: Int,
+        val body: String,
+        val finalUrl: String,
+    )
+
     /**
-     * Executes an asynchronous HTTP GET returning the UTF-8 body string (used for detail/taxonomy/test fallbacks).
+     * Executes an asynchronous HTTP GET returning the UTF-8 body string and post-redirect final URL.
      */
-    suspend fun executeTextGet(
+    suspend fun executeHttpGet(
         url: String,
         headers: Headers,
         timeoutSec: Long = DEFAULT_READ_TIMEOUT_SEC,
         allowDiskCache: Boolean = false,
-    ): NguonCApi.HttpResult {
+    ): HttpTextResponse {
         val reqBuilder = Request.Builder()
             .url(url)
             .headers(headers)
@@ -319,8 +326,50 @@ object FastHttpClient {
         val call = getClient(allowDiskCache, timeoutSec).newCall(reqBuilder.build())
         val response = awaitOkHttpCall(call)
         return response.use { resp ->
-            NguonCApi.HttpResult(code = resp.code, body = resp.body.string())
+            HttpTextResponse(
+                code = resp.code,
+                body = resp.body.string(),
+                finalUrl = resp.request.url.toString(),
+            )
         }
+    }
+
+    /**
+     * Executes an asynchronous HTTP POST returning the UTF-8 body string and post-redirect final URL.
+     */
+    suspend fun executeHttpPost(
+        url: String,
+        headers: Headers,
+        requestBody: RequestBody,
+        timeoutSec: Long = DEFAULT_READ_TIMEOUT_SEC,
+    ): HttpTextResponse {
+        val req = Request.Builder()
+            .url(url)
+            .headers(headers)
+            .post(requestBody)
+            .build()
+        val call = getClient(allowDiskCache = false, timeoutSec = timeoutSec).newCall(req)
+        val response = awaitOkHttpCall(call)
+        return response.use { resp ->
+            HttpTextResponse(
+                code = resp.code,
+                body = resp.body.string(),
+                finalUrl = resp.request.url.toString(),
+            )
+        }
+    }
+
+    /**
+     * Executes an asynchronous HTTP GET returning the UTF-8 body string (used for detail/taxonomy/test fallbacks).
+     */
+    suspend fun executeTextGet(
+        url: String,
+        headers: Headers,
+        timeoutSec: Long = DEFAULT_READ_TIMEOUT_SEC,
+        allowDiskCache: Boolean = false,
+    ): NguonCApi.HttpResult {
+        val res = executeHttpGet(url, headers, timeoutSec, allowDiskCache)
+        return NguonCApi.HttpResult(code = res.code, body = res.body)
     }
 
     private suspend fun awaitOkHttpCall(call: Call): Response = suspendCancellableCoroutine { cont ->
@@ -634,17 +683,20 @@ class PreparedCatalogPageCache(
         currentPage: Int,
         hasNext: Boolean,
         ttlMs: Long,
+        currentItemCount: Int = -1,
         pageKeyBuilder: (Int) -> String,
         pageLoader: suspend (Int) -> PreparedPage?,
     ) {
         val now = System.currentTimeMillis()
-        var fastScrollDetected = false
+        val isCompactTenItemPage = currentItemCount in 1..COMPACT_PAGE_MAX_ITEMS
+        val scrollWindowMs = if (isCompactTenItemPage) COMPACT_FAST_SCROLL_WINDOW_MS else FAST_SCROLL_WINDOW_MS
+        var fastScrollDetected = isCompactTenItemPage && currentPage >= 2
         synchronized(lock) {
             val prev = scrollVelocityMap[streamNamespace]
             if (prev != null &&
-                currentPage >= 3 &&
+                currentPage >= 2 &&
                 currentPage == prev.lastPage + 1 &&
-                (now - prev.lastTimestampMs) in 0..FAST_SCROLL_WINDOW_MS
+                (now - prev.lastTimestampMs) in 0..scrollWindowMs
             ) {
                 fastScrollDetected = true
             }
@@ -820,6 +872,8 @@ class PreparedCatalogPageCache(
         private const val DEFAULT_MAX_PAGES = 48
         private const val DEFAULT_MAX_TOTAL_ITEMS = 1152
         private const val MAX_CONCURRENT_PREFETCHES = 2
-        private const val FAST_SCROLL_WINDOW_MS = 1800L
+        private const val COMPACT_PAGE_MAX_ITEMS = 12
+        private const val FAST_SCROLL_WINDOW_MS = 3200L
+        private const val COMPACT_FAST_SCROLL_WINDOW_MS = 4500L
     }
 }

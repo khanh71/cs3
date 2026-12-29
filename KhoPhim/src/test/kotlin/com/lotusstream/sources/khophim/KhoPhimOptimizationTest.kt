@@ -1,0 +1,362 @@
+package com.lotusstream.sources.khophim
+
+import com.lagradost.cloudstream3.AnimeSearchResponse
+import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.MovieLoadResponse
+import com.lagradost.cloudstream3.MovieSearchResponse
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.TvSeriesSearchResponse
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lotusstream.LocalHlsProxy
+import com.lotusstream.NguonCApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.InputStream
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+
+class KhoPhimOptimizationTest {
+
+    @After
+    fun tearDown() {
+        LocalHlsProxy.stop()
+        KhoPhimStreamProxy.stop()
+    }
+
+    @Test
+    fun chunkedDocsKeyDiscoveryStopsEarlyAndHandlesChunkBoundarySplits() {
+        val targetKey = "pk_live_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_TestKey"
+        // Place the key so it straddles the exact 64-byte chunk boundary (starts at offset 46)
+        val prefix = "<html><head><title>KhoPhim Docs</title><meta a=\"" // 48 bytes
+        val tailPadding = "X".repeat(102 * 1024)
+        val fullBytes = "$prefix$targetKey\">$tailPadding</html>".toByteArray(StandardCharsets.ISO_8859_1)
+
+        var bytesConsumed = 0
+        val countingStream = object : InputStream() {
+            override fun read(): Int {
+                if (bytesConsumed >= fullBytes.size) return -1
+                return fullBytes[bytesConsumed++].toInt() and 0xFF
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (bytesConsumed >= fullBytes.size) return -1
+                val n = minOf(len, fullBytes.size - bytesConsumed)
+                System.arraycopy(fullBytes, bytesConsumed, b, off, n)
+                bytesConsumed += n
+                return n
+            }
+        }
+
+        val extracted = KhoPhimConfig.extractPublicPublishableKeyFromStream(countingStream, chunkSize = 64)
+        assertEquals(targetKey, extracted)
+        assertTrue(
+            "Must stop reading right after finding pk_live_* instead of reading 102 KB (read=$bytesConsumed)",
+            bytesConsumed <= 256,
+        )
+    }
+
+    @Test
+    fun clearSingleMovieSkipsEpisodesEndpointInLoadAndDefersUntilLoadLinks() = runBlocking {
+        LocalHlsProxy.stop()
+        val apiRequests = Collections.synchronizedList(ArrayList<String>())
+        val movieDetailJson = """
+            {
+              "raw_movie_id": 7788,
+              "slug": "phim-le-sieu-toc",
+              "title": "Phim Lẻ Siêu Tốc",
+              "origin_name": "Speed Movie",
+              "description": "Một bộ phim hành động hoàn chỉnh.",
+              "poster_url": "https://image.tmdb.org/t/p/original/poster123.jpg",
+              "backdrop_url": "https://image.tmdb.org/t/p/original/backdrop123.jpg",
+              "year": 2025,
+              "quality": "4K",
+              "vote_average": 8.2,
+              "status": "completed",
+              "has_seasons": false,
+              "episode_total": 1,
+              "duration": "125 phút",
+              "movie_types": [{"id": 1, "name": "Phim lẻ", "slug": "phim-le"}],
+              "genres": [{"id": 2, "name": "Phim Hành Động", "slug": "hanh-dong"}],
+              "actors": [{"id": 10, "name": "Keanu Reeves", "character": "John"}]
+            }
+        """.trimIndent()
+        val upcomingMovieJson = movieDetailJson
+            .replace("\"phim-le-sieu-toc\"", "\"phim-sap-chieu\"")
+            .replace("\"status\": \"completed\"", "\"status\": \"trailer\"")
+
+        val tmdbCalls = AtomicInteger(0)
+        val enricher = KhoPhimEnricher(
+            httpFetcher = { _, _, _ ->
+                tmdbCalls.incrementAndGet()
+                NguonCApi.HttpResult(200, """{"results":[]}""")
+            }
+        )
+        val api = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { url, _, _ ->
+                apiRequests.add(url)
+                when {
+                    url.endsWith("/movies/phim-le-sieu-toc") -> NguonCApi.HttpResult(200, movieDetailJson)
+                    url.endsWith("/movies/phim-sap-chieu") -> NguonCApi.HttpResult(200, upcomingMovieJson)
+                    url.endsWith("/movies/7788/episodes") -> NguonCApi.HttpResult(
+                        200,
+                        """[{"id":901,"episode_label":"Full","slug":"full","order_index":1,"sources":[{"video_source_id":5001,"language_name":"Vietsub","play_url":"https://cdn.example.com/movie.mp4"}]}]""",
+                    )
+                    else -> NguonCApi.HttpResult(404, "{}")
+                }
+            }
+        )
+        val provider = KhoPhimProvider(api = api, enricher = enricher)
+
+        // 1. Completed Phim lẻ: load() MUST NOT call /episodes and MUST NOT call TMDB!
+        val loaded = provider.load("https://khophim.top/phim/phim-le-sieu-toc") as MovieLoadResponse
+        assertFalse(loaded.comingSoon)
+        assertTrue(loaded.dataUrl.contains("\"rawMovieId\":7788"))
+        assertEquals(0, tmdbCalls.get())
+        assertTrue("load() must omit /episodes for clear Phim lẻ: $apiRequests", apiRequests.none { it.contains("/episodes") })
+
+        // 2. Trailer/Upcoming Phim lẻ: comingSoon derived directly from detail.status without /episodes!
+        val upcoming = provider.load("https://khophim.top/phim/phim-sap-chieu") as MovieLoadResponse
+        assertTrue(upcoming.comingSoon)
+        assertEquals("", upcoming.dataUrl)
+        assertTrue(apiRequests.none { it.contains("/episodes") })
+
+        // 3. Pressing Play (loadLinks) now fetches /movies/7788/episodes on demand
+        val emitted = ArrayList<ExtractorLink>()
+        assertTrue(provider.loadLinks(loaded.dataUrl, false, {}, { emitted.add(it) }))
+        assertEquals(1, emitted.size)
+        assertTrue(apiRequests.any { it.endsWith("/movies/7788/episodes") })
+
+        provider.close()
+    }
+
+    @Test
+    fun seriesListIdHintRunsDetailAndEpisodesInParallelAndSearchesOriginNameFirst() = runBlocking {
+        val listJson = """
+            {
+              "status": "success",
+              "page": 1,
+              "page_size": 24,
+              "total": 1,
+              "items": [
+                {
+                  "item_type": "movie",
+                  "id": 9901,
+                  "slug": "arcane-phan-2",
+                  "title": "Arcane (Phần 2)",
+                  "origin_name": "Arcane (Season 2)",
+                  "languages": ["Vietsub", "Lồng Tiếng"],
+                  "poster_url": "https://image.tmdb.org/t/p/original/arcane-poster.jpg",
+                  "backdrop_url": "https://image.tmdb.org/t/p/original/ignored-backdrop.jpg",
+                  "year": 2024,
+                  "quality": "FHD",
+                  "has_seasons": true,
+                  "episode_total": 9,
+                  "episode_current": 9,
+                  "latest_episode": "Tập 9"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val episodesStartedBeforeDetailFinished = AtomicInteger(0)
+        val detailBarrier = CompletableDeferred<Unit>()
+        val apiCalls = Collections.synchronizedList(ArrayList<String>())
+
+        val api = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { url, _, _ ->
+                apiCalls.add(url)
+                when {
+                    url.contains("/category/movie_type/phim-bo") -> NguonCApi.HttpResult(200, listJson)
+                    url.endsWith("/movies/9901/episodes") -> {
+                        episodesStartedBeforeDetailFinished.incrementAndGet()
+                        detailBarrier.complete(Unit)
+                        NguonCApi.HttpResult(
+                            200,
+                            """[{"id":1,"episode_label":"Tập 01","slug":"tap-1","order_index":1,"sources":[{"video_source_id":11,"language_name":"Vietsub","embed_url":"https://kp.streamhub.solutions/embed/1/11?ts=1999999999&sig=abc"}]}]""",
+                        )
+                    }
+                    url.endsWith("/movies/arcane-phan-2") -> {
+                        // Wait briefly for /episodes to start concurrently using the list id hint (9901)!
+                        detailBarrier.await()
+                        NguonCApi.HttpResult(
+                            200,
+                            """
+                            {
+                              "raw_movie_id": 9901,
+                              "slug": "arcane-phan-2",
+                              "title": "Arcane: Liên Minh Huyền Thoại (Phần 2)",
+                              "origin_name": "Arcane (Season 2)",
+                              "poster_url": "https://image.tmdb.org/t/p/original/arcane-poster.jpg",
+                              "year": 2024,
+                              "status": "completed",
+                              "has_seasons": true,
+                              "episode_total": 9,
+                              "movie_types": [{"name": "Phim bộ"}],
+                              "schedule": {
+                                "episodes": [{"season": 2, "episode": 1, "name": "Heavy Is the Crown", "air_date": "2024-11-09", "runtime": 41}]
+                              }
+                            }
+                            """.trimIndent(),
+                        )
+                    }
+                    else -> NguonCApi.HttpResult(404, "{}")
+                }
+            }
+        )
+
+        val tmdbUrls = Collections.synchronizedList(ArrayList<String>())
+        val enricher = KhoPhimEnricher(
+            httpFetcher = { url, _, _ ->
+                tmdbUrls.add(url)
+                when {
+                    url.contains("/search/tv") -> NguonCApi.HttpResult(
+                        200,
+                        """{"results":[{"id":94605,"name":"Arcane","original_name":"Arcane","poster_path":"/arcane-poster.jpg","first_air_date":"2021-11-06","vote_count":4500}]}""",
+                    )
+                    url.contains("/tv/94605?") -> NguonCApi.HttpResult(
+                        200,
+                        """{"id":94605,"name":"Arcane","overview":"Mô tả Arcane","vote_average":8.8,"vote_count":4500,"seasons":[{"season_number":2,"episode_count":9}]}""",
+                    )
+                    else -> NguonCApi.HttpResult(200, "{}")
+                }
+            }
+        )
+
+        val provider = KhoPhimProvider(api = api, enricher = enricher)
+        val home = provider.getMainPage(1, MainPageRequest("Phim bộ", "category/movie_type/phim-bo", false))
+        assertFalse(LocalHlsProxy.isRunning())
+        val card = home.items.first().list.single()
+        assertEquals("Arcane (Phần 2)", card.name)
+        val cardYear = (card as? AnimeSearchResponse)?.year
+            ?: (card as? MovieSearchResponse)?.year
+            ?: (card as? TvSeriesSearchResponse)?.year
+        assertNull(cardYear)
+        assertEquals("https://image.tmdb.org/t/p/w500/arcane-poster.jpg#lotus_badge=5", card.posterUrl)
+        assertEquals(mapOf("Referer" to "https://khophim.top/"), card.posterHeaders)
+
+        val detailResp = provider.load(card.url) as TvSeriesLoadResponse
+        assertEquals(1, episodesStartedBeforeDetailFinished.get())
+        // Verified: only 1 TMDB /search/tv query ("Arcane") fired instead of 3 parallel queries,
+        // AND /tv/94605/season/2 was skipped because schedule.episodes already had "Heavy Is the Crown"!
+        val searchCalls = tmdbUrls.filter { it.contains("/search/tv") }
+        assertEquals("Must search originName first in 1 request on confident match: $searchCalls", 1, searchCalls.size)
+        assertTrue("Must skip TMDB season fetch when schedule.episodes has real titles: $tmdbUrls", tmdbUrls.none { it.contains("/season/") })
+        assertEquals("Heavy Is the Crown", detailResp.episodes.single().name)
+
+        provider.close()
+    }
+
+    @Test
+    fun resolverSkipsFirstSegmentProbeOnCleanAndB2TiersWhileProbingCdnTier() = runBlocking {
+        val embedToken = "jwt_test_embed_token_abc"
+        val plainM3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:5.0,\nhttps://cdn.example.com/seg0.png\n#EXT-X-ENDLIST"
+        val keyBytes = MessageDigest.getInstance("SHA-256").digest(embedToken.toByteArray(StandardCharsets.UTF_8))
+        val rawBytes = plainM3u8.toByteArray(StandardCharsets.UTF_8)
+        val xored = ByteArray(rawBytes.size) { i -> (rawBytes[i].toInt() xor keyBytes[i % keyBytes.size].toInt()).toByte() }
+        val enc1Body = "ENC1:" + com.lagradost.cloudstream3.base64Encode(xored)
+
+        val probeCalls = Collections.synchronizedList(ArrayList<String>())
+
+        // Case 1: tier=clean available -> ZERO probeFirstBytes calls!
+        val cleanTransport = object : KhoPhimResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): KhoPhimResolver.TransportResponse {
+                return if (url.contains("/stream?")) {
+                    KhoPhimResolver.TransportResponse(200, enc1Body, url)
+                } else {
+                    KhoPhimResolver.TransportResponse(
+                        200,
+                        """<script>window.__EMBED_DATA__ = {"siteId":1,"videoSourceId":99,"embedToken":"$embedToken","availability":{"has_clean":true,"has_b2":true,"has_cdn":true}};</script>""",
+                        url,
+                    )
+                }
+            }
+
+            override suspend fun probeFirstBytes(
+                url: String,
+                headers: Map<String, String>,
+                maxBytes: Int,
+                timeoutSec: Long,
+            ): Pair<Int, ByteArray>? {
+                probeCalls.add(url)
+                return 200 to byteArrayOf(0x47, 0x40, 0x00, 0x10)
+            }
+        }
+
+        val cleanResolver = KhoPhimResolver(customHttpTransport = cleanTransport)
+        val cleanLinks = ArrayList<ExtractorLink>()
+        assertTrue(
+            cleanResolver.resolveSingleEmbedOrDirectUrl(
+                providerName = "KhoPhim",
+                serverLabel = "Vietsub",
+                embedUrl = "https://kp.streamhub.solutions/embed/1/99?ts=1999999999&sig=ok",
+                playUrl = null,
+                qualityHint = "FHD",
+                isCasting = false,
+                subtitleCallback = {},
+                callback = { cleanLinks.add(it) },
+            )
+        )
+        assertEquals("tier=clean must NOT trigger 16-byte first-segment probe", 0, probeCalls.size)
+        cleanResolver.close()
+
+        // Case 2: only tier=cdn + tier=m3u8 available, and tier=cdn returns corrupted JPEG (FF D8 FF) -> probed & rejected, falls back to tier=m3u8!
+        val cdnTransport = object : KhoPhimResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): KhoPhimResolver.TransportResponse {
+                return when {
+                    url.contains("tier=cdn") -> KhoPhimResolver.TransportResponse(200, enc1Body, url)
+                    url.contains("tier=m3u8") -> KhoPhimResolver.TransportResponse(
+                        200,
+                        "#EXTM3U\n#EXTINF:5.0,\nhttps://backup.example.com/seg0.ts\n#EXT-X-ENDLIST",
+                        url,
+                    )
+                    else -> KhoPhimResolver.TransportResponse(
+                        200,
+                        """<script>window.__EMBED_DATA__ = {"siteId":1,"videoSourceId":100,"embedToken":"$embedToken","availability":{"has_clean":false,"has_b2":false,"has_cdn":true,"has_m3u8":true}};</script>""",
+                        url,
+                    )
+                }
+            }
+
+            override suspend fun probeFirstBytes(
+                url: String,
+                headers: Map<String, String>,
+                maxBytes: Int,
+                timeoutSec: Long,
+            ): Pair<Int, ByteArray>? {
+                probeCalls.add(url)
+                // Simulate ibyteimg.com recompressing PNG -> JPEG (FF D8 FF E0)
+                return 200 to byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+            }
+        }
+
+        val cdnResolver = KhoPhimResolver(customHttpTransport = cdnTransport)
+        val fallbackLinks = ArrayList<ExtractorLink>()
+        assertTrue(
+            cdnResolver.resolveSingleEmbedOrDirectUrl(
+                providerName = "KhoPhim",
+                serverLabel = "Vietsub",
+                embedUrl = "https://kp.streamhub.solutions/embed/1/100?ts=1999999999&sig=ok",
+                playUrl = null,
+                qualityHint = "FHD",
+                isCasting = false,
+                subtitleCallback = {},
+                callback = { fallbackLinks.add(it) },
+            )
+        )
+        assertEquals("tier=cdn MUST run 16-byte segment probe", 1, probeCalls.size)
+        assertEquals(1, fallbackLinks.size)
+        cdnResolver.close()
+    }
+}

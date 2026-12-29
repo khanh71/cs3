@@ -57,14 +57,6 @@ class NguonCApi(
         val expiresAtMs: Long,
     )
 
-    internal data class FilmDetailHint(
-        val tmdbId: Int?,
-        val tmdbType: String?,
-        val tmdbSeason: Int?,
-        val imdbId: String?,
-        val likelyIsSeries: Boolean,
-    )
-
     private data class ParsedTmdbMedia(
         val media: TmdbMediaResponse,
         val topCast: List<RawCastEntry>,
@@ -85,14 +77,23 @@ class NguonCApi(
     }
 
     private val hintLock = Any()
-    private val filmHints = object : LinkedHashMap<String, FilmDetailHint>(128, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FilmDetailHint>?): Boolean {
+    // Compact primitive-Long hint table: packs tmdbId (bits 0..30), isSeries (bit 32),
+    // tmdbType (bits 33..34), and tmdbSeason (bits 40..55) into a single Long without wrapper objects.
+    private val tmdbHints = object : LinkedHashMap<String, Long>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
             return size > MAX_DETAIL_HINTS
+        }
+    }
+    // Raw IMDb hint fallback (populated only when tmdbId is absent; no regex run during list parsing)
+    private val rawImdbHints = object : LinkedHashMap<String, String>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > MAX_IMDB_FALLBACK_HINTS
         }
     }
 
     private val inFlightLock = Any()
     private val inFlightRequests = HashMap<String, Deferred<CacheEntry?>>()
+    private val inFlightListRequests = HashMap<String, Deferred<FilmListResponse?>>()
     private val inFlightExternalMeta = HashMap<String, Deferred<NguonCParser.ExternalMeta>>()
 
     @Volatile
@@ -126,30 +127,40 @@ class NguonCApi(
         }
     }
 
-    private fun parseCachedList(
-        entry: CacheEntry?,
-        catalogPath: String? = null,
-        recordHints: Boolean = true,
-    ): FilmListResponse? {
-        if (entry == null) return null
-        (entry.parsed as? FilmListResponse)?.let { return it }
-        synchronized(entry) {
-            (entry.parsed as? FilmListResponse)?.let { return it }
-            val raw = entry.body ?: return null
-            val collectedHints = if (recordHints) ArrayList<Pair<String, FilmDetailHint>>(24) else null
-            return NguonCParser.parseListResponse(raw, catalogPath, collectedHints)?.also {
-                entry.parsed = it
-                entry.body = null // Release raw JSON string once parsed to cut heap usage
-                if (!collectedHints.isNullOrEmpty()) recordPrecomputedHints(collectedHints)
+    fun recordPackedTmdbHint(
+        slugLower: String,
+        packedHint: Long,
+        rawImdbId: String? = null,
+    ) {
+        if (slugLower.isEmpty()) return
+        synchronized(hintLock) {
+            if (unpackTmdbId(packedHint) > 0) {
+                tmdbHints[slugLower] = packedHint
+            } else if (!rawImdbId.isNullOrEmpty()) {
+                tmdbHints[slugLower] = packedHint
+                rawImdbHints[slugLower] = rawImdbId
             }
         }
     }
 
-    internal fun recordPrecomputedHints(hints: List<Pair<String, FilmDetailHint>>) {
-        if (hints.isEmpty()) return
+    internal fun recordBatchHints(
+        slugs: List<String>,
+        packedHints: LongArray,
+        rawImdbIds: Array<String?>?,
+        count: Int,
+    ) {
+        if (count <= 0) return
         synchronized(hintLock) {
-            for ((slug, hint) in hints) {
-                filmHints[slug] = hint
+            for (i in 0 until count) {
+                val slug = slugs[i]
+                val packed = packedHints[i]
+                val imdb = rawImdbIds?.get(i)
+                if (unpackTmdbId(packed) > 0) {
+                    tmdbHints[slug] = packed
+                } else if (!imdb.isNullOrEmpty()) {
+                    tmdbHints[slug] = packed
+                    rawImdbHints[slug] = imdb
+                }
             }
         }
     }
@@ -157,19 +168,38 @@ class NguonCApi(
     /**
      * Speculatively warms TMDB media (and primary TV season `vi-VN`) in parallel with `getFilmDetail(url)`
      * whenever the user taps a card previously seen in `getMainPage` or `search`.
-     * Coalesces via `inFlightRequests`, guaranteeing zero duplicate requests and 100% identical final output.
+     * When [seriesOnly] is `true` (used by KKPhim & VSMOV where single movies already carry full metadata),
+     * skips prewarming unless the card was classified as a TV Series.
      */
     fun prewarmExternalMetaBySlug(
         slugOrUrl: String,
         sourceSiteUrl: String = siteUrl,
         sourceApiBaseUrl: String = apiBaseUrl,
+        seriesOnly: Boolean = false,
     ) {
         val slug = NguonCParser.extractSlug(slugOrUrl, sourceSiteUrl, sourceApiBaseUrl)
             ?.lowercase(Locale.ROOT)
             ?.takeIf { it.isNotEmpty() } ?: return
-        val hint = synchronized(hintLock) { filmHints[slug] } ?: return
 
-        val cacheKey = "$slug|${hint.likelyIsSeries}|${hint.tmdbId ?: 0}|${hint.imdbId.orEmpty()}"
+        var packedHint = 0L
+        var rawImdb: String? = null
+        synchronized(hintLock) {
+            val found = tmdbHints[slug] ?: return
+            packedHint = found
+            if (unpackTmdbId(found) <= 0) {
+                rawImdb = rawImdbHints[slug]
+            }
+        }
+
+        val likelyIsSeries = unpackIsSeries(packedHint)
+        if (seriesOnly && !likelyIsSeries) return
+
+        val tmdbId = unpackTmdbId(packedHint)
+        val tmdbType = unpackTmdbType(packedHint)
+        val tmdbSeason = unpackTmdbSeason(packedHint)
+        val validImdb = rawImdb?.trim()?.takeIf { NguonCParser.isValidImdbIdFast(it) }
+
+        val cacheKey = "$slug|$likelyIsSeries|$tmdbId|${validImdb.orEmpty()}"
         val now = System.currentTimeMillis()
         synchronized(externalMetaCacheLock) {
             val hit = externalMetaCache[cacheKey]
@@ -177,20 +207,19 @@ class NguonCApi(
         }
 
         val scope = ensureIoScope()
-        val tmdbId = hint.tmdbId
-        if (tmdbId != null && tmdbId > 0) {
-            val preferredType = if (hint.likelyIsSeries) "tv" else "movie"
+        if (tmdbId > 0) {
+            val preferredType = if (likelyIsSeries) "tv" else "movie"
             scope.launch {
                 runCatching { fetchTmdbMediaBundle(preferredType, tmdbId, "vi-VN") }
             }
-            if (hint.likelyIsSeries && (hint.tmdbType == null || hint.tmdbType == "tv")) {
-                val seasonGuess = hint.tmdbSeason ?: inferSeasonFromSlug(slug)
+            if (likelyIsSeries && (tmdbType == null || tmdbType == "tv")) {
+                val seasonGuess = if (tmdbSeason > 0) tmdbSeason else inferSeasonFromSlug(slug)
                 scope.launch {
                     runCatching { fetchTmdbSeason(tmdbId, seasonGuess, "vi-VN") }
                 }
             }
-        } else if (hint.imdbId != null) {
-            val findUrl = "$TMDB_API_BASE_URL/find/${hint.imdbId}?api_key=$TMDB_API_KEY&external_source=imdb_id&language=vi-VN"
+        } else if (validImdb != null) {
+            val findUrl = "$TMDB_API_BASE_URL/find/$validImdb?api_key=$TMDB_API_KEY&external_source=imdb_id&language=vi-VN"
             scope.launch {
                 runCatching {
                     getParsedExternalCached(findUrl, EXTERNAL_META_CACHE_TTL_MS) { raw ->
@@ -235,7 +264,7 @@ class NguonCApi(
      */
     suspend fun getLatestFilms(page: Int = 1): FilmListResponse? {
         val safePage = page.coerceAtLeast(1)
-        return getListResponseCached("$apiBaseUrl/films/phim-moi-cap-nhat?page=$safePage", LIST_CACHE_TTL_MS)
+        return fetchListCoalesced("$apiBaseUrl/films/phim-moi-cap-nhat?page=$safePage", includeOriginName = false)
     }
 
     /**
@@ -246,7 +275,7 @@ class NguonCApi(
         val cleanSlug = slug.trim('/')
         if (cleanSlug.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
-        return getListResponseCached("$apiBaseUrl/films/danh-sach/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS, "films/danh-sach/$cleanSlug")
+        return fetchListCoalesced("$apiBaseUrl/films/danh-sach/$cleanSlug?page=$safePage", catalogPath = "films/danh-sach/$cleanSlug", includeOriginName = false)
     }
 
     /**
@@ -256,7 +285,7 @@ class NguonCApi(
         val cleanSlug = slug.trim('/')
         if (cleanSlug.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
-        return getListResponseCached("$apiBaseUrl/films/the-loai/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
+        return fetchListCoalesced("$apiBaseUrl/films/the-loai/$cleanSlug?page=$safePage", includeOriginName = false)
     }
 
     /**
@@ -266,7 +295,7 @@ class NguonCApi(
         val cleanSlug = slug.trim('/')
         if (cleanSlug.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
-        return getListResponseCached("$apiBaseUrl/films/quoc-gia/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
+        return fetchListCoalesced("$apiBaseUrl/films/quoc-gia/$cleanSlug?page=$safePage", includeOriginName = false)
     }
 
     /**
@@ -276,7 +305,7 @@ class NguonCApi(
     suspend fun getFilmsByYear(year: Int, page: Int = 1): FilmListResponse? {
         if (year < 1900 || year > 2100) return null
         val safePage = page.coerceAtLeast(1)
-        return getListResponseCached("$apiBaseUrl/films/nam-phat-hanh/$year?page=$safePage", LIST_CACHE_TTL_MS)
+        return fetchListCoalesced("$apiBaseUrl/films/nam-phat-hanh/$year?page=$safePage", includeOriginName = false)
     }
 
     /**
@@ -287,7 +316,7 @@ class NguonCApi(
         val cleanSlug = slug.trim('/')
         if (cleanSlug.isBlank()) return null
         val safePage = page.coerceAtLeast(1)
-        return getListResponseCached("$apiBaseUrl/films/ngon-ngu/$cleanSlug?page=$safePage", LIST_CACHE_TTL_MS)
+        return fetchListCoalesced("$apiBaseUrl/films/ngon-ngu/$cleanSlug?page=$safePage", includeOriginName = false)
     }
 
     /**
@@ -304,11 +333,15 @@ class NguonCApi(
         val safePage = page.coerceAtLeast(1)
         val separator = if (cleanPath.contains('?')) '&' else '?'
         val url = "$apiBaseUrl/$cleanPath${separator}page=$safePage"
-        val ttl = if (safePage == 1) HOME_LIST_CACHE_TTL_MS else LIST_CACHE_TTL_MS
-        return getListResponseCached(url, ttl, cleanPath, recordHints)
+        return fetchListCoalesced(
+            url = url,
+            catalogPath = cleanPath,
+            recordHints = recordHints,
+            includeOriginName = false,
+        )
     }
 
-    /** Fire-and-forget warm-up of the next catalog page; shares the in-flight/TTL cache, so no duplicate request. */
+    /** Fire-and-forget warm-up of the next catalog page; shares in-flight coalescing. */
     fun prefetchCatalogPage(endpointPath: String, page: Int) {
         ensureIoScope().launch { runCatching { getFilmsByEndpointPath(endpointPath, page) } }
     }
@@ -330,7 +363,12 @@ class NguonCApi(
         val safePage = page.coerceAtLeast(1)
         val encodedKeyword = URLEncoder.encode(normalized, "UTF-8")
         val url = "$apiBaseUrl/films/search?keyword=$encodedKeyword&page=$safePage"
-        return getListResponseCached(url, SEARCH_CACHE_TTL_MS, catalogPath = null, recordHints = recordHints)
+        return fetchListCoalesced(
+            url = url,
+            catalogPath = null,
+            recordHints = recordHints,
+            includeOriginName = true,
+        )
     }
 
     /**
@@ -378,7 +416,8 @@ class NguonCApi(
             externalMetaCache.clear()
         }
         synchronized(hintLock) {
-            filmHints.clear()
+            tmdbHints.clear()
+            rawImdbHints.clear()
         }
     }
 
@@ -404,7 +443,10 @@ class NguonCApi(
                 level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                 synchronized(cacheLock) { metadataCache.clear() }
                 synchronized(externalMetaCacheLock) { externalMetaCache.clear() }
-                synchronized(hintLock) { filmHints.clear() }
+                synchronized(hintLock) {
+                    tmdbHints.clear()
+                    rawImdbHints.clear()
+                }
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
                 level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
@@ -426,6 +468,7 @@ class NguonCApi(
         FastHttpClient.unregisterTrimmable(this)
         synchronized(inFlightLock) {
             inFlightRequests.clear()
+            inFlightListRequests.clear()
             inFlightExternalMeta.clear()
             ioScope.cancel()
         }
@@ -446,13 +489,26 @@ class NguonCApi(
     ): NguonCParser.ExternalMeta {
         val slugKey = detail.slug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         val effectiveRefs = externalRefs ?: slugKey?.let { key ->
-            synchronized(hintLock) { filmHints[key] }?.let { hint ->
+            var packed = 0L
+            var found = false
+            var rawImdb: String? = null
+            synchronized(hintLock) {
+                val p = tmdbHints[key]
+                if (p != null) {
+                    packed = p
+                    found = true
+                    if (unpackTmdbId(p) <= 0) rawImdb = rawImdbHints[key]
+                }
+            }
+            if (found) {
                 NguonCParser.SourceExternalRefs(
-                    tmdbId = hint.tmdbId,
-                    tmdbType = hint.tmdbType,
-                    tmdbSeason = hint.tmdbSeason,
-                    imdbId = hint.imdbId,
+                    tmdbId = unpackTmdbId(packed).takeIf { it > 0 },
+                    tmdbType = unpackTmdbType(packed),
+                    tmdbSeason = unpackTmdbSeason(packed).takeIf { it > 0 },
+                    imdbId = rawImdb?.trim()?.takeIf { NguonCParser.isValidImdbIdFast(it) },
                 )
+            } else {
+                null
             }
         }
         val cacheKey = if (slugKey != null) {
@@ -1331,94 +1387,77 @@ class NguonCApi(
         }
     }
 
-    private suspend fun getListResponseCached(
+    /**
+     * Fetches and stream-parses a list/search endpoint with in-flight deduplication ONLY
+     * (does not duplicate list storage in [metadataCache], as [PreparedCatalogPageCache] already
+     * memoizes final mapped `List<SearchResponse>` + `hasNext`).
+     */
+    private suspend fun fetchListCoalesced(
         url: String,
-        ttlMs: Long,
         catalogPath: String? = null,
         recordHints: Boolean = true,
+        includeOriginName: Boolean = false,
     ): FilmListResponse? {
-        if (httpFetcher != null) {
-            val entry = getJsonEntryCached(url, ttlMs)
-            return parseCachedList(entry, catalogPath, recordHints)
-        }
-
-        val now = System.currentTimeMillis()
-        synchronized(cacheLock) {
-            val hit = metadataCache[url]
-            if (hit != null) {
-                if (now < hit.expiresAtMs) {
-                    return parseCachedList(hit, catalogPath, recordHints)
-                } else {
-                    metadataCache.remove(url)
-                }
-            }
-        }
-
-        var immediateHit: CacheEntry? = null
-        val deferred: Deferred<CacheEntry?>? = synchronized(inFlightLock) {
-            val recheckNow = System.currentTimeMillis()
-            synchronized(cacheLock) {
-                val hit = metadataCache[url]
-                if (hit != null && recheckNow < hit.expiresAtMs) {
-                    immediateHit = hit
-                    return@synchronized null
-                }
-            }
-            inFlightRequests[url] ?: run {
-                lateinit var created: Deferred<CacheEntry?>
+        val deferred: Deferred<FilmListResponse?> = synchronized(inFlightLock) {
+            inFlightListRequests[url] ?: run {
+                lateinit var created: Deferred<FilmListResponse?>
                 created = ensureIoScope().async {
                     try {
-                        val collectedHints = if (recordHints) ArrayList<Pair<String, FilmDetailHint>>(24) else null
-                        val parsed = fetchListStreamWithSingleRetry(url, catalogPath, collectedHints)
-                        if (parsed != null) {
-                            if (!collectedHints.isNullOrEmpty()) {
-                                recordPrecomputedHints(collectedHints)
-                            }
-                            val entry = CacheEntry(
-                                body = null,
-                                expiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(0L),
-                                parsed = parsed,
+                        val hintSink = if (recordHints) this@NguonCApi else null
+                        if (httpFetcher != null) {
+                            val raw = fetchWithSingleRetry(url, REQUEST_TIMEOUT_SECONDS, MAX_ATTEMPTS)
+                            NguonCParser.parseListResponse(
+                                json = raw,
+                                catalogPath = catalogPath,
+                                hintSink = hintSink,
+                                includeOriginName = includeOriginName,
                             )
-                            if (ttlMs > 0L) {
-                                synchronized(cacheLock) {
-                                    metadataCache[url] = entry
-                                }
-                            }
-                            entry
                         } else {
-                            null
+                            fetchListStreamWithSingleRetry(
+                                url = url,
+                                catalogPath = catalogPath,
+                                hintSink = hintSink,
+                                includeOriginName = includeOriginName,
+                            )
                         }
                     } finally {
                         synchronized(inFlightLock) {
-                            inFlightRequests.remove(url, created)
+                            if (inFlightListRequests[url] === created) {
+                                inFlightListRequests.remove(url)
+                            }
                         }
                     }
                 }
-                inFlightRequests[url] = created
+                inFlightListRequests[url] = created
                 created
             }
         }
-
-        val finalEntry = immediateHit ?: deferred?.await()
-        return parseCachedList(finalEntry, catalogPath, recordHints)
+        return deferred.await()
     }
 
     private suspend fun fetchListStreamWithSingleRetry(
         url: String,
         catalogPath: String? = null,
-        hintsOut: MutableList<Pair<String, FilmDetailHint>>? = null,
+        hintSink: NguonCApi? = null,
+        includeOriginName: Boolean = false,
     ): FilmListResponse? {
         var attempt = 0
         while (attempt < MAX_ATTEMPTS) {
             attempt++
-            hintsOut?.clear()
             when (
                 val outcome = FastHttpClient.executeStreamingGet(
                     url = url,
                     headers = nguonCOkHeaders,
                     timeoutSec = REQUEST_TIMEOUT_SECONDS,
                     allowDiskCache = false,
-                    streamParser = { stream -> NguonCParser.parseListStream(stream, catalogPath, hintsOut) },
+                    streamParser = { stream ->
+                        NguonCParser.parseListStream(
+                            inputStream = stream,
+                            catalogPath = catalogPath,
+                            hintSink = hintSink,
+                            includeOriginName = includeOriginName,
+                        )
+                    },
                 )
             ) {
                 is FastHttpClient.StreamOutcome.Success -> return outcome.data
@@ -1570,13 +1609,45 @@ class NguonCApi(
         private const val RETRY_DELAY_MS = 450L
         private const val MAX_CACHE_ENTRIES = 64
         private const val MAX_EXTERNAL_META_CACHE_ENTRIES = 48
-        private const val MAX_DETAIL_HINTS = 192
-        private const val HOME_LIST_CACHE_TTL_MS = 3 * 60 * 1000L
-        private const val LIST_CACHE_TTL_MS = 2 * 60 * 1000L
-        private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
+        private const val MAX_DETAIL_HINTS = 256
+        private const val MAX_IMDB_FALLBACK_HINTS = 64
         private const val DETAIL_CACHE_TTL_MS = 5 * 60 * 1000L
         private const val EXTERNAL_META_CACHE_TTL_MS = 30 * 60 * 1000L
         private const val MAX_CAST_MEMBERS = 24
+
+        private const val HINT_TMDB_ID_MASK = 0x7FFF_FFFFL
+        private const val HINT_FLAG_IS_SERIES = 1L shl 32
+        private const val HINT_FLAG_TYPE_TV = 1L shl 33
+        private const val HINT_FLAG_TYPE_MOVIE = 1L shl 34
+        private const val HINT_SEASON_SHIFT = 40
+        private const val HINT_SEASON_MASK = 0xFFFFL
+
+        fun packTmdbHint(
+            tmdbId: Int,
+            likelyIsSeries: Boolean,
+            tmdbType: String? = null,
+            tmdbSeason: Int = 0,
+        ): Long {
+            var packed = (tmdbId.coerceAtLeast(0).toLong()) and HINT_TMDB_ID_MASK
+            if (likelyIsSeries) packed = packed or HINT_FLAG_IS_SERIES
+            when {
+                tmdbType.equals("tv", ignoreCase = true) -> packed = packed or HINT_FLAG_TYPE_TV
+                tmdbType.equals("movie", ignoreCase = true) -> packed = packed or HINT_FLAG_TYPE_MOVIE
+            }
+            if (tmdbSeason > 0) {
+                packed = packed or ((tmdbSeason.coerceAtMost(0xFFFF).toLong()) shl HINT_SEASON_SHIFT)
+            }
+            return packed
+        }
+
+        internal fun unpackTmdbId(packed: Long): Int = (packed and HINT_TMDB_ID_MASK).toInt()
+        internal fun unpackIsSeries(packed: Long): Boolean = (packed and HINT_FLAG_IS_SERIES) != 0L
+        internal fun unpackTmdbSeason(packed: Long): Int = ((packed ushr HINT_SEASON_SHIFT) and HINT_SEASON_MASK).toInt()
+        internal fun unpackTmdbType(packed: Long): String? = when {
+            (packed and HINT_FLAG_TYPE_TV) != 0L -> "tv"
+            (packed and HINT_FLAG_TYPE_MOVIE) != 0L -> "movie"
+            else -> null
+        }
 
         // Same built-in public TMDB v3 client key bundled by Cloudstream's TmdbProvider
         private const val TMDB_API_KEY = "e6333b32409e02a4a6eba6fb7ff866bb"

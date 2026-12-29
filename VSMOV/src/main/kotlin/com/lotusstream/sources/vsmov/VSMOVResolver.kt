@@ -2,7 +2,6 @@ package com.lotusstream.sources.vsmov
 
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorApi
@@ -12,6 +11,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.httpsify
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lotusstream.FastHttpClient
 import com.lotusstream.FilmServerSource
 import com.lotusstream.NguonCApi
 import com.lotusstream.NguonCParser
@@ -559,8 +559,13 @@ class VSMOVStreamResolver(
         timeoutSec: Long,
     ): TransportResponse {
         customHttpTransport?.let { return it.get(url, headers, timeoutSec) }
-        val resp = app.get(url = url, headers = headers, cacheTime = 0, timeout = timeoutSec)
-        return TransportResponse(code = resp.code, body = resp.text, finalUrl = resp.url)
+        val resp = FastHttpClient.executeHttpGet(
+            url = url,
+            headers = FastHttpClient.buildHeaders(headers),
+            timeoutSec = timeoutSec,
+            allowDiskCache = false,
+        )
+        return TransportResponse(code = resp.code, body = resp.body, finalUrl = resp.finalUrl)
     }
 
     internal data class ParsedEmbedPage(
