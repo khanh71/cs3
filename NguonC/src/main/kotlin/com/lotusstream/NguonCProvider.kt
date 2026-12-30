@@ -293,20 +293,23 @@ class NguonCProvider(
                 )
                 if (ok && emittedAny.get()) {
                     if (!isCasting && idx + 1 < orderedSources.size) {
-                        val emittedKinds = HashSet<NguonCParser.AudioServerKind>(4)
-                        emittedKinds.add(NguonCParser.classifyServerKind(source.serverName))
+                        val primaryKind = NguonCParser.classifyServerKind(source.serverName)
+                        val secondaryGroups = LinkedHashMap<NguonCParser.AudioServerKind, ArrayList<FilmServerSource>>(4)
                         for (nextIdx in (idx + 1) until orderedSources.size) {
                             val altSource = orderedSources[nextIdx]
                             val altKind = NguonCParser.classifyServerKind(altSource.serverName)
-                            if (altKind != NguonCParser.AudioServerKind.TRAILER && emittedKinds.add(altKind)) {
-                                resolver.emitLazyStreamCSourceIfEligible(
-                                    providerName = name,
-                                    movieSlug = payload.movieSlug,
-                                    qualityHint = payload.quality,
-                                    source = altSource,
-                                    callback = immediateLinkCallback,
-                                )
+                            if (altKind != primaryKind && altKind != NguonCParser.AudioServerKind.TRAILER) {
+                                secondaryGroups.getOrPut(altKind) { ArrayList(2) }.add(altSource)
                             }
+                        }
+                        for ((_, candidates) in secondaryGroups) {
+                            resolver.emitLazyAudioSourcesIfEligible(
+                                providerName = name,
+                                movieSlug = payload.movieSlug,
+                                qualityHint = payload.quality,
+                                sources = candidates,
+                                callback = immediateLinkCallback,
+                            )
                         }
                     }
                     return true

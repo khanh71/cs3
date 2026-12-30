@@ -25,6 +25,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -251,7 +253,7 @@ class NguonCResolver(
     }
 
     /**
-     * Emits a zero-HTTP lazy loopback HLS link for a secondary distinct-language StreamC embed
+     * Emits a zero-HTTP lazy loopback HLS link for a secondary distinct-language StreamC/HLS source
      * on multi-audio single movies (`!isCasting`), deferring StreamC bootstrap + AES-GCM playlist
      * decryption until the user explicitly selects that audio track in ExoPlayer.
      */
@@ -261,21 +263,75 @@ class NguonCResolver(
         qualityHint: String?,
         source: FilmServerSource,
         callback: (ExtractorLink) -> Unit,
-    ): Boolean {
-        if (!source.m3u8.isNullOrBlank()) return false
-        val embedUrl = normalizeCandidateUrl(source.embed) ?: return false
-        if (!isStreamCEmbed(embedUrl)) return false
+    ): Boolean = emitLazyAudioSourcesIfEligible(
+        providerName = providerName,
+        movieSlug = movieSlug,
+        qualityHint = qualityHint,
+        sources = listOf(source),
+        callback = callback,
+    )
 
+    /**
+     * Emits a single zero-HTTP lazy loopback link representing a secondary audio language group
+     * (`Lồng Tiếng` / `Thuyết Minh` / `Phụ Đề`), preserving backup servers of that same language
+     * for automatic on-demand failover if the user selects that audio track in the player.
+     */
+    suspend fun emitLazyAudioSourcesIfEligible(
+        providerName: String,
+        movieSlug: String,
+        qualityHint: String?,
+        sources: List<FilmServerSource>,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val playableCandidates = sources.filter(::hasLazyPlayableCandidate)
+        if (playableCandidates.isEmpty()) return false
+
+        val primaryCandidate = playableCandidates.first()
         val qualityValue = NguonCParser.parseQualityPixelValue(qualityHint)
-        val linkLabel = "$providerName - ${NguonCParser.normalizeServerDisplayName(source.serverName)}"
+        val linkLabel = "$providerName - ${NguonCParser.normalizeServerDisplayName(primaryCandidate.serverName)}"
+
+        // Zero-HTTP direct progressive video (.mp4 / .mkv) fast path when no HLS proxy is needed
+        if (playableCandidates.size == 1) {
+            val directM3u8 = normalizeCandidateUrl(primaryCandidate.m3u8)?.takeIf { !isEmbedHtmlUrl(it) }
+            val embedUrl = normalizeCandidateUrl(primaryCandidate.embed)
+            val singleDirectVideo = when {
+                directM3u8 != null && inferDirectType(directM3u8) == ExtractorLinkType.VIDEO -> directM3u8 to (extractOrigin(directM3u8) ?: siteUrl)
+                directM3u8 == null && embedUrl != null && isDirectMediaFileUrl(embedUrl) && inferDirectType(embedUrl) == ExtractorLinkType.VIDEO -> embedUrl to siteUrl
+                else -> null
+            }
+            if (singleDirectVideo != null) {
+                val (videoUrl, refBase) = singleDirectVideo
+                val mediaOrigin = extractOrigin(videoUrl) ?: siteUrl
+                callback.invoke(
+                    newExtractorLink(
+                        source = linkLabel,
+                        name = linkLabel,
+                        url = videoUrl,
+                        type = ExtractorLinkType.VIDEO,
+                    ) {
+                        this.referer = "$refBase/"
+                        this.quality = qualityValue
+                        this.headers = mapOf(
+                            "User-Agent" to NguonCApi.USER_AGENT,
+                            "Origin" to mediaOrigin,
+                        )
+                    }
+                )
+                return true
+            }
+        }
+
         val movieReferrer = if (movieSlug.isNotBlank()) "$siteUrl/phim/$movieSlug" else "$siteUrl/"
-        val lazyUrl = LocalHlsProxy.registerLazyDelegate(
-            dedupKey = "$embedUrl|$movieSlug",
+        val dedupSignature = playableCandidates.joinToString("||") { cand ->
+            "${cand.m3u8?.trim().orEmpty()}|${cand.embed?.trim().orEmpty()}"
+        }
+        val lazyUrl = LocalHlsProxy.registerLazyDelegateResolved(
+            dedupKey = "$movieSlug|$dedupSignature",
             referer = movieReferrer,
             userAgent = NguonCApi.USER_AGENT,
         ) {
-            kotlinx.coroutines.runBlocking {
-                resolveStreamCEmbed(embedUrl, movieSlug, isCasting = false)?.url
+            runBlocking {
+                resolveLazyAudioGroupForProxy(playableCandidates, movieSlug)
             }
         }
         callback.invoke(
@@ -291,6 +347,126 @@ class NguonCResolver(
             }
         )
         return true
+    }
+
+    private fun hasLazyPlayableCandidate(source: FilmServerSource): Boolean {
+        val directM3u8 = normalizeCandidateUrl(source.m3u8)?.takeIf { !isEmbedHtmlUrl(it) }
+        if (directM3u8 != null) return true
+        return normalizeCandidateUrl(source.embed) != null
+    }
+
+    private suspend fun resolveLazyAudioGroupForProxy(
+        candidates: List<FilmServerSource>,
+        movieSlug: String,
+    ): LocalHlsProxy.LazyDelegateResolution? {
+        val multiCandidate = candidates.size > 1
+        for (candidate in candidates) {
+            val resolved = if (multiCandidate) {
+                withTimeoutOrNull(LAZY_FAILOVER_CANDIDATE_TIMEOUT_MS) {
+                    resolveSingleCandidateForLazyProxy(candidate, movieSlug)
+                }
+            } else {
+                resolveSingleCandidateForLazyProxy(candidate, movieSlug)
+            }
+            if (resolved != null) return resolved
+        }
+        return null
+    }
+
+    private suspend fun resolveSingleCandidateForLazyProxy(
+        source: FilmServerSource,
+        movieSlug: String,
+    ): LocalHlsProxy.LazyDelegateResolution? {
+        val movieReferrer = if (movieSlug.isNotBlank()) "$siteUrl/phim/$movieSlug" else "$siteUrl/"
+
+        // 1. Direct m3u8 URL if provided by API
+        val directM3u8 = normalizeCandidateUrl(source.m3u8)?.takeIf { !isEmbedHtmlUrl(it) }
+        if (directM3u8 != null && inferDirectType(directM3u8) == ExtractorLinkType.M3U8) {
+            val origin = extractOrigin(directM3u8) ?: siteUrl
+            verifyOrDecryptPlaylistUrl(
+                playlistUrl = directM3u8,
+                origin = origin,
+                embedUrl = movieReferrer,
+                videoHash = "",
+                subtitles = emptyList(),
+                isCasting = false,
+            )?.let { resolved ->
+                return toLazyDelegateResolution(resolved)
+            }
+        }
+
+        val embedUrl = normalizeCandidateUrl(source.embed) ?: return null
+        if (directM3u8 != null && embedUrl.equals(directM3u8, ignoreCase = true)) {
+            return null
+        }
+
+        // 2. Direct .m3u8 inside embed field
+        if (isDirectMediaFileUrl(embedUrl) && inferDirectType(embedUrl) == ExtractorLinkType.M3U8) {
+            val origin = extractOrigin(embedUrl) ?: siteUrl
+            verifyOrDecryptPlaylistUrl(
+                playlistUrl = embedUrl,
+                origin = origin,
+                embedUrl = "$siteUrl/",
+                videoHash = "",
+                subtitles = emptyList(),
+                isCasting = false,
+            )?.let { resolved ->
+                return toLazyDelegateResolution(resolved)
+            }
+        }
+
+        // 3. StreamC host (`*.streamc.xyz` or `/embed.php?hash=...`)
+        if (isStreamCEmbed(embedUrl)) {
+            val resolved = resolveStreamCEmbed(embedUrl, movieSlug, isCasting = false) ?: return null
+            return toLazyDelegateResolution(resolved)
+        }
+
+        // 4. Third-party embed host fallback (built-in HLS extractor, then generic StreamC/HTML fallback)
+        if (customHttpTransport == null) {
+            var builtInM3u8: ExtractorLink? = null
+            val extracted = try {
+                loadExtractor(
+                    embedUrl,
+                    "$siteUrl/",
+                    {},
+                    { link ->
+                        if (builtInM3u8 == null && link.url.isNotBlank() && link.type == ExtractorLinkType.M3U8) {
+                            builtInM3u8 = link
+                        }
+                    },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                logError(e)
+                false
+            }
+            val matched = builtInM3u8
+            if (extracted && matched != null) {
+                val ua = matched.headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                    ?: NguonCApi.USER_AGENT
+                return LocalHlsProxy.LazyDelegateResolution(
+                    url = matched.url,
+                    referer = matched.referer.ifBlank { "$siteUrl/" },
+                    userAgent = ua,
+                    extraPlaylistHeaders = matched.headers,
+                )
+            }
+        }
+
+        val fallbackResolved = resolveStreamCEmbed(embedUrl, movieSlug, isCasting = false) ?: return null
+        return toLazyDelegateResolution(fallbackResolved)
+    }
+
+    private fun toLazyDelegateResolution(resolved: ResolvedStream): LocalHlsProxy.LazyDelegateResolution {
+        val ua = resolved.headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            ?: NguonCApi.USER_AGENT
+        return LocalHlsProxy.LazyDelegateResolution(
+            url = resolved.url,
+            referer = resolved.referer,
+            userAgent = ua,
+            extraPlaylistHeaders = resolved.headers,
+        )
     }
 
     private suspend fun emitResolvedStream(
@@ -792,6 +968,7 @@ class NguonCResolver(
 
     companion object {
         private const val RESOLVE_TIMEOUT_SECONDS = 15L
+        private const val LAZY_FAILOVER_CANDIDATE_TIMEOUT_MS = 9_000L
         private const val IOS_SAFARI_USER_AGENT =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

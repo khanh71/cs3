@@ -22,6 +22,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -36,6 +37,7 @@ class NguonCOptimizationTest {
 
     @After
     fun tearDown() {
+        LocalHlsProxy.customClientOverride = null
         LocalHlsProxy.stop()
     }
 
@@ -821,10 +823,49 @@ class NguonCOptimizationTest {
         assertTrue(primaryM3u8.startsWith("#EXTM3U"))
         assertTrue(primaryM3u8.contains("/seg/"))
 
-        // Opening lazy secondary link materializes StreamC R25 Vietsub on demand!
-        val lazyVietsubM3u8 = okClient.newCall(okhttp3.Request.Builder().url(localLinks[1].url).build()).execute().use { it.body.string() }
+        // Opening lazy secondary link materializes StreamC R25 Vietsub on demand AND rebinds /seg/<id>/0.ts so segments stream HTTP 200!
+        val fakeTsPayload = ByteArray(188) { idx -> if (idx == 0) 0x47.toByte() else (idx and 0xFF).toByte() }
+        LocalHlsProxy.customClientOverride = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val reqUrl = req.url.toString()
+                requestedLog.add("PROXY_GET:$reqUrl")
+                if (reqUrl.endsWith("/seg_0001.png")) {
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "image/png")
+                        .body(fakeTsPayload.toResponseBody(null))
+                        .build()
+                } else {
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                }
+            }
+            .build()
+
+        val lazyVietsubId = java.net.URI(localLinks[1].url).query.substringAfter("id=")
+        val lazyVietsubM3u8 = okClient.newCall(okhttp3.Request.Builder().url(localLinks[1].url).build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            resp.body.string()
+        }
         assertTrue(lazyVietsubM3u8.startsWith("#EXTM3U"))
         assertTrue(requestedLog.any { it.contains("sv=vs") })
+        val segUrl = lazyVietsubM3u8.lineSequence().firstOrNull { it.contains("/seg/") }
+        assertNotNull("Rewritten lazy Vietsub M3U8 must contain a /seg/ URL: $lazyVietsubM3u8", segUrl)
+        assertTrue("Lazy segment URL must be rebound to lazy playlist ID ($lazyVietsubId), got: $segUrl", segUrl!!.contains("/seg/$lazyVietsubId/"))
+        okClient.newCall(okhttp3.Request.Builder().url(segUrl).build()).execute().use { segResp ->
+            assertEquals("Lazy secondary audio segment must return HTTP 200 (not 404)", 200, segResp.code)
+            assertEquals("video/mp2t", segResp.header("Content-Type"))
+            assertTrue(fakeTsPayload.contentEquals(segResp.body.bytes()))
+        }
 
         // 2. Casting mode (isCasting = true): uses iOS Safari + "hls", emits strictly 1 direct HTTPS link with s02d headers
         val castLinks = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
@@ -935,5 +976,197 @@ class NguonCOptimizationTest {
         assertFalse(PosterBadgeOverlay.isOlderLegacyLotusMarker("lotus_poster_badge_v4_interceptor:khophim"))
 
         prov.close()
+    }
+
+    @Test
+    fun multiAudioSingleMovieSwitchesAcrossAllAudioTracksWithZeroPreloadEncryptedSubPlaylistAndBackupFailover() = runBlocking {
+        LocalHlsProxy.stop()
+        val hashLt = "11112222333344445555666677778888"
+        val hashTm2 = "9999aaaabbbbccccddddeeeeffff0000"
+        val hashVs = "fedcba9876543210fedcba9876543210"
+
+        fun encryptStreamCM3u8(plainM3u8: String, vHash: String): String {
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+            mac.init(javax.crypto.spec.SecretKeySpec("stream-derive-v1".toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            val aesKey = mac.doFinal(vHash.toByteArray(Charsets.UTF_8))
+            val iv = ByteArray(12) { (it + 3).toByte() }
+            val ivHex = iv.joinToString("") { "%02x".format(it) }
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(aesKey, "AES"), javax.crypto.spec.GCMParameterSpec(128, iv))
+            val ctBytes = cipher.doFinal(plainM3u8.toByteArray(Charsets.UTF_8))
+            return "#ENC-AESGCM;iv=$ivHex\n" + java.util.Base64.getEncoder().encodeToString(ctBytes)
+        }
+
+        val ltMediaM3u8 = "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.streamc.xyz/lt_seg0.png\n#EXT-X-ENDLIST"
+        val tm2MediaM3u8 = "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.streamc.xyz/tm2_seg0.png\n#EXT-X-ENDLIST"
+        val vsMasterM3u8 = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080\nhttps://embed15.streamc.xyz/vs_1080p_enc.m3u8"
+        val vsVariantPlainM3u8 = "#EXTM3U\n#EXTINF:5.0,\nhttps://cdn.streamc.xyz/vs_seg0.png\n#EXT-X-ENDLIST"
+        val vsVariantEncM3u8 = encryptStreamCM3u8(vsVariantPlainM3u8, hashVs)
+
+        val ltEnc = encryptStreamCM3u8(ltMediaM3u8, hashLt)
+        val tm2Enc = encryptStreamCM3u8(tm2MediaM3u8, hashTm2)
+        val vsMasterEnc = encryptStreamCM3u8(vsMasterM3u8, hashVs)
+
+        val resolverHits = Collections.synchronizedList(ArrayList<String>())
+        val transport = object : NguonCResolver.HttpTransport {
+            override suspend fun postJson(
+                url: String,
+                jsonBody: String,
+                headers: Map<String, String>,
+                timeoutSec: Long,
+            ): NguonCResolver.TransportResponse {
+                resolverHits.add("POST:$url")
+                return when {
+                    url.contains("sv=lt") -> NguonCResolver.TransportResponse(
+                        200,
+                        """{"video":"$hashLt","playlistFormat":"aesgcm-v2","preissued":{"playlist":"https://embed15.streamc.xyz/lt_enc.txt","s02d":{"id":"s_lt","proof":"p_lt","ticket":"t_lt"}}}""",
+                        url,
+                    )
+                    url.contains("sv=tm_dead") -> NguonCResolver.TransportResponse(404, "", url)
+                    url.contains("sv=tm_ok") -> NguonCResolver.TransportResponse(
+                        200,
+                        """{"video":"$hashTm2","playlistFormat":"aesgcm-v2","preissued":{"playlist":"https://embed15.streamc.xyz/tm2_enc.txt","s02d":{"id":"s_tm2","proof":"p_tm2","ticket":"t_tm2"}}}""",
+                        url,
+                    )
+                    url.contains("sv=vs") -> NguonCResolver.TransportResponse(
+                        200,
+                        """{"video":"$hashVs","playlistFormat":"aesgcm-v2","preissued":{"playlist":"https://embed15.streamc.xyz/vs_master_enc.txt","s02d":{"id":"s_vs","proof":"p_vs","ticket":"t_vs"}}}""",
+                        url,
+                    )
+                    else -> NguonCResolver.TransportResponse(404, "", url)
+                }
+            }
+
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSec: Long,
+            ): NguonCResolver.TransportResponse {
+                resolverHits.add("GET:$url")
+                return when {
+                    url.endsWith("/lt_enc.txt") && headers["X-Stream-Proof"] == "p_lt" ->
+                        NguonCResolver.TransportResponse(200, ltEnc, url)
+                    url.endsWith("/tm2_enc.txt") && headers["X-Stream-Proof"] == "p_tm2" ->
+                        NguonCResolver.TransportResponse(200, tm2Enc, url)
+                    url.endsWith("/vs_master_enc.txt") && headers["X-Stream-Proof"] == "p_vs" ->
+                        NguonCResolver.TransportResponse(200, vsMasterEnc, url)
+                    else -> NguonCResolver.TransportResponse(404, "", url)
+                }
+            }
+        }
+
+        val tsLt = "G_LT_SEGMENT_DATA".toByteArray(Charsets.UTF_8)
+        val tsTm2 = "G_TM2_SEGMENT_DATA".toByteArray(Charsets.UTF_8)
+        val tsVs = "G_VS_SEGMENT_DATA".toByteArray(Charsets.UTF_8)
+
+        LocalHlsProxy.customClientOverride = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val u = req.url.toString()
+                val (code, ctype, bytes) = when {
+                    u.endsWith("/lt_seg0.png") -> Triple(200, "image/png", tsLt)
+                    u.endsWith("/tm2_seg0.png") -> Triple(200, "image/png", tsTm2)
+                    u.endsWith("/vs_1080p_enc.m3u8") -> {
+                        // Sub-playlist on same origin MUST still receive X-Stream-Proof + X-Stream-Ticket and decrypt via parent.videoHash!
+                        if (req.header("X-Stream-Proof") == "p_vs" && req.header("X-Stream-Ticket") == "t_vs") {
+                            Triple(200, "text/plain", vsVariantEncM3u8.toByteArray(Charsets.UTF_8))
+                        } else {
+                            Triple(403, "application/json", """{"error":"missing_s02d"}""".toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                    u.endsWith("/vs_seg0.png") -> Triple(200, "image/png", tsVs)
+                    else -> Triple(404, "text/plain", ByteArray(0))
+                }
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Error")
+                    .header("Content-Type", ctype)
+                    .body(bytes.toResponseBody(null))
+                    .build()
+            }
+            .build()
+
+        val provider = NguonCProvider(resolver = NguonCResolver(customHttpTransport = transport))
+        val payload = NguonCParser.serializeFilmLinkPayload(
+            movieSlug = "phim-le-da-am-thanh",
+            quality = "FHD",
+            sources = listOf(
+                FilmServerSource("Vietsub #1", "FULL", "full", embed = "https://embed15.streamc.xyz/embed.php?hash=$hashVs&sv=vs"),
+                FilmServerSource("Thuyết minh #1", "FULL", "full", embed = "https://embed15.streamc.xyz/embed.php?hash=dead0000&sv=tm_dead"),
+                FilmServerSource("Thuyết minh #2", "FULL", "full", embed = "https://embed15.streamc.xyz/embed.php?hash=$hashTm2&sv=tm_ok"),
+                FilmServerSource("Lồng tiếng #1", "FULL", "full", embed = "https://embed15.streamc.xyz/embed.php?hash=$hashLt&sv=lt"),
+            ),
+        )
+
+        val links = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
+        assertTrue(provider.loadLinks(payload, false, {}, { links.add(it) }))
+        assertEquals(listOf("Nguồn C - Lồng Tiếng", "Nguồn C - Thuyết Minh", "Nguồn C - Phụ Đề"), links.map { it.name })
+
+        // Strictly zero upfront HTTP calls for Thuyết Minh or Phụ Đề before user selects them in player!
+        assertTrue("Thuyết Minh must NOT be preloaded: $resolverHits", resolverHits.none { it.contains("sv=tm") })
+        assertTrue("Phụ Đề must NOT be preloaded: $resolverHits", resolverHits.none { it.contains("sv=vs") })
+
+        val playerHttp = okhttp3.OkHttpClient()
+
+        // 1. Primary audio (Lồng Tiếng) plays immediately
+        val ltManifest = playerHttp.newCall(okhttp3.Request.Builder().url(links[0].url).build()).execute().use {
+            assertEquals(200, it.code)
+            it.body.string()
+        }
+        val ltSegUrl = ltManifest.lineSequence().first { it.contains("/seg/") }
+        playerHttp.newCall(okhttp3.Request.Builder().url(ltSegUrl).build()).execute().use {
+            assertEquals(200, it.code)
+            assertTrue(tsLt.contentEquals(it.body.bytes()))
+        }
+
+        // 2. User switches to Thuyết Minh in player: tm_dead fails (404) -> automatically fails over to tm_ok and plays segment!
+        // Also simulate TRIM_MEMORY_BACKGROUND right before switching to ensure unmaterialized lazy audio tracks survive!
+        LocalHlsProxy.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        val tmManifest = playerHttp.newCall(okhttp3.Request.Builder().url(links[1].url).build()).execute().use {
+            assertEquals(200, it.code)
+            it.body.string()
+        }
+        assertTrue(resolverHits.any { it.contains("sv=tm_dead") })
+        assertTrue(resolverHits.any { it.contains("sv=tm_ok") })
+        assertTrue("Phụ Đề still must NOT be preloaded when switching to Thuyết Minh", resolverHits.none { it.contains("sv=vs") })
+        val tmSegUrl = tmManifest.lineSequence().first { it.contains("/seg/") }
+        playerHttp.newCall(okhttp3.Request.Builder().url(tmSegUrl).build()).execute().use {
+            assertEquals(200, it.code)
+            assertTrue(tsTm2.contentEquals(it.body.bytes()))
+        }
+
+        // 3. User switches to Phụ Đề (Master M3U8 -> encrypted /sub.m3u8 needing parent videoHash & s02d headers -> /seg/*.ts)
+        val vsMasterManifest = playerHttp.newCall(okhttp3.Request.Builder().url(links[2].url).build()).execute().use {
+            assertEquals(200, it.code)
+            it.body.string()
+        }
+        val vsSubUrl = vsMasterManifest.lineSequence().first { it.contains("/sub.m3u8?") }
+        val vsVariantManifest = playerHttp.newCall(okhttp3.Request.Builder().url(vsSubUrl).build()).execute().use {
+            assertEquals("Encrypted variant sub-playlist on lazy secondary audio must return 200", 200, it.code)
+            it.body.string()
+        }
+        val vsSegUrl = vsVariantManifest.lineSequence().first { it.contains("/seg/") }
+        playerHttp.newCall(okhttp3.Request.Builder().url(vsSegUrl).build()).execute().use {
+            assertEquals(200, it.code)
+            assertTrue(tsVs.contentEquals(it.body.bytes()))
+        }
+
+        // 4. User switches back to primary Lồng Tiếng -> still plays cleanly!
+        playerHttp.newCall(okhttp3.Request.Builder().url(ltSegUrl).build()).execute().use {
+            assertEquals(200, it.code)
+            assertTrue(tsLt.contentEquals(it.body.bytes()))
+        }
+
+        // 5. Starting a new loadLinks() session after materialization issues a fresh lazy playlist ID (no stale token reuse across sessions)
+        val secondSessionLinks = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
+        assertTrue(provider.loadLinks(payload, false, {}, { secondSessionLinks.add(it) }))
+        assertTrue(
+            "New session must register a fresh lazy playlist after previous one was materialized",
+            secondSessionLinks[2].url != links[2].url,
+        )
+
+        provider.close()
     }
 }
