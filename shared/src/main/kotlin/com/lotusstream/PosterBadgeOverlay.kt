@@ -61,8 +61,8 @@ object PosterBadgeOverlay {
     // identical across all 4 plugin PathClassLoaders and disjoint from 0x7F****** AAPT resource IDs.
     internal const val LOTUS_BADGE_VIEW_TAG = 0x7E4C5453
 
-    internal const val INTERCEPTOR_MARKER_PREFIX = "lotus_poster_badge_v2_interceptor:"
-    private const val LEGACY_V1_INTERCEPTOR_PREFIX = "lotus_poster_badge_interceptor:"
+    internal const val INTERCEPTOR_MARKER_PREFIX = "lotus_poster_badge_v3_interceptor:"
+    private const val LEGACY_INTERCEPTOR_FAMILY_PREFIX = "lotus_poster_badge_"
     private const val ENGINE_INTERCEPTOR_CLASS_NAME = "coil3.intercept.EngineInterceptor"
 
     // Reference Cloudstream card width in dp (standard ~110dp poster card)
@@ -72,14 +72,13 @@ object PosterBadgeOverlay {
     internal const val EDGE_INSET_DP = 1.0f
     internal const val BOTTOM_CAM_INSET_DP = 1.5f
     internal const val CAM_BADGE_LABEL = "CAM"
-    private const val CAM_PILL_COLOR = 0xF618181B.toInt()
+    internal const val PHU_DE_PILL_COLOR = 0xF615803D.toInt() // Emerald Green (#15803D)
+    internal const val CAM_PILL_COLOR = 0xF8CA8A04.toInt()    // Vivid Golden Yellow (#CA8A04) with crisp white text
     private const val BASE_PILL_HEIGHT_DP = 16.5f
     private const val BASE_TEXT_SIZE_DP = 9.5f
     private const val BASE_MIN_TEXT_SIZE_DP = 6.5f
     private const val BASE_PAD_X_DP = 6.0f
     private const val BASE_GAP_Y_DP = 2.8f
-    private const val BASE_BORDER_STROKE_DP = 0.65f
-    private const val BASE_SHADOW_OFFSET_DP = 0.85f
 
     private val mainHandler: Handler? by lazy {
         runCatching {
@@ -146,9 +145,11 @@ object PosterBadgeOverlay {
                     base = baseRegistry,
                     filterInterceptor = { candidate ->
                         val candStr = candidate.toString()
+                        val isLegacyLotus = candStr.startsWith(LEGACY_INTERCEPTOR_FAMILY_PREFIX) &&
+                            !candStr.startsWith(INTERCEPTOR_MARKER_PREFIX)
                         candidate !== existingOwned &&
                             candStr != marker &&
-                            !candStr.startsWith(LEGACY_V1_INTERCEPTOR_PREFIX) &&
+                            !isLegacyLotus &&
                             candidate.javaClass.classLoader !== myClassLoader
                     },
                     appendInterceptor = newInterceptor,
@@ -538,13 +539,13 @@ object PosterBadgeOverlay {
         internal val hasCamBadge: Boolean = NguonCParser.hasCamBadge(badgeMask)
 
         private val pillCount = badges.size
-        private val pillColors = IntArray(pillCount) { idx ->
+        internal val pillColors = IntArray(pillCount) { idx ->
             when (badges[idx].kind) {
                 NguonCParser.AudioServerKind.LONG_TIENG -> 0xF6C2410C.toInt()  // Rich Deep Orange
                 NguonCParser.AudioServerKind.THUYET_MINH -> 0xF61D4ED8.toInt() // Crisp Royal Blue
-                NguonCParser.AudioServerKind.PHU_DE -> 0xF618181B.toInt()      // Solid Charcoal Black
+                NguonCParser.AudioServerKind.PHU_DE -> PHU_DE_PILL_COLOR       // Emerald Green
                 NguonCParser.AudioServerKind.TRAILER -> 0xF6BE123C.toInt()     // Vivid Crimson
-                NguonCParser.AudioServerKind.OTHER -> 0xF618181B.toInt()
+                NguonCParser.AudioServerKind.OTHER -> PHU_DE_PILL_COLOR
             }
         }
         private val pillTextSizes = FloatArray(pillCount)
@@ -557,16 +558,8 @@ object PosterBadgeOverlay {
         private var camPillWidth = 0f
         private var camBaseline = 0f
 
-        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = 0x5C000000
-        }
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-        }
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0x58FFFFFF
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = 0xFFFFFFFF.toInt()
@@ -575,8 +568,6 @@ object PosterBadgeOverlay {
         }
 
         private val pillRect = RectF()
-        private val shadowRect = RectF()
-        private val borderRect = RectF()
         private val fontMetricsBuf = Paint.FontMetrics()
 
         private var cachedWidth = -1
@@ -598,9 +589,6 @@ object PosterBadgeOverlay {
         private var pillHeight = 0f
         private var cornerRadius = 0f
         private var gapY = 0f
-        private var shadowOffset = 0f
-        private var borderHalfInset = 0f
-        private var borderRadius = 0f
         private var detachScheduled = false
 
         override fun toString(): String = "lotus_poster_badge_drawable:$badgeMask"
@@ -730,19 +718,11 @@ object PosterBadgeOverlay {
             }
 
             val padX = kotlin.math.round(BASE_PAD_X_DP * unit).coerceAtLeast(4f)
-            shadowOffset = kotlin.math.round(BASE_SHADOW_OFFSET_DP * unit).coerceAtLeast(1f)
-
-            val strokeW = (BASE_BORDER_STROKE_DP * unit).coerceAtLeast(1f)
-            borderPaint.strokeWidth = strokeW
-            borderHalfInset = strokeW * 0.5f
-            borderRadius = (cornerRadius - borderHalfInset).coerceAtLeast(0f)
 
             val baseTextPx = BASE_TEXT_SIZE_DP * unit
             val minTextPx = BASE_MIN_TEXT_SIZE_DP * unit
             val maxPillWidth = ((availW - edgeInset * 2f) * 0.94f).coerceAtLeast(pillHeight)
             val maxTextWidth = (maxPillWidth - padX * 2f).coerceAtLeast(16f)
-
-            textPaint.setShadowLayer(0.9f * unit, 0f, 0.5f * unit, 0x88000000.toInt())
 
             for (i in 0 until pillCount) {
                 val label = badges[i].displayText
@@ -802,19 +782,10 @@ object PosterBadgeOverlay {
             baselineOffset: Float,
         ) {
             val pillW = rightX - leftX
-            shadowRect.set(leftX, topY + shadowOffset, rightX, bottomY + shadowOffset)
             pillRect.set(leftX, topY, rightX, bottomY)
-            borderRect.set(
-                leftX + borderHalfInset,
-                topY + borderHalfInset,
-                rightX - borderHalfInset,
-                bottomY - borderHalfInset,
-            )
 
             bgPaint.color = bgColor
-            canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, shadowPaint)
             canvas.drawRoundRect(pillRect, cornerRadius, cornerRadius, bgPaint)
-            canvas.drawRoundRect(borderRect, borderRadius, borderRadius, borderPaint)
 
             textPaint.textSize = textSize
             val textX = leftX + (pillW - textWidth) * 0.5f

@@ -675,6 +675,9 @@ class NguonCOptimizationTest {
             imageView = stubView,
             expectedDrawable = stubDrawable,
         )
+        assertEquals(PosterBadgeOverlay.PHU_DE_PILL_COLOR, overlayDrawable.pillColors.single())
+        assertEquals(0xF615803D.toInt(), PosterBadgeOverlay.PHU_DE_PILL_COLOR)
+        assertEquals(0xF8CA8A04.toInt(), PosterBadgeOverlay.CAM_PILL_COLOR)
         val layout = overlayDrawable.computeLayoutForBounds(w = 556, h = 938, density = 3.0f)
         assertEquals(1, layout.topLeftPills.size)
         val topPill = layout.topLeftPills.single()
