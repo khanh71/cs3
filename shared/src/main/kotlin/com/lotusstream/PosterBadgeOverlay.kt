@@ -61,9 +61,24 @@ object PosterBadgeOverlay {
     // identical across all 4 plugin PathClassLoaders and disjoint from 0x7F****** AAPT resource IDs.
     internal const val LOTUS_BADGE_VIEW_TAG = 0x7E4C5453
 
+    internal const val CURRENT_INTERCEPTOR_VERSION = 3
     internal const val INTERCEPTOR_MARKER_PREFIX = "lotus_poster_badge_v3_interceptor:"
     private const val LEGACY_INTERCEPTOR_FAMILY_PREFIX = "lotus_poster_badge_"
     private const val ENGINE_INTERCEPTOR_CLASS_NAME = "coil3.intercept.EngineInterceptor"
+
+    internal fun parseLotusInterceptorVersion(markerStr: String): Int? {
+        if (!markerStr.startsWith(LEGACY_INTERCEPTOR_FAMILY_PREFIX)) return null
+        val after = markerStr.substring(LEGACY_INTERCEPTOR_FAMILY_PREFIX.length)
+        if (!after.startsWith('v')) return 0
+        val sep = after.indexOf("_interceptor:")
+        if (sep <= 1) return 0
+        return after.substring(1, sep).toIntOrNull() ?: 0
+    }
+
+    internal fun isOlderLegacyLotusMarker(markerStr: String): Boolean {
+        val ver = parseLotusInterceptorVersion(markerStr) ?: return false
+        return ver < CURRENT_INTERCEPTOR_VERSION
+    }
 
     // Reference Cloudstream card width in dp (standard ~110dp poster card)
     private const val REF_CARD_WIDTH_DP = 110f
@@ -145,11 +160,9 @@ object PosterBadgeOverlay {
                     base = baseRegistry,
                     filterInterceptor = { candidate ->
                         val candStr = candidate.toString()
-                        val isLegacyLotus = candStr.startsWith(LEGACY_INTERCEPTOR_FAMILY_PREFIX) &&
-                            !candStr.startsWith(INTERCEPTOR_MARKER_PREFIX)
                         candidate !== existingOwned &&
                             candStr != marker &&
-                            !isLegacyLotus &&
+                            !isOlderLegacyLotusMarker(candStr) &&
                             candidate.javaClass.classLoader !== myClassLoader
                     },
                     appendInterceptor = newInterceptor,
@@ -159,6 +172,9 @@ object PosterBadgeOverlay {
                     .components(updatedRegistry)
                     .build()
                 SingletonImageLoader.setUnsafe(rebuiltLoader)
+                if (rebuiltLoader !== currentLoader) {
+                    releaseOrphanedSystemCallbacks(currentLoader)
+                }
                 registeredInterceptor = newInterceptor
                 cachedLeaderLoaderRef = null
                 hookFailedOnIncompatibleHost = false
@@ -207,6 +223,9 @@ object PosterBadgeOverlay {
                             .components(cleanedRegistry)
                             .build()
                         SingletonImageLoader.setUnsafe(rebuiltLoader)
+                        if (rebuiltLoader !== currentLoader) {
+                            releaseOrphanedSystemCallbacks(currentLoader)
+                        }
                         cachedLeaderLoaderRef = null
                     }
                 }
@@ -370,6 +389,19 @@ object PosterBadgeOverlay {
     }
 
     /**
+     * Unregisters `ComponentCallbacks2` and `ConnectivityManager.NetworkCallback` on a superseded
+     * `RealImageLoader` without calling `RealImageLoader.shutdown()` (which would clear the shared `MemoryCache`).
+     */
+    private fun releaseOrphanedSystemCallbacks(oldLoader: ImageLoader) {
+        runCatching {
+            val field = oldLoader.javaClass.getDeclaredField("systemCallbacks")
+            field.isAccessible = true
+            val sysCallbacks = field.get(oldLoader) ?: return
+            sysCallbacks.javaClass.getMethod("shutdown").invoke(sysCallbacks)
+        }
+    }
+
+    /**
      * Extracts the user-configured [ComponentRegistry] from `RealImageLoader.getOptions().getComponentRegistry()`
      * so rebuilding the [ImageLoader] preserves Cloudstream's custom `OkHttpNetworkFetcher` without duplicating
      * `RealImageLoader`'s auto-appended platform components and `EngineInterceptor`.
@@ -436,12 +468,19 @@ object PosterBadgeOverlay {
             if (context == null) return true
             val loader = runCatching { SingletonImageLoader.get(context) }.getOrNull() ?: return true
             if (loader === cachedLeaderLoaderRef) return cachedLeaderResult
-            val firstLotus = runCatching {
-                loader.components.interceptors.firstOrNull {
-                    it.toString().startsWith(INTERCEPTOR_MARKER_PREFIX)
+            val electedLeader = runCatching {
+                var best: Interceptor? = null
+                var bestVer = -1
+                for (cand in loader.components.interceptors) {
+                    val ver = parseLotusInterceptorVersion(cand.toString()) ?: continue
+                    if (ver >= CURRENT_INTERCEPTOR_VERSION && ver > bestVer) {
+                        bestVer = ver
+                        best = cand
+                    }
                 }
+                best
             }.getOrNull() ?: return true
-            val isLeader = firstLotus === this
+            val isLeader = electedLeader === this
             cachedLeaderResult = isLeader
             cachedLeaderLoaderRef = loader
             return isLeader
@@ -671,6 +710,15 @@ object PosterBadgeOverlay {
                 return
             }
 
+            val curBounds: Rect? = bounds
+            if (curBounds != null) {
+                if (curBounds.width() != w || curBounds.height() != h) {
+                    curBounds.set(0, 0, w, h)
+                }
+            } else {
+                setBounds(0, 0, w, h)
+            }
+
             cachedWidth = w
             cachedHeight = h
             cachedPadLeft = padL
@@ -678,11 +726,6 @@ object PosterBadgeOverlay {
             cachedPadRight = padR
             cachedPadBottom = padB
             cachedDensity = density
-
-            val curBounds: Rect? = bounds
-            if (curBounds == null || curBounds.width() != w || curBounds.height() != h) {
-                setBounds(0, 0, w, h)
-            }
 
             val contentLeft = padL.toFloat()
             val contentTop = padT.toFloat()

@@ -213,7 +213,7 @@ class VSMOVProvider(
         val apiScore = extra.voteAverage?.takeIf {
             it in 0.1..10.0 && (extra.voteCount == null || extra.voteCount > 0)
         }
-        val hasDescription = NguonCParser.cleanHtmlDescription(detail.description) != null
+        val hasDescription = preparsed.cleanedDescription != null
         val hasActors = extra.actors.isNotEmpty()
         val tmdbId = extra.tmdbId?.takeIf { it > 0 }
         val hasImages = !detail.thumbUrl.isNullOrBlank() || !detail.posterUrl.isNullOrBlank()
@@ -529,7 +529,7 @@ class VSMOVProvider(
         val contentRatingValue = externalMeta?.contentRating
             ?: NguonCParser.extractNormalizedContentRating(media = null, genres = state.genres)
         val tags = NguonCParser.extractGenreTagsOnly(state.genres)
-        val plot = NguonCParser.cleanHtmlDescription(detail.description)
+        val plot = state.cleanedDescription
         val actorDataList = NguonCParser.mergeActorAndDirectorData(
             externalActors = externalMeta?.actors.orEmpty(),
             cleanActorNames = extra.actors,

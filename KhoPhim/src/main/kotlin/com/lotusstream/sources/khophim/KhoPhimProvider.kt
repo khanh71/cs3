@@ -14,10 +14,7 @@ import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lotusstream.FilmDetailResponse
-import com.lotusstream.FilmListResponse
 import com.lotusstream.PreparedCatalogPageCache
-import com.lotusstream.adapter.FilmSourceAdapter
 import com.lotusstream.sources.khophim.KhoPhimParser.buildKhoPhimLoadResponsePrepared
 import com.lotusstream.sources.khophim.KhoPhimParser.mapKhoPhimSearchResponses
 import kotlinx.coroutines.CancellationException
@@ -32,18 +29,16 @@ class KhoPhimProvider(
     val api: KhoPhimApi = KhoPhimApi(),
     val resolver: KhoPhimResolver = KhoPhimResolver(siteUrl = api.siteUrl),
     val enricher: KhoPhimEnricher = KhoPhimEnricher(),
-) : MainAPI(), FilmSourceAdapter {
+) : MainAPI() {
 
-    override val sourceId: String = KhoPhimParser.SOURCE_ID
-    override val displayName: String = "KhoPhim"
-    override val siteUrl: String = api.siteUrl
-    override val catalogPaths: List<Pair<String, String>> = KhoPhimParser.MANDATORY_HOME_CATALOGS
+    val sourceId: String = KhoPhimParser.SOURCE_ID
+    val displayName: String = "KhoPhim"
+    val siteUrl: String = api.siteUrl
+    val catalogPaths: List<Pair<String, String>> = KhoPhimParser.MANDATORY_HOME_CATALOGS
 
     internal val pageCache = PreparedCatalogPageCache(
         versionSupplier = api.cacheVersion::get,
     )
-
-    override fun cacheVersion(): Int = api.cacheVersion.get()
 
     override var mainUrl: String = api.siteUrl
     override var name: String = displayName
@@ -128,7 +123,7 @@ class KhoPhimProvider(
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val cleanQuery = query.trim()
+        val cleanQuery = normalizeSearchKey(query)
         if (cleanQuery.isEmpty()) return emptyList()
         val prepared = pageCache.getOrLoad(
             cacheKey = "kp_search|$cleanQuery|1",
@@ -140,7 +135,7 @@ class KhoPhimProvider(
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        val cleanQuery = query.trim()
+        val cleanQuery = normalizeSearchKey(query)
         if (cleanQuery.isEmpty()) return newSearchResponseList(emptyList(), false)
         val safePage = page.coerceAtLeast(1)
         val prepared = pageCache.getOrLoad(
@@ -162,6 +157,24 @@ class KhoPhimProvider(
             pageLoader = { p -> loadPreparedSearchPage(cleanQuery, p) },
         )
         return newSearchResponseList(mapped, hasNext)
+    }
+
+    private fun normalizeSearchKey(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val sb = StringBuilder(trimmed.length)
+        var prevSpace = false
+        for (i in trimmed.indices) {
+            val c = trimmed[i]
+            if (c.isWhitespace()) {
+                if (!prevSpace) sb.append(' ')
+                prevSpace = true
+            } else {
+                sb.append(c)
+                prevSpace = false
+            }
+        }
+        return sb.toString()
     }
 
     private suspend fun loadPreparedSearchPage(
@@ -212,12 +225,14 @@ class KhoPhimProvider(
             return@coroutineScope null
         }
 
+        val precleanedDesc = KhoPhimParser.cleanKhoPhimDescription(detail.description)
+
         // Fast-path for clear Phim lẻ (`movie_types` == "Phim lẻ", `has_seasons != true`, `episode_total <= 1`):
         // omit GET /movies/{raw_movie_id}/episodes in load() completely (deferring /episodes until loadLinks),
         // and derive comingSoon directly from detail.status (trailer/upcoming).
         if (KhoPhimParser.isClearlySingleMovie(detail)) {
             earlyPreparedEpsDeferred?.cancel()
-            val enrichedMeta = if (KhoPhimParser.hasCompleteMovieMetadata(detail)) {
+            val enrichedMeta = if (KhoPhimParser.hasCompleteMovieMetadata(detail, precleanedDesc, hasPrecleanedDescription = true)) {
                 null
             } else {
                 enricher.fetchEnrichedMetaPrepared(
@@ -233,6 +248,8 @@ class KhoPhimProvider(
                 isSeries = false,
                 enrichedMeta = enrichedMeta,
                 skipEpisodesForSingleMovie = true,
+                precleanedDescription = precleanedDesc,
+                hasPrecleanedDescription = true,
             )
         }
 
@@ -248,7 +265,7 @@ class KhoPhimProvider(
             }
 
         val scheduleHasEpisodeTitles = KhoPhimParser.hasSpecificScheduleEpisodeTitles(detail)
-        val detailHasCompleteMeta = KhoPhimParser.hasCompleteMovieMetadata(detail)
+        val detailHasCompleteMeta = KhoPhimParser.hasCompleteMovieMetadata(detail, precleanedDesc, hasPrecleanedDescription = true)
 
         // When detail already has full movie/show metadata AND schedule.episodes already carries specific
         // episode titles (or the item turns out to be a single movie), skip TMDB/Cinemeta calls completely.
@@ -260,6 +277,8 @@ class KhoPhimProvider(
                 preparedEpisodes = preparedEpisodes,
                 isSeries = finalIsSeries,
                 enrichedMeta = null,
+                precleanedDescription = precleanedDesc,
+                hasPrecleanedDescription = true,
             )
         }
 
@@ -282,6 +301,8 @@ class KhoPhimProvider(
                 preparedEpisodes = preparedEpisodes,
                 isSeries = finalIsSeries,
                 enrichedMeta = enrichedMeta,
+                precleanedDescription = precleanedDesc,
+                hasPrecleanedDescription = true,
             )
         }
 
@@ -301,6 +322,8 @@ class KhoPhimProvider(
             preparedEpisodes = preparedEpisodes,
             isSeries = finalIsSeries,
             enrichedMeta = enrichedMeta,
+            precleanedDescription = precleanedDesc,
+            hasPrecleanedDescription = true,
         )
     }
 
@@ -347,12 +370,7 @@ class KhoPhimProvider(
         }
     }
 
-    override suspend fun getFilmsByCatalog(endpointPath: String, page: Int): FilmListResponse? = null
-    override suspend fun searchFilms(keyword: String, page: Int): FilmListResponse? = null
-    override suspend fun getFilmDetail(slugOrUrl: String): FilmDetailResponse? = null
-    override fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse? = null
-
-    override fun close() {
+    fun close() {
         pageCache.close()
         enricher.close()
         resolver.close()

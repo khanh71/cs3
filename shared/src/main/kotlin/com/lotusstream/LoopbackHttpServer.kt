@@ -429,13 +429,11 @@ class LoopbackHttpServer(
             // Never allow socket aborts during ExoPlayer seeking to trigger Cloudstream Safe Mode.
         }
 
-        private val streamBufferLocal = object : ThreadLocal<ByteArray>() {
-            override fun initialValue(): ByteArray = ByteArray(STREAM_BUFFER_BYTES)
-        }
+        // Plain ThreadLocal instances (no anonymous ThreadLocal subclass) so ThreadLocalMap entries
+        // never pin a plugin PathClassLoader class if acquired outside proxy worker threads.
+        private val streamBufferLocal = ThreadLocal<ByteArray>()
 
-        private val headerBufferLocal = object : ThreadLocal<ByteArray>() {
-            override fun initialValue(): ByteArray = ByteArray(HEADER_READ_BUFFER_BYTES)
-        }
+        private val headerBufferLocal = ThreadLocal<ByteArray>()
 
         fun acquireStreamBuffer(): ByteArray =
             streamBufferLocal.get() ?: ByteArray(STREAM_BUFFER_BYTES).also { streamBufferLocal.set(it) }

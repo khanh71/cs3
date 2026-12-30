@@ -658,4 +658,59 @@ class KKPhimOptimizationTest {
         adapter.close()
         enrichment.close()
     }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun kkPhimTruncatedJsonEofSafetyPlaceholderFallbackAndUiHiddenMemoryTrim() = runBlocking {
+        // 1. Truncated JSON at multiple nesting depths terminates immediately
+        assertNull(KKPhimAdapter.parseListJson("""{"status":true,"data":{"items":[{"name":"Cut"""))
+        assertNull(KKPhimAdapter.parseListJson("""{"status":true,"data":{"params":{"pagination":{"totalItems":1"""))
+
+        // 2. Placeholder "null" / "N/A" / "Đang cập nhật" on poster_url and lang falls back cleanly to thumb_url and last_episodes
+        val placeholderJson = """
+            {
+              "status": true,
+              "data": {
+                "APP_DOMAIN_CDN_IMAGE": "https://phimimg.com",
+                "items": [
+                  {
+                    "name": "Phim Placeholder",
+                    "slug": "phim-placeholder",
+                    "type": "single",
+                    "poster_url": "null",
+                    "thumb_url": "uploads/valid-thumb.webp",
+                    "episode_current": "Full",
+                    "last_episodes": [{"server_name": "Lồng Tiếng"}],
+                    "lang": "N/A"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsed = KKPhimAdapter.parseListJson(placeholderJson)
+        assertNotNull(parsed)
+        val item = parsed!!.items!!.single()
+        assertEquals("https://phimimg.com/uploads/valid-thumb.webp", item.thumbUrl)
+        assertEquals("Lồng Tiếng", item.language)
+
+        // 3. TRIM_MEMORY_UI_HIDDEN preserves recent detail cache instead of clearing all entries
+        val hits = AtomicInteger(0)
+        val adapter = KKPhimAdapter(
+            httpFetcher = { _, _, _ ->
+                hits.incrementAndGet()
+                NguonCApi.HttpResult(
+                    200,
+                    """{"status":true,"movie":{"slug":"ui-hidden-film","name":"UI Hidden","type":"single","episode_current":"Full"}}""",
+                )
+            }
+        )
+        assertNotNull(adapter.getFilmDetailBundle("ui-hidden-film"))
+        assertEquals(1, hits.get())
+        adapter.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        assertNotNull("Hot detail entry must survive TRIM_MEMORY_UI_HIDDEN", adapter.getCachedFilmDetailBundle("ui-hidden-film"))
+        assertEquals(1, hits.get())
+        adapter.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        assertNull("TRIM_MEMORY_RUNNING_CRITICAL must clear detail cache", adapter.getCachedFilmDetailBundle("ui-hidden-film"))
+        adapter.close()
+    }
 }

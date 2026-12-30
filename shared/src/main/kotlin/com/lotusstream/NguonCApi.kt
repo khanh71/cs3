@@ -392,45 +392,6 @@ class NguonCApi(
         )
     }
 
-    /** Fire-and-forget warm-up of the next catalog page; shares in-flight coalescing. */
-    fun prefetchCatalogPage(endpointPath: String, page: Int) {
-        val cleanPath = endpointPath.trim('/')
-        if (cleanPath.isBlank()) return
-        val safePage = page.coerceAtLeast(1)
-        val separator = if (cleanPath.contains('?')) '&' else '?'
-        val url = "$apiBaseUrl/$cleanPath${separator}page=$safePage"
-        ensureIoScope().launch {
-            runCatching {
-                fetchListCoalesced(
-                    url = url,
-                    catalogPath = cleanPath,
-                    recordHints = true,
-                    includeOriginName = false,
-                    isPrefetch = true,
-                )
-            }
-        }
-    }
-
-    fun prefetchSearchPage(keyword: String, page: Int) {
-        val normalized = keyword.trim().replace(WHITESPACE_REGEX, " ")
-        if (normalized.isBlank()) return
-        val safePage = page.coerceAtLeast(1)
-        val encodedKeyword = URLEncoder.encode(normalized, "UTF-8")
-        val url = "$apiBaseUrl/films/search?keyword=$encodedKeyword&page=$safePage"
-        ensureIoScope().launch {
-            runCatching {
-                fetchListCoalesced(
-                    url = url,
-                    catalogPath = null,
-                    recordHints = true,
-                    includeOriginName = true,
-                    isPrefetch = true,
-                )
-            }
-        }
-    }
-
     /**
      * 7. GET /films/search?keyword={keyword}&page={page}
      */
@@ -475,7 +436,7 @@ class NguonCApi(
         return getFilmDetailBundle(slugOrUrl)?.detailResponse
     }
 
-    fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse? {
+    fun getCachedFilmDetailBundle(slugOrUrl: String): NguonCParser.NguonCParsedDetailBundle? {
         val slug = NguonCParser.extractSlug(slugOrUrl, siteUrl, apiBaseUrl) ?: return null
         val encodedSlug = encodePathSegment(slug)
         val url = "$apiBaseUrl/film/$encodedSlug"
@@ -493,7 +454,11 @@ class NguonCApi(
                 null
             }
         } ?: return null
-        return parseCachedDetailBundle(cachedEntry)?.detailResponse
+        return parseCachedDetailBundle(cachedEntry)
+    }
+
+    fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse? {
+        return getCachedFilmDetailBundle(slugOrUrl)?.detailResponse
     }
 
     fun clearCache() {
@@ -525,11 +490,9 @@ class NguonCApi(
         }
     }
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
-        when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+        when (FastHttpClient.classifyTrimMemory(level)) {
+            FastHttpClient.TrimAction.CLEAR_ALL -> {
                 synchronized(cacheLock) { metadataCache.clear() }
                 synchronized(externalMetaCacheLock) { externalMetaCache.clear() }
                 synchronized(hintLock) {
@@ -537,8 +500,7 @@ class NguonCApi(
                     rawImdbHints.clear()
                 }
             }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+            FastHttpClient.TrimAction.TRIM_PARTIAL -> {
                 purgeExpiredCaches()
                 synchronized(cacheLock) {
                     val keep = MAX_CACHE_ENTRIES / 3
@@ -548,8 +510,17 @@ class NguonCApi(
                         it.remove()
                     }
                 }
+                synchronized(externalMetaCacheLock) {
+                    val keepExt = MAX_EXTERNAL_META_CACHE_ENTRIES / 3
+                    val it = externalMetaCache.entries.iterator()
+                    while (externalMetaCache.size > keepExt && it.hasNext()) {
+                        it.next()
+                        it.remove()
+                    }
+                }
             }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> purgeExpiredCaches()
+            FastHttpClient.TrimAction.PURGE_EXPIRED -> purgeExpiredCaches()
+            FastHttpClient.TrimAction.NONE -> {}
         }
     }
 

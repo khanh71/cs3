@@ -75,6 +75,29 @@ object FastHttpClient {
         fun onTrimMemory(level: Int)
     }
 
+    enum class TrimAction {
+        NONE,
+        PURGE_EXPIRED,
+        TRIM_PARTIAL,
+        CLEAR_ALL,
+    }
+
+    @Suppress("DEPRECATION")
+    fun classifyTrimMemory(level: Int): TrimAction {
+        // Android ComponentCallbacks2 uses two distinct numeric bands:
+        // - Running pressure: RUNNING_MODERATE(5), RUNNING_LOW(10), RUNNING_CRITICAL(15)
+        // - Visibility / background LRU: UI_HIDDEN(20), BACKGROUND(40), MODERATE(60), COMPLETE(80)
+        // Never use `level >= RUNNING_CRITICAL`, which would misclassify `UI_HIDDEN (20)` as `CLEAR_ALL`!
+        return when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> TrimAction.CLEAR_ALL
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> TrimAction.TRIM_PARTIAL
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> TrimAction.PURGE_EXPIRED
+            else -> TrimAction.NONE
+        }
+    }
+
     private val clientLock = Any()
 
     @Volatile
@@ -479,6 +502,30 @@ object FastHttpClient {
     // -------------------------------------------------------------------------
     // Shared Low-Level Jackson Streaming Token Helpers (Zero JsonNode / Tree AST)
     // -------------------------------------------------------------------------
+
+    /**
+     * EOF-safe streaming object field iterator: terminates cleanly on `null` (`EOF`) or `END_OBJECT`
+     * so truncated network streams or partial JSON strings can never trigger an infinite token loop.
+     */
+    inline fun forEachObjectField(
+        p: JsonParser,
+        block: (fieldName: String, valueToken: JsonToken) -> Unit,
+    ) {
+        while (true) {
+            val tok = p.nextToken() ?: break
+            if (tok == JsonToken.END_OBJECT) break
+            val field = p.currentName
+            if (field == null) {
+                if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) {
+                    p.skipChildren()
+                }
+                continue
+            }
+            val valTok = if (tok == JsonToken.FIELD_NAME) (p.nextToken() ?: break) else tok
+            if (valTok == JsonToken.END_OBJECT) break
+            block(field, valTok)
+        }
+    }
 
     fun readNullableCleanString(p: JsonParser, token: JsonToken? = p.currentToken): String? {
         if (token == null || token == JsonToken.VALUE_NULL) return null
@@ -902,9 +949,9 @@ class PreparedCatalogPageCache(
         pageLoader: suspend (Int) -> PreparedPage?,
     ) {
         val now = System.currentTimeMillis()
-        val isCompactTenItemPage = currentItemCount in 1..COMPACT_PAGE_MAX_ITEMS
+        val isCompactTenItemPage = currentItemCount in COMPACT_PAGE_MIN_ITEMS..COMPACT_PAGE_MAX_ITEMS
         val scrollWindowMs = if (isCompactTenItemPage) COMPACT_FAST_SCROLL_WINDOW_MS else FAST_SCROLL_WINDOW_MS
-        var fastScrollDetected = isCompactTenItemPage && currentPage >= 2
+        var fastScrollDetected = isCompactTenItemPage && currentPage == 2
         synchronized(lock) {
             val prev = scrollVelocityMap[streamNamespace]
             if (prev != null &&
@@ -1067,14 +1114,12 @@ class PreparedCatalogPageCache(
         clear()
     }
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
-        when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> clear()
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> trimToFraction(0.35f)
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> purgeExpired()
+        when (FastHttpClient.classifyTrimMemory(level)) {
+            FastHttpClient.TrimAction.CLEAR_ALL -> clear()
+            FastHttpClient.TrimAction.TRIM_PARTIAL -> trimToFraction(0.35f)
+            FastHttpClient.TrimAction.PURGE_EXPIRED -> purgeExpired()
+            FastHttpClient.TrimAction.NONE -> {}
         }
     }
 
@@ -1086,6 +1131,7 @@ class PreparedCatalogPageCache(
         private const val DEFAULT_MAX_PAGES = 48
         private const val DEFAULT_MAX_TOTAL_ITEMS = 1152
         private const val MAX_CONCURRENT_PREFETCHES = 2
+        private const val COMPACT_PAGE_MIN_ITEMS = 10
         private const val COMPACT_PAGE_MAX_ITEMS = 12
         private const val FAST_SCROLL_WINDOW_MS = 3200L
         private const val COMPACT_FAST_SCROLL_WINDOW_MS = 4500L

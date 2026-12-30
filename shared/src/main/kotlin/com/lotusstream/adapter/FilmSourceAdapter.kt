@@ -44,10 +44,6 @@ interface FilmSourceAdapter {
     suspend fun getFilmDetail(slugOrUrl: String): FilmDetailResponse?
     fun getCachedFilmDetail(slugOrUrl: String): FilmDetailResponse?
 
-    /** Optional fire-and-forget warm-up of the next page (must share in-flight/TTL cache with normal calls). */
-    fun prefetchCatalogPage(endpointPath: String, page: Int) {}
-    fun prefetchSearchPage(keyword: String, page: Int) {}
-
     /** Monotonic cache generation token used to invalidate prepared page memoization when `clearCache()` runs. */
     fun cacheVersion(): Int = 0
 
@@ -257,9 +253,25 @@ open class AdapterBackedProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        enrichmentApi.prewarmExternalMetaBySlug(url, sourceSiteUrl = adapter.siteUrl, sourceApiBaseUrl = adapter.siteUrl)
-        val detail = adapter.getFilmDetail(url)?.movie ?: return null
+        val cached = adapter.getCachedFilmDetail(url)
+        val prewarmHandle = if (cached == null) {
+            enrichmentApi.prewarmExternalMetaBySlug(url, sourceSiteUrl = adapter.siteUrl, sourceApiBaseUrl = adapter.siteUrl)
+        } else {
+            null
+        }
+        val detail = (cached ?: adapter.getFilmDetail(url))?.movie
+        if (detail == null) {
+            prewarmHandle?.cancel()
+            return null
+        }
         val preparsed = NguonCParser.preparseDetail(detail)
+        if (prewarmHandle != null) {
+            val mismatched = (preparsed.isSeries && prewarmHandle.kind == NguonCApi.PrewarmKind.FULL_MOVIE_BUNDLE) ||
+                (!preparsed.isSeries && prewarmHandle.kind == NguonCApi.PrewarmKind.FULL_SERIES_BUNDLE)
+            if (mismatched) {
+                prewarmHandle.cancel()
+            }
+        }
         val externalMeta = enrichmentApi.fetchExternalMeta(detail, preparsed.isSeries, preparsed)
         return toLoadResponse(detail, externalMeta, preparsed)
     }

@@ -130,7 +130,7 @@ class KhoPhimResolver(
     )
 
     private val inFlightLock = Any()
-    private val inFlightEmbeds = HashMap<String, Deferred<EmbedFetchOutcome>>()
+    private val inFlightEmbeds = HashMap<String, FastHttpClient.CoalescedFlight<EmbedFetchOutcome>>()
     private val sourceConcurrencyGate = Semaphore(MAX_CONCURRENT_SOURCE_RESOLUTIONS)
 
     @Volatile
@@ -175,6 +175,11 @@ class KhoPhimResolver(
         val usedLabels = HashMap<String, Int>()
         var emittedAnyLink = false
 
+        val emitDistinctMovieLanguages = payload.isMovie &&
+            payload.preferredVideoSourceId == null &&
+            payload.preferredLanguage.isNullOrBlank()
+        val emittedAudioKinds = if (emitDistinctMovieLanguages) HashSet<NguonCParser.AudioServerKind>(4) else null
+
         while (true) {
             val episodes = api.getMovieEpisodes(
                 rawMovieId = payload.rawMovieId,
@@ -188,7 +193,12 @@ class KhoPhimResolver(
 
             var shouldRetryWithFreshEpisodes = false
 
-            for (src in candidateSources) {
+            for ((srcIdx, src) in candidateSources.withIndex()) {
+                val srcKind = NguonCParser.classifyServerKind(src.languageName)
+                if (emittedAudioKinds != null && emittedAnyLink && srcKind in emittedAudioKinds) {
+                    continue
+                }
+
                 val attempt = sourceConcurrencyGate.withPermit {
                     resolveCandidateEpisodeSource(src, providerName, isCasting)
                 }
@@ -217,6 +227,7 @@ class KhoPhimResolver(
                         }
                         if (stream.playbackUrl.isNotBlank() && seenLinkUrls.add(stream.playbackUrl)) {
                             emittedAnyLink = true
+                            emittedAudioKinds?.add(srcKind)
                             callback(
                                 newExtractorLink(
                                     source = finalLabel,
@@ -231,7 +242,13 @@ class KhoPhimResolver(
                             )
                         }
                         if (emittedAnyLink) {
-                            return true
+                            val hasMoreDistinctKinds = emittedAudioKinds != null &&
+                                ((srcIdx + 1) until candidateSources.size).any { nextIdx ->
+                                    NguonCParser.classifyServerKind(candidateSources[nextIdx].languageName) !in emittedAudioKinds
+                                }
+                            if (!hasMoreDistinctKinds) {
+                                return true
+                            }
                         }
                     }
                     else -> {
@@ -244,11 +261,18 @@ class KhoPhimResolver(
                             for (link in attempt.delegatedLinks) {
                                 if (link.url.isNotBlank() && seenLinkUrls.add(link.url)) {
                                     emittedAnyLink = true
+                                    emittedAudioKinds?.add(srcKind)
                                     callback(link)
                                 }
                             }
                             if (emittedAnyLink) {
-                                return true
+                                val hasMoreDistinctKinds = emittedAudioKinds != null &&
+                                    ((srcIdx + 1) until candidateSources.size).any { nextIdx ->
+                                        NguonCParser.classifyServerKind(candidateSources[nextIdx].languageName) !in emittedAudioKinds
+                                    }
+                                if (!hasMoreDistinctKinds) {
+                                    return true
+                                }
                             }
                         }
                     }
@@ -494,25 +518,14 @@ class KhoPhimResolver(
         isCasting: Boolean,
     ): EmbedFetchOutcome {
         val key = "$isCasting|$embedUrl"
-        val deferred = synchronized(inFlightLock) {
-            inFlightEmbeds[key] ?: run {
-                lateinit var created: Deferred<EmbedFetchOutcome>
-                created = ensureResolveScope().async {
-                    try {
-                        resolveStreamHubEmbedInternal(embedUrl, isCasting)
-                    } finally {
-                        synchronized(inFlightLock) {
-                            if (inFlightEmbeds[key] === created) {
-                                inFlightEmbeds.remove(key)
-                            }
-                        }
-                    }
-                }
-                inFlightEmbeds[key] = created
-                created
-            }
+        return FastHttpClient.awaitCoalescedFlight(
+            key = key,
+            lock = inFlightLock,
+            map = inFlightEmbeds,
+            scopeProvider = ::ensureResolveScope,
+        ) {
+            resolveStreamHubEmbedInternal(embedUrl, isCasting)
         }
-        return deferred.await()
     }
 
     private suspend fun resolveStreamHubEmbedInternal(
@@ -589,6 +602,7 @@ class KhoPhimResolver(
                         referer = effectiveEmbedUrl,
                         origin = embedOrigin,
                         userAgent = userAgent,
+                        embedToken = embedData.embedToken,
                     )
                 ) {
                     continue
@@ -644,23 +658,43 @@ class KhoPhimResolver(
         return EmbedFetchOutcome.Failed
     }
 
-    private suspend fun verifyFirstPlaylistSegmentHealthy(
+    internal suspend fun verifyFirstPlaylistSegmentHealthy(
         manifest: String,
         basePlaylistUrl: String,
         tier: String,
         referer: String,
         origin: String,
         userAgent: String,
+        embedToken: String? = null,
     ): Boolean {
-        val firstRef = manifest.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
-            ?: return false
+        var expectVariantUri = false
+        var firstRef: String? = null
+        var firstRefIsVariant = false
+        var hasSegmentEncryption = false
 
-        val resolvedFirst = resolveManifestUri(basePlaylistUrl, firstRef)
+        for (rawLine in manifest.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    expectVariantUri = true
+                } else if (line.startsWith("#EXT-X-KEY", ignoreCase = true) &&
+                    !line.contains("METHOD=NONE", ignoreCase = true)
+                ) {
+                    hasSegmentEncryption = true
+                }
+                continue
+            }
+            firstRef = line
+            firstRefIsVariant = expectVariantUri
+            break
+        }
+        val ref = firstRef ?: return false
+
+        val resolvedFirst = resolveManifestUri(basePlaylistUrl, ref)
         val cleanLower = resolvedFirst.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
-        // Nested variant .m3u8 master manifest (e.g. tier=m3u8)
-        if (cleanLower.endsWith(".m3u8") || cleanLower.endsWith(".m3u")) {
+        // Nested variant .m3u8 master manifest (including extensionless #EXT-X-STREAM-INF variants or ENC1:-encoded sub-playlists)
+        if (firstRefIsVariant || cleanLower.endsWith(".m3u8") || cleanLower.endsWith(".m3u")) {
             val subResp = fetchWithSingleRetry(
                 resolvedFirst,
                 mapOf(
@@ -669,7 +703,13 @@ class KhoPhimResolver(
                     "Referer" to referer,
                 ),
             ) ?: return false
-            return subResp.code == 200 && isValidPlayableHlsManifest(subResp.body.trimStart('\uFEFF', ' ', '\t', '\r', '\n'))
+            if (subResp.code != 200 || subResp.body.isBlank()) return false
+            val subDecoded = (if (!embedToken.isNullOrBlank()) {
+                decodePlaylistBody(subResp.body, embedToken)
+            } else {
+                subResp.body
+            })?.trimStart('\uFEFF', ' ', '\t', '\r', '\n').orEmpty()
+            return isValidPlayableHlsManifest(subDecoded)
         }
 
         val isThirdPartyImageCdn = resolvedFirst.contains("ibyteimg.com", ignoreCase = true) ||
@@ -709,6 +749,9 @@ class KhoPhimResolver(
         // Valid PNG wrapper (`89 50 4E 47`) for tier=cdn
         val isPng = b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47
         if (isPng) return !tier.equals("clean", ignoreCase = true)
+
+        // AES-128 / SAMPLE-AES encrypted segments start with pseudo-random 16-byte ciphertext blocks (not 0x47)
+        if (hasSegmentEncryption) return true
 
         // Valid MPEG-TS (`0x47`) or fMP4 (`ftyp` / `styp` at bytes 4..7)
         if (b0 == 0x47) return true

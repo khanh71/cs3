@@ -128,7 +128,7 @@ class VSMOVStreamResolver(
     )
 
     private val inFlightLock = Any()
-    private val inFlightEmbeds = HashMap<String, Deferred<ResolvedVsmovStream?>>()
+    private val inFlightEmbeds = HashMap<String, FastHttpClient.CoalescedFlight<ResolvedVsmovStream?>>()
 
     @Volatile
     private var resolveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -413,23 +413,14 @@ class VSMOVStreamResolver(
     ): ResolvedVsmovStream? {
         val cleanEmbedUrl = normalizeHttpCandidate(embedUrl) ?: return null
         val key = "$cleanEmbedUrl|$movieSlug"
-        val deferred = synchronized(inFlightLock) {
-            inFlightEmbeds[key] ?: run {
-                lateinit var created: Deferred<ResolvedVsmovStream?>
-                created = ensureResolveScope().async {
-                    try {
-                        resolveVsmovEmbedInternal(cleanEmbedUrl, movieSlug, timeoutSec, maxAttempts)
-                    } finally {
-                        synchronized(inFlightLock) {
-                            inFlightEmbeds.remove(key, created)
-                        }
-                    }
-                }
-                inFlightEmbeds[key] = created
-                created
-            }
+        return FastHttpClient.awaitCoalescedFlight(
+            key = key,
+            lock = inFlightLock,
+            map = inFlightEmbeds,
+            scopeProvider = ::ensureResolveScope,
+        ) {
+            resolveVsmovEmbedInternal(cleanEmbedUrl, movieSlug, timeoutSec, maxAttempts)
         }
-        return deferred.await()
     }
 
     private suspend fun resolveVsmovEmbedInternal(

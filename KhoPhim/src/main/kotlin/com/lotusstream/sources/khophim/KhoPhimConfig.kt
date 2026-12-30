@@ -95,8 +95,7 @@ object KhoPhimConfig {
     @Volatile
     private var cachedDiscoveredKey: DiscoveredKeyEntry? = null
 
-    @Volatile
-    private var inFlightDiscovery: Deferred<String?>? = null
+    private val inFlightDiscovery = HashMap<String, FastHttpClient.CoalescedFlight<String?>>(2)
 
     @Volatile
     private var discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -118,8 +117,7 @@ object KhoPhimConfig {
 
     fun shutdown() {
         synchronized(discoveryLock) {
-            inFlightDiscovery?.cancel()
-            inFlightDiscovery = null
+            inFlightDiscovery.clear()
             discoveryScope.cancel()
         }
         appContextRef = null
@@ -418,52 +416,45 @@ object KhoPhimConfig {
             }
         }
 
-        var immediate: String? = null
-        val deferred: Deferred<String?>? = synchronized(discoveryLock) {
-            val recheckNow = System.currentTimeMillis()
-            val cur = cachedDiscoveredKey
-            if (forceRefresh) {
+        if (forceRefresh) {
+            synchronized(discoveryLock) {
+                val recheckNow = System.currentTimeMillis()
+                val cur = cachedDiscoveredKey
                 if (cur != null && failedToken != null && cur.token != failedToken && recheckNow < cur.expiresAtMs) {
-                    immediate = cur.token
-                    return@synchronized null
+                    return cur.token
                 }
                 if (failedToken == null || cur?.token == failedToken) {
                     cachedDiscoveredKey = null
                 }
-            } else if (cur != null && recheckNow < cur.expiresAtMs) {
-                immediate = cur.token
-                return@synchronized null
-            }
-
-            inFlightDiscovery?.takeIf { !it.isCancelled } ?: run {
-                lateinit var created: Deferred<String?>
-                created = ensureDiscoveryScope().async {
-                    try {
-                        fetchPublicKeyFromDocs(docsUrl, httpFetcher)?.also { key ->
-                            synchronized(discoveryLock) {
-                                cachedDiscoveredKey = DiscoveredKeyEntry(
-                                    token = key,
-                                    expiresAtMs = System.currentTimeMillis() + DISCOVERED_KEY_TTL_MS,
-                                )
-                            }
-                            persistDiscoveredKey(key)
-                        }
-                    } finally {
-                        synchronized(discoveryLock) {
-                            if (inFlightDiscovery === created) {
-                                inFlightDiscovery = null
-                            }
-                        }
-                    }
-                }
-                inFlightDiscovery = created
-                created
             }
         }
 
-        immediate?.let { return it }
         return try {
-            deferred?.await()
+            FastHttpClient.awaitCoalescedFlight(
+                key = docsUrl,
+                lock = discoveryLock,
+                map = inFlightDiscovery,
+                scopeProvider = ::ensureDiscoveryScope,
+                fastPathCheck = {
+                    val recheckNow = System.currentTimeMillis()
+                    val cur = cachedDiscoveredKey
+                    if (cur != null && recheckNow < cur.expiresAtMs && (!forceRefresh || (failedToken != null && cur.token != failedToken))) {
+                        cur.token
+                    } else {
+                        null
+                    }
+                },
+            ) {
+                fetchPublicKeyFromDocs(docsUrl, httpFetcher)?.also { key ->
+                    synchronized(discoveryLock) {
+                        cachedDiscoveredKey = DiscoveredKeyEntry(
+                            token = key,
+                            expiresAtMs = System.currentTimeMillis() + DISCOVERED_KEY_TTL_MS,
+                        )
+                    }
+                    persistDiscoveredKey(key)
+                }
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {

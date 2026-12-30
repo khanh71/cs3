@@ -206,11 +206,31 @@ class NguonCProvider(
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        api.prewarmExternalMetaBySlug(url)
-        val bundle = api.getFilmDetailBundle(url) ?: return null
-        val detail = bundle.detailResponse.movie ?: return null
+        val cachedBundle = api.getCachedFilmDetailBundle(url)
+        val prewarmHandle = if (cachedBundle == null) {
+            api.prewarmExternalMetaBySlug(url)
+        } else {
+            null
+        }
+        val bundle = cachedBundle ?: api.getFilmDetailBundle(url)
+        if (bundle == null) {
+            prewarmHandle?.cancel()
+            return null
+        }
+        val detail = bundle.detailResponse.movie
+        if (detail == null) {
+            prewarmHandle?.cancel()
+            return null
+        }
         val refs = bundle.externalRefs
         val preparsed = NguonCParser.preparseDetail(detail, tmdbTypeHint = refs.tmdbType)
+        if (prewarmHandle != null) {
+            val mismatched = (preparsed.isSeries && prewarmHandle.kind == NguonCApi.PrewarmKind.FULL_MOVIE_BUNDLE) ||
+                (!preparsed.isSeries && prewarmHandle.kind == NguonCApi.PrewarmKind.FULL_SERIES_BUNDLE)
+            if (mismatched) {
+                prewarmHandle.cancel()
+            }
+        }
         val externalMeta = api.fetchExternalMeta(detail, preparsed.isSeries, preparsed, refs)
         return toLoadResponse(
             detail = detail,
@@ -258,7 +278,9 @@ class NguonCProvider(
 
         // Decode only the highest-priority / selected source first and emit immediately upon resolution;
         // lazily fall back to secondary/backup servers only if the primary source fails to yield a playable link.
-        for (source in orderedSources) {
+        // For multi-audio single movies (`!isCasting`), any remaining distinct audio tracks (`Lồng Tiếng` /
+        // `Thuyết Minh` / `Phụ Đề`) are exposed via zero-HTTP lazy loopback links so ExoPlayer can switch audio.
+        for ((idx, source) in orderedSources.withIndex()) {
             try {
                 val ok = resolver.resolveSourceAndEmit(
                     providerName = name,
@@ -270,6 +292,23 @@ class NguonCProvider(
                     callback = immediateLinkCallback,
                 )
                 if (ok && emittedAny.get()) {
+                    if (!isCasting && idx + 1 < orderedSources.size) {
+                        val emittedKinds = HashSet<NguonCParser.AudioServerKind>(4)
+                        emittedKinds.add(NguonCParser.classifyServerKind(source.serverName))
+                        for (nextIdx in (idx + 1) until orderedSources.size) {
+                            val altSource = orderedSources[nextIdx]
+                            val altKind = NguonCParser.classifyServerKind(altSource.serverName)
+                            if (altKind != NguonCParser.AudioServerKind.TRAILER && emittedKinds.add(altKind)) {
+                                resolver.emitLazyStreamCSourceIfEligible(
+                                    providerName = name,
+                                    movieSlug = payload.movieSlug,
+                                    qualityHint = payload.quality,
+                                    source = altSource,
+                                    callback = immediateLinkCallback,
+                                )
+                            }
+                        }
+                    }
                     return true
                 }
             } catch (ce: CancellationException) {

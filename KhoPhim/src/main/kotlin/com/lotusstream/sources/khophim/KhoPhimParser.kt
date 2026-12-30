@@ -427,9 +427,7 @@ object KhoPhimParser {
         var total: Int? = null
         var items: List<KhoPhimMovieListItemDto>? = null
 
-        while (p.nextToken() != JsonToken.END_OBJECT) {
-            val f = p.currentName ?: continue
-            val t = p.nextToken() ?: break
+        FastHttpClient.forEachObjectField(p) { f, t ->
             when (f) {
                 "status" -> status = NguonCParser.readTrimmedScalar(p, t)
                 "page" -> page = FastHttpClient.readNullableInt(p, t)
@@ -498,9 +496,7 @@ object KhoPhimParser {
         var episodeCurrent: Int? = null
         var latestEpisode: String? = null
 
-        while (p.nextToken() != JsonToken.END_OBJECT) {
-            val f = p.currentName ?: continue
-            val t = p.nextToken() ?: break
+        FastHttpClient.forEachObjectField(p) { f, t ->
             when (f) {
                 "item_type" -> itemType = NguonCParser.readTrimmedScalar(p, t)
                 "id" -> id = FastHttpClient.readNullableLong(p, t)
@@ -776,13 +772,18 @@ object KhoPhimParser {
             detail.directors?.any { !it.name?.trim().isNullOrEmpty() } == true
     }
 
-    internal fun hasCompleteMovieMetadata(detail: KhoPhimMovieDetailDto): Boolean {
+    internal fun hasCompleteMovieMetadata(
+        detail: KhoPhimMovieDetailDto,
+        precleanedDescription: String? = null,
+        hasPrecleanedDescription: Boolean = false,
+    ): Boolean {
         val hasVoteAverage = (detail.voteAverage ?: 0.0) in 0.1..10.0
         if (!hasVoteAverage) return false
         val hasActors = detail.actors?.any { !it.name?.trim().isNullOrEmpty() } == true
         if (!hasActors) return false
         if (detail.backdropUrl == null) return false
-        if (cleanKhoPhimDescription(detail.description) == null) return false
+        val cleanedDesc = if (hasPrecleanedDescription) precleanedDescription else cleanKhoPhimDescription(detail.description)
+        if (cleanedDesc == null) return false
         if (NguonCParser.parseDurationMinutes(detail.duration) == null) return false
         return true
     }
@@ -832,6 +833,8 @@ object KhoPhimParser {
         isSeries: Boolean,
         enrichedMeta: KhoPhimEnricher.EnrichedMeta? = null,
         skipEpisodesForSingleMovie: Boolean = false,
+        precleanedDescription: String? = null,
+        hasPrecleanedDescription: Boolean = false,
     ): LoadResponse? {
         val slug = detail.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val rawMovieId = detail.rawMovieId ?: detail.fallbackId ?: return null
@@ -852,7 +855,8 @@ object KhoPhimParser {
         val yearVal = NguonCParser.parseYear(detail.year)
 
         // Description fallback: KhoPhim cleaned HTML -> TMDB vi-VN -> TMDB en-US -> Cinemeta
-        val plot = cleanKhoPhimDescription(detail.description) ?: enrichedMeta?.overview
+        val cleanedDetailDesc = if (hasPrecleanedDescription) precleanedDescription else cleanKhoPhimDescription(detail.description)
+        val plot = cleanedDetailDesc ?: enrichedMeta?.overview
 
         val scoreDouble = detail.voteAverage?.takeIf { it in 0.1..10.0 }
             ?: enrichedMeta?.scoreOutOf10?.takeIf { it in 0.1..10.0 }

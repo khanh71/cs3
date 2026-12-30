@@ -128,7 +128,7 @@ class NguonCResolver(
     )
 
     private val inFlightLock = Any()
-    private val inFlightEmbeds = HashMap<String, Deferred<ResolvedStream?>>()
+    private val inFlightEmbeds = HashMap<String, FastHttpClient.CoalescedFlight<ResolvedStream?>>()
 
     @Volatile
     private var resolveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -250,6 +250,49 @@ class NguonCResolver(
         return emitted
     }
 
+    /**
+     * Emits a zero-HTTP lazy loopback HLS link for a secondary distinct-language StreamC embed
+     * on multi-audio single movies (`!isCasting`), deferring StreamC bootstrap + AES-GCM playlist
+     * decryption until the user explicitly selects that audio track in ExoPlayer.
+     */
+    suspend fun emitLazyStreamCSourceIfEligible(
+        providerName: String,
+        movieSlug: String,
+        qualityHint: String?,
+        source: FilmServerSource,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        if (!source.m3u8.isNullOrBlank()) return false
+        val embedUrl = normalizeCandidateUrl(source.embed) ?: return false
+        if (!isStreamCEmbed(embedUrl)) return false
+
+        val qualityValue = NguonCParser.parseQualityPixelValue(qualityHint)
+        val linkLabel = "$providerName - ${NguonCParser.normalizeServerDisplayName(source.serverName)}"
+        val movieReferrer = if (movieSlug.isNotBlank()) "$siteUrl/phim/$movieSlug" else "$siteUrl/"
+        val lazyUrl = LocalHlsProxy.registerLazyDelegate(
+            dedupKey = "$embedUrl|$movieSlug",
+            referer = movieReferrer,
+            userAgent = NguonCApi.USER_AGENT,
+        ) {
+            kotlinx.coroutines.runBlocking {
+                resolveStreamCEmbed(embedUrl, movieSlug, isCasting = false)?.url
+            }
+        }
+        callback.invoke(
+            newExtractorLink(
+                source = linkLabel,
+                name = linkLabel,
+                url = lazyUrl,
+                type = ExtractorLinkType.M3U8,
+            ) {
+                this.referer = ""
+                this.quality = qualityValue
+                this.headers = emptyMap()
+            }
+        )
+        return true
+    }
+
     private suspend fun emitResolvedStream(
         linkLabel: String,
         qualityValue: Int,
@@ -285,23 +328,14 @@ class NguonCResolver(
     ): ResolvedStream? {
         val cleanEmbedUrl = normalizeCandidateUrl(embedUrl) ?: return null
         val key = "$isCasting|$cleanEmbedUrl|$movieSlug"
-        val deferred = synchronized(inFlightLock) {
-            inFlightEmbeds[key] ?: run {
-                lateinit var created: Deferred<ResolvedStream?>
-                created = ensureResolveScope().async {
-                    try {
-                        resolveStreamCEmbedInternal(cleanEmbedUrl, movieSlug, isCasting)
-                    } finally {
-                        synchronized(inFlightLock) {
-                            inFlightEmbeds.remove(key, created)
-                        }
-                    }
-                }
-                inFlightEmbeds[key] = created
-                created
-            }
+        return FastHttpClient.awaitCoalescedFlight(
+            key = key,
+            lock = inFlightLock,
+            map = inFlightEmbeds,
+            scopeProvider = ::ensureResolveScope,
+        ) {
+            resolveStreamCEmbedInternal(cleanEmbedUrl, movieSlug, isCasting)
         }
-        return deferred.await()
     }
 
     private suspend fun resolveStreamCEmbedInternal(
@@ -417,37 +451,35 @@ class NguonCResolver(
         fallbackVideoHash: String,
         isCasting: Boolean,
     ): ResolvedStream? {
-        // Request standard native HLS playlist (omitting `playlist_format: "aesgcm-v2"` so StreamC
-        // returns `playlistFormat: "hls"` directly playable by Android ExoPlayer).
-        val jsonBody = mapOf(
-            "action" to "bootstrap",
-            "referrer" to movieReferrer.take(4096),
-            "frame_origins" to listOf(siteUrl),
-            "request_grant" to true,
-            "pretty_url" to true,
-            "path_chunks" to true,
-        ).toJson()
+        // StreamC R25 (`SECURITY 02F`) requires `playlist_format: "aesgcm-v2"` for Android/non-Apple User-Agents
+        // (returning HTTP 403 `{"error":"native_unsupported"}` when omitted) and issues `preissued.s02d`
+        // (`X-Stream-Proof` + `X-Stream-Ticket`) required on the signed playlist GET.
+        // For Chromecast / external casting (`isCasting == true`), use iOS Safari UA + `playlist_format: "hls"`
+        // so StreamC issues a direct unencrypted `#EXTM3U` manifest without `127.0.0.1` loopback dependence.
+        val requestUa = if (isCasting) IOS_SAFARI_USER_AGENT else NguonCApi.USER_AGENT
+        val requestedFormat = if (isCasting) "hls" else "aesgcm-v2"
 
-        val postResp = try {
-            httpPostJson(
-                url = apiUrl,
-                jsonBody = jsonBody,
-                headers = mapOf(
-                    "User-Agent" to NguonCApi.USER_AGENT,
-                    "Accept" to "application/json",
-                    "Origin" to origin,
-                    "Referer" to embedUrl,
-                ),
-                timeoutSec = RESOLVE_TIMEOUT_SECONDS,
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: IOException) {
-            return null
-        } catch (e: Exception) {
-            logError(e)
-            return null
-        }
+        val postResp = executeBootstrapPostAttempt(
+            apiUrl = apiUrl,
+            embedUrl = embedUrl,
+            origin = origin,
+            movieReferrer = movieReferrer,
+            userAgent = requestUa,
+            playlistFormat = requestedFormat,
+        )?.let { firstResp ->
+            if (firstResp.code == 403 && !isCasting && firstResp.body.contains("unsupported", ignoreCase = true)) {
+                executeBootstrapPostAttempt(
+                    apiUrl = apiUrl,
+                    embedUrl = embedUrl,
+                    origin = origin,
+                    movieReferrer = movieReferrer,
+                    userAgent = requestUa,
+                    playlistFormat = null,
+                ) ?: firstResp
+            } else {
+                firstResp
+            }
+        } ?: return null
 
         if (postResp.code != 200 || postResp.body.isBlank()) return null
 
@@ -462,6 +494,17 @@ class NguonCResolver(
         val resolvedHash = envelope.video?.takeIf { it.isNotBlank() } ?: fallbackVideoHash
         val subtitles = extractSubtitles(envelope, origin)
 
+        val proof = envelope.preissued?.s02d?.proof?.trim()?.takeIf { it.isNotEmpty() }
+        val ticket = envelope.preissued?.s02d?.ticket?.trim()?.takeIf { it.isNotEmpty() }
+        val sessionHeaders = if (proof != null && ticket != null) {
+            mapOf(
+                "X-Stream-Proof" to proof,
+                "X-Stream-Ticket" to ticket,
+            )
+        } else {
+            emptyMap()
+        }
+
         return verifyOrDecryptPlaylistUrl(
             playlistUrl = playlistUrl,
             origin = origin,
@@ -469,7 +512,50 @@ class NguonCResolver(
             videoHash = resolvedHash,
             subtitles = subtitles,
             isCasting = isCasting,
+            userAgent = requestUa,
+            sessionHeaders = sessionHeaders,
         )
+    }
+
+    private suspend fun executeBootstrapPostAttempt(
+        apiUrl: String,
+        embedUrl: String,
+        origin: String,
+        movieReferrer: String,
+        userAgent: String,
+        playlistFormat: String?,
+    ): TransportResponse? {
+        val payloadMap = LinkedHashMap<String, Any>(8).apply {
+            put("action", "bootstrap")
+            put("referrer", movieReferrer.take(4096))
+            put("frame_origins", listOf(siteUrl))
+            put("request_grant", true)
+            if (playlistFormat != null) {
+                put("playlist_format", playlistFormat)
+            }
+            put("pretty_url", true)
+            put("path_chunks", true)
+        }
+        return try {
+            httpPostJson(
+                url = apiUrl,
+                jsonBody = payloadMap.toJson(),
+                headers = mapOf(
+                    "User-Agent" to userAgent,
+                    "Accept" to "application/json",
+                    "Origin" to origin,
+                    "Referer" to embedUrl,
+                ),
+                timeoutSec = RESOLVE_TIMEOUT_SECONDS,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            null
+        } catch (e: Exception) {
+            logError(e)
+            null
+        }
     }
 
     internal fun parseAndOpenBootstrapEnvelope(rawJson: String, apiUrl: String): StreamCBootstrapEnvelope? {
@@ -534,15 +620,19 @@ class NguonCResolver(
         videoHash: String,
         subtitles: List<Pair<String, String>>,
         isCasting: Boolean,
+        userAgent: String = NguonCApi.USER_AGENT,
+        sessionHeaders: Map<String, String> = emptyMap(),
     ): ResolvedStream? {
+        val getHeaders = LinkedHashMap<String, String>(4 + sessionHeaders.size).apply {
+            put("User-Agent", userAgent)
+            put("Referer", embedUrl)
+            put("Origin", origin)
+            putAll(sessionHeaders)
+        }
         val plResp = try {
             httpGet(
                 url = playlistUrl,
-                headers = mapOf(
-                    "User-Agent" to NguonCApi.USER_AGENT,
-                    "Referer" to embedUrl,
-                    "Origin" to origin,
-                ),
+                headers = getHeaders,
                 timeoutSec = RESOLVE_TIMEOUT_SECONDS,
             )
         } catch (ce: CancellationException) {
@@ -558,10 +648,13 @@ class NguonCResolver(
         val effectivePlaylistUrl = plResp.finalUrl.takeIf { isHttpUrl(it) } ?: playlistUrl
         val body = plResp.body.trim()
 
-        val playbackHeaders = mapOf(
-            "User-Agent" to NguonCApi.USER_AGENT,
-            "Origin" to origin,
-        )
+        val playbackHeaders = LinkedHashMap<String, String>(2 + sessionHeaders.size).apply {
+            put("User-Agent", userAgent)
+            put("Origin", origin)
+            if (isCasting && sessionHeaders.isNotEmpty()) {
+                putAll(sessionHeaders)
+            }
+        }
 
         if (body.contains("#ENC-AESGCM")) {
             // Chromecast / external cast receivers cannot reach local 127.0.0.1 decrypted proxy
@@ -572,8 +665,9 @@ class NguonCResolver(
                 rawM3u8 = decrypted,
                 basePlaylistUrl = effectivePlaylistUrl,
                 referer = "$origin/",
-                userAgent = NguonCApi.USER_AGENT,
+                userAgent = userAgent,
                 videoHash = videoHash,
+                extraPlaylistHeaders = sessionHeaders,
             )
             return ResolvedStream(
                 url = proxiedUrl,
@@ -592,14 +686,15 @@ class NguonCResolver(
                     rawM3u8 = body,
                     basePlaylistUrl = effectivePlaylistUrl,
                     referer = "$origin/",
-                    userAgent = NguonCApi.USER_AGENT,
+                    userAgent = userAgent,
                     videoHash = videoHash,
+                    extraPlaylistHeaders = sessionHeaders,
                 )
             }
             return ResolvedStream(
                 url = playbackUrl,
                 type = ExtractorLinkType.M3U8,
-                referer = "$origin/",
+                referer = if (isCasting) embedUrl else "$origin/",
                 headers = if (isCasting) playbackHeaders else emptyMap(),
                 subtitles = subtitles,
             )
@@ -697,11 +792,13 @@ class NguonCResolver(
 
     companion object {
         private const val RESOLVE_TIMEOUT_SECONDS = 15L
+        private const val IOS_SAFARI_USER_AGENT =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val STREAM_DERIVE_KEY = "stream-derive-v1".toByteArray(StandardCharsets.UTF_8)
 
         private val BOOTSTRAP_SCRIPT_REGEX = Regex(
-            """<script\s+id=["']stream-bootstrap["'][^>]*>([\s\S]*?)</script>""",
+            """<script\s+id=["'](?:stream-bootstrap|html04-pending)["'][^>]*>([\s\S]*?)</script>""",
             RegexOption.IGNORE_CASE,
         )
         private val DATA_OBF_REGEX = Regex("""data-obf=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
@@ -804,19 +901,31 @@ class NguonCResolver(
 
         internal fun decryptAesGcmPlaylist(encryptedPlaylist: String, videoHash: String): String {
             var ivHex: String? = null
-            var dataB64: String? = null
+            var singleLineB64: String? = null
+            var multiLineB64: StringBuilder? = null
 
             for (line in encryptedPlaylist.lineSequence()) {
                 val trimmed = line.trim()
                 if (trimmed.contains("#ENC-AESGCM")) {
                     ENC_IV_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { ivHex = it }
                 } else if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-                    dataB64 = trimmed
+                    if (singleLineB64 == null && multiLineB64 == null) {
+                        singleLineB64 = trimmed
+                    } else {
+                        val sb = multiLineB64 ?: StringBuilder(singleLineB64!!.length + trimmed.length + 64)
+                            .append(singleLineB64)
+                            .also {
+                                multiLineB64 = it
+                                singleLineB64 = null
+                            }
+                        sb.append(trimmed)
+                    }
                 }
             }
 
             val validIv = ivHex?.takeIf { it.length >= 24 } ?: throw IllegalArgumentException("Missing AES-GCM IV")
-            val validData = dataB64 ?: throw IllegalArgumentException("Missing AES-GCM ciphertext")
+            val validData = singleLineB64 ?: multiLineB64?.toString()
+                ?: throw IllegalArgumentException("Missing AES-GCM ciphertext")
 
             val key = hmacSha256(
                 key = STREAM_DERIVE_KEY,
@@ -824,7 +933,7 @@ class NguonCResolver(
             )
             return aesGcmDecrypt(
                 key = key,
-                iv = hexToBytes(validIv),
+                iv = hexToBytes(validIv.substring(0, 24)),
                 ciphertext = base64DecodeBytes(validData),
                 aad = null,
             )
@@ -910,6 +1019,16 @@ data class StreamCPreissued(
     @JsonProperty("playlistFormat") val playlistFormat: String? = null,
     @JsonProperty("issuedAt") val issuedAt: Long? = null,
     @JsonProperty("expiresAt") val expiresAt: Long? = null,
+    @JsonProperty("s02d") val s02d: StreamCS02d? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class StreamCS02d(
+    @JsonProperty("id") val id: String? = null,
+    @JsonProperty("proof") val proof: String? = null,
+    @JsonProperty("ticket") val ticket: String? = null,
+    @JsonProperty("seconds") val seconds: Int? = null,
+    @JsonProperty("native") val native: Boolean? = null,
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)

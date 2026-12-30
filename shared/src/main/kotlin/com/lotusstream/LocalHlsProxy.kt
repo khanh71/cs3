@@ -38,12 +38,10 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
 
     const val PORT_NGUONC = 43829
     const val PORT_KKPHIM = 43830
-    const val PORT_VSMOV = 43831
-    const val PORT_KHOPHIM = 43832
 
     private const val PLAYLIST_TTL_MS = 6 * 60 * 60 * 1000L
     private const val CLEANUP_INTERVAL_MS = 30_000L
-    private const val MAX_STORED_PLAYLISTS = 64
+    private const val MAX_STORED_PLAYLISTS = 48
     private const val PROXY_MAX_WORKER_THREADS = 16
     private const val PROXY_QUEUE_CAPACITY = 256
     private val PREFERRED_PORTS = intArrayOf(43829, 43830, 43831, 43832, 43833, 43834, 43835, 43836)
@@ -79,10 +77,12 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
 
     fun start(): Int = runCatching { ensureStarted() }.getOrDefault(-1)
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
-            cleanupExpired(force = true)
+        when (FastHttpClient.classifyTrimMemory(level)) {
+            FastHttpClient.TrimAction.CLEAR_ALL -> trimPlaylistsToMax(keepCount = 2)
+            FastHttpClient.TrimAction.TRIM_PARTIAL -> trimPlaylistsToMax(keepCount = 6)
+            FastHttpClient.TrimAction.PURGE_EXPIRED -> cleanupExpired(force = true)
+            FastHttpClient.TrimAction.NONE -> {}
         }
     }
 
@@ -101,7 +101,6 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
         }
         playlists.clear()
         subPlaylistIds.clear()
-        subPlaylistLocks.clear()
         lazyPlaylistIds.clear()
     }
 
@@ -115,6 +114,8 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
         val adFilterEnabled: Boolean = false,
         val proxyDisguisedSegmentsOnly: Boolean = false,
         val lazyTargetUrl: String? = null,
+        @Volatile var lazyDelegateUrlSupplier: (() -> String?)? = null,
+        @Volatile var extraPlaylistHeaders: Map<String, String> = emptyMap(),
         @Volatile var lastAccessedAtMs: Long = System.currentTimeMillis(),
     ) {
         fun touch() {
@@ -124,8 +125,13 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
 
     private val playlists = ConcurrentHashMap<String, StoredPlaylist>()
     private val subPlaylistIds = ConcurrentHashMap<String, String>()
-    private val subPlaylistLocks = ConcurrentHashMap<String, Any>()
+    // Fixed 16-way lock striping: 100% Android API 21 compatible (zero `computeIfAbsent` / `java.util.function.Function`)
+    // and zero orphaned lock leaks on failed sub-playlist fetches.
+    private val subPlaylistStripedLocks = Array(16) { Any() }
     private val lazyPlaylistIds = ConcurrentHashMap<String, String>()
+
+    private fun subPlaylistLockFor(key: String): Any =
+        subPlaylistStripedLocks[(key.hashCode() and 0x7FFF_FFFF) and 15]
 
     private val proxyClientLock = Any()
 
@@ -181,6 +187,7 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
         videoHash: String = "",
         adFilterEnabled: Boolean = false,
         proxyDisguisedSegmentsOnly: Boolean = false,
+        extraPlaylistHeaders: Map<String, String> = emptyMap(),
     ): String {
         val localPort = ensureStarted()
         cleanupExpired(force = false)
@@ -209,6 +216,7 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
             videoHash = videoHash,
             adFilterEnabled = adFilterEnabled,
             proxyDisguisedSegmentsOnly = proxyDisguisedSegmentsOnly,
+            extraPlaylistHeaders = extraPlaylistHeaders,
         )
         return "http://127.0.0.1:$localPort/pl.m3u8?id=$id"
     }
@@ -253,6 +261,45 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
             lazyTargetUrl = targetPlaylistUrl,
         )
         lazyPlaylistIds[dedupKey] = id
+        return "http://127.0.0.1:$localPort/pl.m3u8?id=$id"
+    }
+
+    /**
+     * Registers a zero-HTTP lazy StreamC/embed resolver callback that is only invoked if ExoPlayer
+     * actually selects and opens this secondary audio track (`Lồng Tiếng` / `Thuyết Minh` / `Phụ Đề`).
+     */
+    fun registerLazyDelegate(
+        dedupKey: String,
+        referer: String,
+        userAgent: String = NguonCApi.USER_AGENT,
+        delegateUrlSupplier: () -> String?,
+    ): String {
+        val localPort = ensureStarted()
+        cleanupExpired(force = false)
+
+        val fullKey = "delegate|$dedupKey"
+        lazyPlaylistIds[fullKey]?.let { existingId ->
+            val existing = playlists[existingId]
+            if (existing != null) {
+                existing.touch()
+                return "http://127.0.0.1:$localPort/pl.m3u8?id=$existingId"
+            } else {
+                lazyPlaylistIds.remove(fullKey, existingId)
+            }
+        }
+
+        val id = UUID.randomUUID().toString().replace("-", "")
+        val origin = NguonCResolver.extractOrigin(referer).orEmpty()
+        playlists[id] = StoredPlaylist(
+            contentBytes = EMPTY_BYTES,
+            segments = emptyList(),
+            referer = referer,
+            origin = origin,
+            userAgent = userAgent.ifBlank { NguonCApi.USER_AGENT },
+            videoHash = "",
+            lazyDelegateUrlSupplier = delegateUrlSupplier,
+        )
+        lazyPlaylistIds[fullKey] = id
         return "http://127.0.0.1:$localPort/pl.m3u8?id=$id"
     }
 
@@ -379,11 +426,23 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
             if (playlists.remove(oldestKey) == null) break
         }
 
+        pruneSecondaryIndexes()
+    }
+
+    private fun trimPlaylistsToMax(keepCount: Int) {
+        cleanupExpired(force = true)
+        val safeKeep = keepCount.coerceAtLeast(0)
+        while (playlists.size > safeKeep) {
+            val oldestKey = playlists.entries.minByOrNull { it.value.lastAccessedAtMs }?.key ?: break
+            if (playlists.remove(oldestKey) == null) break
+        }
+        pruneSecondaryIndexes()
+    }
+
+    private fun pruneSecondaryIndexes() {
         val subIter = subPlaylistIds.entries.iterator()
         while (subIter.hasNext()) {
-            val entry = subIter.next()
-            if (!playlists.containsKey(entry.value)) {
-                subPlaylistLocks.remove(entry.key)
+            if (!playlists.containsKey(subIter.next().value)) {
                 subIter.remove()
             }
         }
@@ -427,7 +486,7 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
             ?: return LoopbackHttpServer.writeSimpleStatus(output, 404, "Not Found", headOnly, keepAlive, "Playlist not found")
         entry.touch()
 
-        if (entry.contentBytes.isEmpty() && !entry.lazyTargetUrl.isNullOrBlank()) {
+        if (entry.contentBytes.isEmpty() && (!entry.lazyTargetUrl.isNullOrBlank() || entry.lazyDelegateUrlSupplier != null)) {
             val statusError = materializeLazyPlaylist(id, entry)
             if (statusError != null) {
                 return LoopbackHttpServer.writeSimpleStatus(output, statusError.first, "Upstream Error", headOnly, keepAlive, statusError.second)
@@ -447,9 +506,28 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
 
     private fun materializeLazyPlaylist(id: String, entry: StoredPlaylist): Pair<Int, String>? {
         if (entry.contentBytes.isNotEmpty()) return null
-        val targetUrl = entry.lazyTargetUrl ?: return 404 to "Missing playlist URL"
         synchronized(entry) {
             if (entry.contentBytes.isNotEmpty()) return null
+
+            val delegateSupplier = entry.lazyDelegateUrlSupplier
+            if (delegateSupplier != null) {
+                val resolvedProxyUrl = runCatching { delegateSupplier.invoke() }.getOrNull()
+                    ?: return 502 to "Upstream stream unavailable"
+                val delegatedId = LoopbackHttpServer.parseQuery(resolvedProxyUrl.substringAfter('?', ""))["id"].orEmpty()
+                val delegated = if (delegatedId.isNotEmpty()) playlists.remove(delegatedId) else null
+                if (delegated != null && delegated.contentBytes.isNotEmpty()) {
+                    entry.referer = delegated.referer
+                    entry.origin = delegated.origin
+                    entry.extraPlaylistHeaders = delegated.extraPlaylistHeaders
+                    entry.segments = delegated.segments
+                    entry.contentBytes = delegated.contentBytes
+                    entry.lazyDelegateUrlSupplier = null
+                    return null
+                }
+                return 502 to "Upstream playlist materialization failed"
+            }
+
+            val targetUrl = entry.lazyTargetUrl ?: return 404 to "Missing playlist URL"
 
             var attempt = 0
             var lastCode = 502
@@ -631,7 +709,7 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
             }
         }
 
-        val keyLock = subPlaylistLocks.computeIfAbsent(subCacheKey) { Any() }
+        val keyLock = subPlaylistLockFor(subCacheKey)
         val materializedResult: Result<ByteArray> = synchronized(keyLock) {
             subPlaylistIds[subCacheKey]?.let { existingChildId ->
                 playlists[existingChildId]?.let { existingChild ->
@@ -641,9 +719,19 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
             }
 
             val referer = parent?.referer.orEmpty()
-            val origin = parent?.origin ?: NguonCResolver.extractOrigin(targetUrl).orEmpty()
+            val targetOrigin = NguonCResolver.extractOrigin(targetUrl).orEmpty()
+            val origin = parent?.origin?.takeIf { it.isNotBlank() } ?: targetOrigin
             val ua = parent?.userAgent ?: NguonCApi.USER_AGENT
             val videoHash = parent?.videoHash.orEmpty()
+            val extraHeaders = if (parent != null &&
+                parent.extraPlaylistHeaders.isNotEmpty() &&
+                targetOrigin.isNotEmpty() &&
+                targetOrigin.equals(parent.origin, ignoreCase = true)
+            ) {
+                parent.extraPlaylistHeaders
+            } else {
+                emptyMap()
+            }
 
             val reqBuilder = Request.Builder()
                 .url(targetUrl)
@@ -651,6 +739,9 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
                 .get()
             if (referer.isNotBlank()) reqBuilder.header("Referer", referer)
             if (origin.isNotBlank()) reqBuilder.header("Origin", origin)
+            for ((hk, hv) in extraHeaders) {
+                reqBuilder.header(hk, hv)
+            }
 
             getProxyClient().newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
@@ -675,6 +766,7 @@ object LocalHlsProxy : FastHttpClient.MemoryTrimmable {
                     videoHash = videoHash,
                     adFilterEnabled = parent?.adFilterEnabled ?: false,
                     proxyDisguisedSegmentsOnly = parent?.proxyDisguisedSegmentsOnly ?: false,
+                    extraPlaylistHeaders = extraHeaders,
                 )
                 val childId = LoopbackHttpServer.parseQuery(childProxyUrl.substringAfter('?', ""))["id"].orEmpty()
                 if (childId.isNotEmpty()) {

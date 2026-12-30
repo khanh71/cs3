@@ -91,8 +91,13 @@ object VSMOVStreamProxy : FastHttpClient.MemoryTrimmable {
 
     private val playlists = ConcurrentHashMap<String, StoredPlaylist>()
     private val subPlaylistIds = ConcurrentHashMap<String, String>()
-    private val subPlaylistLocks = ConcurrentHashMap<String, Any>()
+    // Fixed 16-way striped locks: Android API 21 safe (zero `computeIfAbsent` / `java.util.function.Function`)
+    // and zero orphaned lock retention on failed sub-playlist requests.
+    private val subPlaylistStripedLocks = Array(16) { Any() }
     private val subtitles = ConcurrentHashMap<String, StoredSubtitle>()
+
+    private fun subPlaylistLockFor(key: String): Any =
+        subPlaylistStripedLocks[(key.hashCode() and 0x7FFF_FFFF) and 15]
     private val subtitleUrlToId = ConcurrentHashMap<String, String>()
     private val subtitleByteCacheLock = Any()
     private val subtitleByteLru = LinkedHashMap<String, Int>(32, 0.75f, true)
@@ -152,20 +157,33 @@ object VSMOVStreamProxy : FastHttpClient.MemoryTrimmable {
 
     fun start(): Int = runCatching { ensureStarted() }.getOrDefault(-1)
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
-        when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
-                cleanupExpired(force = true)
+        when (FastHttpClient.classifyTrimMemory(level)) {
+            FastHttpClient.TrimAction.CLEAR_ALL -> {
+                trimPlaylistsToMax(keepCount = 2)
                 clearCachedSubtitleBytes()
             }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
-                cleanupExpired(force = true)
+            FastHttpClient.TrimAction.TRIM_PARTIAL -> {
+                trimPlaylistsToMax(keepCount = 6)
                 trimSubtitleByteCacheTo(MAX_CACHED_SUBTITLE_BYTES / 4)
             }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> cleanupExpired(force = true)
+            FastHttpClient.TrimAction.PURGE_EXPIRED -> cleanupExpired(force = true)
+            FastHttpClient.TrimAction.NONE -> {}
+        }
+    }
+
+    private fun trimPlaylistsToMax(keepCount: Int) {
+        cleanupExpired(force = true)
+        val safeKeep = keepCount.coerceAtLeast(0)
+        while (playlists.size > safeKeep) {
+            val oldestKey = playlists.entries.minByOrNull { it.value.lastAccessedAtMs }?.key ?: break
+            if (playlists.remove(oldestKey) == null) break
+        }
+        val subPlIter = subPlaylistIds.entries.iterator()
+        while (subPlIter.hasNext()) {
+            if (!playlists.containsKey(subPlIter.next().value)) {
+                subPlIter.remove()
+            }
         }
     }
 
@@ -206,7 +224,6 @@ object VSMOVStreamProxy : FastHttpClient.MemoryTrimmable {
         }
         playlists.clear()
         subPlaylistIds.clear()
-        subPlaylistLocks.clear()
         subtitles.clear()
         subtitleUrlToId.clear()
         synchronized(subtitleByteCacheLock) {
@@ -612,7 +629,6 @@ object VSMOVStreamProxy : FastHttpClient.MemoryTrimmable {
         while (subPlIter.hasNext()) {
             val entry = subPlIter.next()
             if (!playlists.containsKey(entry.value)) {
-                subPlaylistLocks.remove(entry.key)
                 subPlIter.remove()
             }
         }
@@ -740,7 +756,7 @@ object VSMOVStreamProxy : FastHttpClient.MemoryTrimmable {
             }
         }
 
-        val keyLock = subPlaylistLocks.computeIfAbsent(subCacheKey) { Any() }
+        val keyLock = subPlaylistLockFor(subCacheKey)
         val materializedResult: Result<ByteArray> = synchronized(keyLock) {
             subPlaylistIds[subCacheKey]?.let { existingChildId ->
                 playlists[existingChildId]?.let { existingChild ->

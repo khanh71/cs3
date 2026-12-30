@@ -1,7 +1,7 @@
 import java.io.StringReader
 import java.util.Properties
 
-version = 2
+version = 3
 
 // Configuration-Cache-compatible lazy providers for local.properties, -P properties, and environment variables
 val localPropertiesProvider = providers

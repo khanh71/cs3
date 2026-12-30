@@ -216,27 +216,33 @@ class KhoPhimEnricher(
         }
     }
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
-        when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+        when (FastHttpClient.classifyTrimMemory(level)) {
+            FastHttpClient.TrimAction.CLEAR_ALL -> {
                 synchronized(enrichCacheLock) { enrichCache.clear() }
                 synchronized(httpCacheLock) { httpCache.clear() }
             }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+            FastHttpClient.TrimAction.TRIM_PARTIAL -> {
                 purgeExpiredCaches()
+                synchronized(enrichCacheLock) {
+                    val keepEnrich = MAX_ENRICH_CACHE_ENTRIES / 3
+                    val it = enrichCache.entries.iterator()
+                    while (enrichCache.size > keepEnrich && it.hasNext()) {
+                        it.next()
+                        it.remove()
+                    }
+                }
                 synchronized(httpCacheLock) {
-                    val keep = MAX_HTTP_CACHE_ENTRIES / 3
+                    val keepHttp = MAX_HTTP_CACHE_ENTRIES / 3
                     val it = httpCache.entries.iterator()
-                    while (httpCache.size > keep && it.hasNext()) {
+                    while (httpCache.size > keepHttp && it.hasNext()) {
                         it.next()
                         it.remove()
                     }
                 }
             }
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> purgeExpiredCaches()
+            FastHttpClient.TrimAction.PURGE_EXPIRED -> purgeExpiredCaches()
+            FastHttpClient.TrimAction.NONE -> {}
         }
     }
 

@@ -44,9 +44,7 @@ class ApiErrorDetailDeserializer : JsonDeserializer<String?>() {
             }
             JsonToken.START_OBJECT -> {
                 var msg: String? = null
-                while (p.nextToken() != JsonToken.END_OBJECT) {
-                    val field = p.currentName ?: continue
-                    val valTok = p.nextToken() ?: break
+                FastHttpClient.forEachObjectField(p) { field, valTok ->
                     if ((field == "msg" || field == "message" || field == "detail") && msg == null) {
                         msg = readErrorDetailToken(p, valTok)
                     } else if (valTok == JsonToken.START_OBJECT || valTok == JsonToken.START_ARRAY) {

@@ -334,14 +334,6 @@ class VSMOVAdapter(
         return parseCachedDetailBundle(cachedEntry)
     }
 
-    override fun prefetchCatalogPage(endpointPath: String, page: Int) {
-        ensureIoScope().launch { runCatching { getFilmsByCatalog(endpointPath, page) } }
-    }
-
-    override fun prefetchSearchPage(keyword: String, page: Int) {
-        ensureIoScope().launch { runCatching { searchFilms(keyword, page) } }
-    }
-
     fun clearCache() {
         cacheGen.incrementAndGet()
         synchronized(cacheLock) {
@@ -349,12 +341,25 @@ class VSMOVAdapter(
         }
     }
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
-        when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> clearCache()
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+        when (FastHttpClient.classifyTrimMemory(level)) {
+            FastHttpClient.TrimAction.CLEAR_ALL -> clearCache()
+            FastHttpClient.TrimAction.TRIM_PARTIAL -> {
+                val now = System.currentTimeMillis()
+                synchronized(cacheLock) {
+                    val expIt = metadataCache.entries.iterator()
+                    while (expIt.hasNext()) {
+                        if (now >= expIt.next().value.expiresAtMs) expIt.remove()
+                    }
+                    val keep = MAX_CACHE_ENTRIES / 3
+                    val lruIt = metadataCache.entries.iterator()
+                    while (metadataCache.size > keep && lruIt.hasNext()) {
+                        lruIt.next()
+                        lruIt.remove()
+                    }
+                }
+            }
+            FastHttpClient.TrimAction.PURGE_EXPIRED -> {
                 val now = System.currentTimeMillis()
                 synchronized(cacheLock) {
                     val it = metadataCache.entries.iterator()
@@ -363,6 +368,7 @@ class VSMOVAdapter(
                     }
                 }
             }
+            FastHttpClient.TrimAction.NONE -> {}
         }
     }
 
@@ -865,14 +871,17 @@ class VSMOVAdapter(
             var dataPag: StreamVsmovPag? = null
 
             val collectHints = hintSink != null
+            var abortedByError = false
 
-            while (p.nextToken() != JsonToken.END_OBJECT) {
-                val field = p.currentName ?: continue
-                val tok = p.nextToken() ?: break
+            FastHttpClient.forEachObjectField(p) { field, tok ->
+                if (abortedByError) {
+                    if (tok == JsonToken.START_OBJECT || tok == JsonToken.START_ARRAY) p.skipChildren()
+                    return@forEachObjectField
+                }
                 when (field) {
                     "status" -> {
                         statusOk = FastHttpClient.readEnvelopeStatusOk(p, tok)
-                        if (!statusOk) return null
+                        if (!statusOk) abortedByError = true
                     }
                     "msg" -> msg = NguonCParser.readTrimmedScalar(p, tok)
                     "message" -> message = NguonCParser.readTrimmedScalar(p, tok)
@@ -881,9 +890,7 @@ class VSMOVAdapter(
                     "pagination" -> topPag = parseStreamVsmovPagination(p, tok)
                     "data" -> {
                         if (tok == JsonToken.START_OBJECT) {
-                            while (p.nextToken() != JsonToken.END_OBJECT) {
-                                val df = p.currentName ?: continue
-                                val dt = p.nextToken() ?: break
+                            FastHttpClient.forEachObjectField(p) { df, dt ->
                                 when (df) {
                                     "APP_DOMAIN_CDN_IMAGE" -> dataAppDomainCdn = NguonCParser.readTrimmedScalar(p, dt)
                                     "pathImage" -> dataPathImage = NguonCParser.readTrimmedScalar(p, dt)
@@ -900,7 +907,7 @@ class VSMOVAdapter(
                 }
             }
 
-            if (!statusOk) return null
+            if (abortedByError || !statusOk) return null
             val rawItems = topItems ?: dataItems ?: return null
             val rawPag = topPag ?: dataPag
             val cdnBase = topPathImage ?: dataPathImage ?: dataAppDomainCdn ?: defaultCdnUrl
@@ -989,9 +996,7 @@ class VSMOVAdapter(
             var totalItemsPerPage: Int? = null
             var currentPage: Int? = null
             var totalPages: Int? = null
-            while (p.nextToken() != JsonToken.END_OBJECT) {
-                val f = p.currentName ?: continue
-                val t = p.nextToken() ?: break
+            FastHttpClient.forEachObjectField(p) { f, t ->
                 when (f) {
                     "totalItems" -> totalItems = FastHttpClient.readNullableInt(p, t)
                     "totalItemsPerPage" -> totalItemsPerPage = FastHttpClient.readNullableInt(p, t)
@@ -1058,9 +1063,7 @@ class VSMOVAdapter(
             var imdbVoteAvg = -1.0
             var imdbVoteCount = -1
 
-            while (p.nextToken() != JsonToken.END_OBJECT) {
-                val f = p.currentName ?: continue
-                val t = p.nextToken() ?: break
+            FastHttpClient.forEachObjectField(p) { f, t ->
                 when (f) {
                     "name" -> name = NguonCParser.readTrimmedScalar(p, t)
                     "origin_name" -> {
@@ -1083,9 +1086,7 @@ class VSMOVAdapter(
                     "quality" -> quality = NguonCParser.readTrimmedScalar(p, t)
                     "tmdb" -> {
                         if (t == JsonToken.START_OBJECT) {
-                            while (p.nextToken() != JsonToken.END_OBJECT) {
-                                val tf = p.currentName ?: continue
-                                val tt = p.nextToken() ?: break
+                            FastHttpClient.forEachObjectField(p) { tf, tt ->
                                 when (tf) {
                                     "id" -> tmdbId = FastHttpClient.readNullableInt(p, tt) ?: 0
                                     "type" -> tmdbType = NguonCParser.readTrimmedScalar(p, tt)
@@ -1103,9 +1104,7 @@ class VSMOVAdapter(
                         val needImdbId = collectHints && tmdbId <= 0
                         val hasTmdbScore = tmdbVoteAvg in 0.1..10.0 && tmdbVoteCount != 0
                         if ((needImdbId || !hasTmdbScore) && t == JsonToken.START_OBJECT) {
-                            while (p.nextToken() != JsonToken.END_OBJECT) {
-                                val imf = p.currentName ?: continue
-                                val imt = p.nextToken() ?: break
+                            FastHttpClient.forEachObjectField(p) { imf, imt ->
                                 when (imf) {
                                     "id" -> if (needImdbId) rawImdbId = NguonCParser.readTrimmedScalar(p, imt) else skipIfContainer(p, imt)
                                     "vote_average" -> imdbVoteAvg = FastHttpClient.readScoreDoubleOrNeg(p, imt)

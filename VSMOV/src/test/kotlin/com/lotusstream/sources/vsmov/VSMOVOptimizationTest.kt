@@ -623,4 +623,70 @@ class VSMOVOptimizationTest {
         adapter.close()
         enrichment.close()
     }
+
+    @Test
+    fun vsmovTruncatedJsonSafetyStripedSubPlaylistCoalescingAndUiHiddenTrim() = runBlocking {
+        // 1. Truncated list JSON & truncated subtitle object JSON terminate cleanly with zero hang
+        assertNull(VSMOVAdapter.parseListJson("""{"status":"success","data":{"items":[{"slug":"cut","tmdb":{"id":1"""))
+        val truncatedDetail = """{"status":true,"movie":{"slug":"s","name":"N","subtitle":{"vie":"https://vsmov.com/a.vtt""""
+        assertNull(VSMOVAdapter.parseDetailBundleJson(truncatedDetail))
+
+        // 2. VSMOVStreamProxy striped lock coalesces concurrent /sub.m3u8 requests without java.util.function.Function
+        val subHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val upstream = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            try {
+                while (!upstream.isClosed) {
+                    val s = upstream.accept()
+                    s.use { sock ->
+                        sock.getInputStream().bufferedReader().readLine()
+                        subHits.incrementAndGet()
+                        Thread.sleep(30)
+                        val body = "#EXTM3U\n#EXTINF:5.0,\nhttp://127.0.0.1:${upstream.localPort}/seg0.ts\n#EXT-X-ENDLIST"
+                        val bytes = body.toByteArray(Charsets.UTF_8)
+                        val out = sock.getOutputStream()
+                        out.write("HTTP/1.1 200 OK\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.write(bytes)
+                        out.flush()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhttp://127.0.0.1:${upstream.localPort}/variant_stream\n"
+            val plUrl = VSMOVStreamProxy.registerPlaylist(master, "http://127.0.0.1:${upstream.localPort}/master.m3u8", "https://vsmov.com/")
+            val client = okhttp3.OkHttpClient()
+            val subProxyUrl = client.newCall(okhttp3.Request.Builder().url(plUrl).build()).execute().use { it.body.string() }
+                .lines().first { it.contains("/sub.m3u8") }
+
+            val bodies = coroutineScope {
+                (1..4).map {
+                    async(kotlinx.coroutines.Dispatchers.IO) {
+                        client.newCall(okhttp3.Request.Builder().url(subProxyUrl).build()).execute().use { it.body.string() }
+                    }
+                }.map { it.await() }
+            }
+            assertTrue(bodies.all { it.contains("/seg/") })
+            assertEquals("Concurrent sub-playlist materializations must coalesce to 1 upstream fetch", 1, subHits.get())
+        } finally {
+            runCatching { upstream.close() }
+            acceptThread.join(500)
+        }
+
+        // 3. TRIM_MEMORY_UI_HIDDEN retains hot VSMOV detail cache entry
+        val detailHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val adapter = VSMOVAdapter(
+            httpFetcher = { _, _, _ ->
+                detailHits.incrementAndGet()
+                NguonCApi.HttpResult(200, """{"status":true,"movie":{"slug":"hot-vsmov","name":"Hot VSMOV","type":"single"}}""")
+            }
+        )
+        assertTrue(adapter.getFilmDetailBundle("hot-vsmov") != null)
+        adapter.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        assertTrue("Hot VSMOV detail entry must survive TRIM_MEMORY_UI_HIDDEN", adapter.getCachedFilmDetailBundle("hot-vsmov") != null)
+        assertEquals(1, detailHits.get())
+        adapter.close()
+    }
 }

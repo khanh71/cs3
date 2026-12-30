@@ -111,10 +111,27 @@ object KhoPhimStreamProxy : FastHttpClient.MemoryTrimmable {
 
     fun start(): Int = ensureStarted()
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
-            cleanupExpired(force = true)
+        when (FastHttpClient.classifyTrimMemory(level)) {
+            FastHttpClient.TrimAction.CLEAR_ALL -> trimPlaylistsToMax(keepCount = 2)
+            FastHttpClient.TrimAction.TRIM_PARTIAL -> trimPlaylistsToMax(keepCount = 6)
+            FastHttpClient.TrimAction.PURGE_EXPIRED -> cleanupExpired(force = true)
+            FastHttpClient.TrimAction.NONE -> {}
+        }
+    }
+
+    private fun trimPlaylistsToMax(keepCount: Int) {
+        cleanupExpired(force = true)
+        val safeKeep = keepCount.coerceAtLeast(0)
+        while (playlists.size > safeKeep) {
+            val oldest = playlists.entries.minByOrNull { it.value.lastAccessedAtMs }?.key ?: break
+            if (playlists.remove(oldest) == null) break
+        }
+        val subIter = subPlaylistIds.entries.iterator()
+        while (subIter.hasNext()) {
+            if (!playlists.containsKey(subIter.next().value)) {
+                subIter.remove()
+            }
         }
     }
 
@@ -247,6 +264,7 @@ object KhoPhimStreamProxy : FastHttpClient.MemoryTrimmable {
 
         val segments = ArrayList<String>(256)
         val out = StringBuilder(filteredM3u8.length + 1024)
+        var expectVariantStream = false
 
         for (line in filteredM3u8.lineSequence()) {
             val trimmed = line.trim()
@@ -255,10 +273,16 @@ object KhoPhimStreamProxy : FastHttpClient.MemoryTrimmable {
                 continue
             }
             if (trimmed.startsWith("#")) {
+                if (trimmed.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    expectVariantStream = true
+                }
+                val isSubPlaylistTag = trimmed.startsWith("#EXT-X-MEDIA", ignoreCase = true) ||
+                    trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF", ignoreCase = true)
+
                 if (trimmed.contains("URI=\"")) {
                     val rewrittenTag = URI_ATTR_REGEX.replace(trimmed) { m ->
                         val resolvedAttrUrl = resolveRelativeUrl(baseHttpUrl, baseUri, baseScheme, m.groupValues[1])
-                        if (isNestedPlaylistUrl(resolvedAttrUrl)) {
+                        if (isSubPlaylistTag || isNestedPlaylistUrl(resolvedAttrUrl)) {
                             val subId = registerSubPlaylistTarget(
                                 targetUrl = resolvedAttrUrl,
                                 parentReferer = referer,
@@ -282,8 +306,10 @@ object KhoPhimStreamProxy : FastHttpClient.MemoryTrimmable {
                 continue
             }
 
+            val isVariant = expectVariantStream || isNestedPlaylistUrl(trimmed)
+            expectVariantStream = false
             val resolvedUrl = resolveRelativeUrl(baseHttpUrl, baseUri, baseScheme, trimmed)
-            if (isNestedPlaylistUrl(resolvedUrl)) {
+            if (isVariant || isNestedPlaylistUrl(resolvedUrl)) {
                 val subId = registerSubPlaylistTarget(
                     targetUrl = resolvedUrl,
                     parentReferer = referer,
@@ -593,7 +619,8 @@ object KhoPhimStreamProxy : FastHttpClient.MemoryTrimmable {
     }
 
     private fun isCorruptedImageOrHtmlMagic(magic: ByteArray, len: Int): Boolean {
-        if (len < 3) return true
+        if (len <= 0) return true
+        if (len < 3) return false
         val b0 = magic[0].toInt() and 0xFF
         val b1 = magic[1].toInt() and 0xFF
         val b2 = magic[2].toInt() and 0xFF
@@ -880,6 +907,8 @@ object KhoPhimStreamProxy : FastHttpClient.MemoryTrimmable {
                     output.write(buf, 0, n)
                     written += n
                 }
+            } else {
+                activeCall.cancel()
             }
             output.flush()
             return usedKa && (headOnly || (upstreamLen >= 0L && written == upstreamLen))

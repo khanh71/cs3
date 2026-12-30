@@ -58,10 +58,8 @@ class VsmovSubtitleListDeserializer : JsonDeserializer<List<VSMOVSubtitleTrackDt
                     var filename: String? = null
                     var mapPairs: ArrayList<Pair<String, String>>? = null
 
-                    while (p.nextToken() != JsonToken.END_OBJECT) {
-                        val field = p.currentName ?: continue
-                        val valTok = p.nextToken() ?: break
-                        val strVal = FastHttpClient.readNullableCleanString(p, valTok) ?: continue
+                    FastHttpClient.forEachObjectField(p) { field, valTok ->
+                        val strVal = FastHttpClient.readNullableCleanString(p, valTok) ?: return@forEachObjectField
                         when (field) {
                             "name" -> name = strVal
                             "label" -> label = strVal

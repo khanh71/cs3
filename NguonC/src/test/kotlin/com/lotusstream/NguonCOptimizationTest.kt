@@ -729,4 +729,211 @@ class NguonCOptimizationTest {
         provider.close()
         api.close()
     }
+
+    @Test
+    fun streamCR25AesGcmV2WithS02dProofTicketAndLazySecondaryAudioAndCastingHls() = runBlocking {
+        LocalHlsProxy.stop()
+        val videoHash = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        val plainVodM3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:5.0,\nhttps://jps1.hihihoho4.top/seg_0001.png\n#EXT-X-ENDLIST"
+
+        // Encrypt plainVodM3u8 using StreamC's exact HMAC-SHA256("stream-derive-v1", videoHash) AES-256-GCM key
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec("stream-derive-v1".toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val aesKey = mac.doFinal(videoHash.toByteArray(Charsets.UTF_8))
+        val iv = ByteArray(12) { (it + 1).toByte() }
+        val ivHex = iv.joinToString("") { "%02x".format(it) }
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(aesKey, "AES"), javax.crypto.spec.GCMParameterSpec(128, iv))
+        val ctBytes = cipher.doFinal(plainVodM3u8.toByteArray(Charsets.UTF_8))
+        val b64Body = java.util.Base64.getEncoder().encodeToString(ctBytes).chunked(40).joinToString("\n")
+        val encAesGcmManifest = "#ENC-AESGCM;iv=$ivHex\n$b64Body"
+
+        val requestedLog = Collections.synchronizedList(ArrayList<String>())
+        val r25Transport = object : NguonCResolver.HttpTransport {
+            override suspend fun postJson(
+                url: String,
+                jsonBody: String,
+                headers: Map<String, String>,
+                timeoutSec: Long,
+            ): NguonCResolver.TransportResponse {
+                requestedLog.add("POST:$url|$jsonBody")
+                val ua = headers["User-Agent"].orEmpty()
+                val isApple = ua.contains("iPhone") || ua.contains("CPU iPhone OS")
+                return when {
+                    jsonBody.contains("\"playlist_format\":\"aesgcm-v2\"") -> NguonCResolver.TransportResponse(
+                        200,
+                        """{"video":"$videoHash","playlistFormat":"aesgcm-v2","preissued":{"playlist":"https://embed14.streamc.xyz/pl_enc.txt","s02d":{"id":"sid1","proof":"prf_ok","ticket":"tkt_ok","seconds":180,"native":false}}}""",
+                        url,
+                    )
+                    isApple && jsonBody.contains("\"playlist_format\":\"hls\"") -> NguonCResolver.TransportResponse(
+                        200,
+                        """{"video":"$videoHash","playlistFormat":"hls","preissued":{"playlist":"https://embed14.streamc.xyz/pl_native.m3u8","s02d":{"id":"sid2","proof":"prf_cast","ticket":"tkt_cast","seconds":180,"native":true}}}""",
+                        url,
+                    )
+                    else -> NguonCResolver.TransportResponse(403, """{"error":"native_unsupported"}""", url)
+                }
+            }
+
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutSec: Long,
+            ): NguonCResolver.TransportResponse {
+                requestedLog.add("GET:$url")
+                val proof = headers["X-Stream-Proof"]
+                val ticket = headers["X-Stream-Ticket"]
+                if (url.endsWith("/pl_enc.txt")) {
+                    if (proof != "prf_ok" || ticket != "tkt_ok") {
+                        return NguonCResolver.TransportResponse(403, """{"error":"session_denied"}""", url)
+                    }
+                    return NguonCResolver.TransportResponse(200, encAesGcmManifest, url)
+                }
+                if (url.endsWith("/pl_native.m3u8")) {
+                    if (proof != "prf_cast" || ticket != "tkt_cast") {
+                        return NguonCResolver.TransportResponse(403, """{"error":"session_denied"}""", url)
+                    }
+                    return NguonCResolver.TransportResponse(200, plainVodM3u8, url)
+                }
+                return NguonCResolver.TransportResponse(404, "", url)
+            }
+        }
+
+        val provider = NguonCProvider(resolver = NguonCResolver(customHttpTransport = r25Transport))
+        val multiAudioPayload = NguonCParser.serializeFilmLinkPayload(
+            movieSlug = "tran-chien-gianh-lay-trai-tim",
+            quality = "FHD",
+            sources = listOf(
+                FilmServerSource("Lồng Tiếng", "Full", "full", embed = "https://embed14.streamc.xyz/embed.php?hash=$videoHash&sv=lt"),
+                FilmServerSource("Lồng Tiếng #2", "Full", "full", embed = "https://embed14.streamc.xyz/embed.php?hash=$videoHash&sv=lt_dup"),
+                FilmServerSource("Vietsub", "Full", "full", embed = "https://embed14.streamc.xyz/embed.php?hash=$videoHash&sv=vs"),
+            ),
+        )
+
+        // 1. Local ExoPlayer mode (!isCasting): resolves primary immediately, emits lazy zero-HTTP link for distinct Vietsub, skips duplicate Lồng Tiếng #2
+        val localLinks = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
+        assertTrue(provider.loadLinks(multiAudioPayload, false, {}, { localLinks.add(it) }))
+        assertEquals(2, localLinks.size)
+        assertTrue("Secondary Vietsub must NOT trigger HTTP during loadLinks: $requestedLog", requestedLog.none { it.contains("sv=vs") })
+        assertTrue("Duplicate Lồng Tiếng backup must NOT trigger HTTP: $requestedLog", requestedLog.none { it.contains("sv=lt_dup") })
+
+        val okClient = okhttp3.OkHttpClient()
+        val primaryM3u8 = okClient.newCall(okhttp3.Request.Builder().url(localLinks[0].url).build()).execute().use { it.body.string() }
+        assertTrue(primaryM3u8.startsWith("#EXTM3U"))
+        assertTrue(primaryM3u8.contains("/seg/"))
+
+        // Opening lazy secondary link materializes StreamC R25 Vietsub on demand!
+        val lazyVietsubM3u8 = okClient.newCall(okhttp3.Request.Builder().url(localLinks[1].url).build()).execute().use { it.body.string() }
+        assertTrue(lazyVietsubM3u8.startsWith("#EXTM3U"))
+        assertTrue(requestedLog.any { it.contains("sv=vs") })
+
+        // 2. Casting mode (isCasting = true): uses iOS Safari + "hls", emits strictly 1 direct HTTPS link with s02d headers
+        val castLinks = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
+        assertTrue(provider.loadLinks(multiAudioPayload, true, {}, { castLinks.add(it) }))
+        assertEquals(1, castLinks.size)
+        assertEquals("https://embed14.streamc.xyz/pl_native.m3u8", castLinks.single().url)
+        assertEquals("prf_cast", castLinks.single().headers["X-Stream-Proof"])
+        assertEquals("tkt_cast", castLinks.single().headers["X-Stream-Ticket"])
+
+        provider.close()
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun trimMemoryClassificationTruncatedJsonEofSlugDedupAndForwardVersionMarkerSafety() = runBlocking {
+        // 1. UI_HIDDEN (20) must NEVER be misclassified as CLEAR_ALL despite 20 >= RUNNING_CRITICAL (15)
+        assertEquals(
+            FastHttpClient.TrimAction.TRIM_PARTIAL,
+            FastHttpClient.classifyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN),
+        )
+        assertEquals(
+            FastHttpClient.TrimAction.TRIM_PARTIAL,
+            FastHttpClient.classifyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW),
+        )
+        assertEquals(
+            FastHttpClient.TrimAction.CLEAR_ALL,
+            FastHttpClient.classifyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL),
+        )
+        assertEquals(
+            FastHttpClient.TrimAction.CLEAR_ALL,
+            FastHttpClient.classifyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND),
+        )
+        assertEquals(
+            FastHttpClient.TrimAction.PURGE_EXPIRED,
+            FastHttpClient.classifyTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE),
+        )
+
+        // Verify PreparedCatalogPageCache keeps entries on TRIM_MEMORY_UI_HIDDEN instead of wiping 100%
+        val pageCache = PreparedCatalogPageCache(maxPages = 12, maxTotalItems = 100)
+        val prov = NguonCProvider()
+        for (p in 1..3) {
+            pageCache.getOrLoad("cat|test|$p", 60_000L) {
+                PreparedCatalogPageCache.PreparedPage(
+                    items = listOf(prov.newMovieSearchResponse("M$p", "https://phim.nguonc.com/phim/m$p", TvType.Movie)),
+                    hasNext = true,
+                )
+            }
+        }
+        pageCache.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        var loaderRuns = 0
+        pageCache.getOrLoad("cat|test|3", 60_000L) {
+            loaderRuns++
+            null
+        }
+        assertEquals("Most-recent page must survive TRIM_MEMORY_UI_HIDDEN", 0, loaderRuns)
+        pageCache.close()
+
+        // 2. Truncated/EOF JSON & null-returning JsonParser (where nextToken() returns null) terminate immediately
+        val truncatedList = """{"status":"success","paginate":{"current_page":1,"total_pa"""
+        val truncatedItem = """{"status":"success","items":[{"name":"Test","slug":"test","tmdb":{"id":123"""
+        assertNull(NguonCParser.parseListResponse(truncatedList))
+        assertNull(NguonCParser.parseListResponse(truncatedItem))
+        NguonCParser.mapper.factory.createParser("""{"a":1}""").use { baseParser ->
+            val eofNullParser = object : com.fasterxml.jackson.core.util.JsonParserDelegate(baseParser) {
+                override fun nextToken(): com.fasterxml.jackson.core.JsonToken? = null
+            }
+            var visits = 0
+            FastHttpClient.forEachObjectField(eofNullParser) { _, _ -> visits++ }
+            assertEquals(0, visits)
+        }
+
+        // 3. Streaming NguonCCategoryMapDeserializer supports both Object and Array category formats without JsonNode
+        val detailArrayCat = """
+            {
+              "status": "success",
+              "movie": {
+                "name": "Phim Mảng Category",
+                "slug": "phim-mang-cat",
+                "category": [
+                  {"group": {"name": "Định dạng"}, "list": [{"name": "Phim lẻ"}]},
+                  {"group": {"name": "Thể loại"}, "list": [{"name": "Hành Động"}, {"name": "Khoa Học"}]}
+                ]
+              }
+            }
+        """.trimIndent()
+        val bundle = NguonCParser.parseDetailBundle(detailArrayCat)
+        assertNotNull(bundle)
+        val parsedMovie = bundle!!.detailResponse.movie!!
+        assertEquals(listOf("Phim lẻ"), parsedMovie.formats)
+        assertEquals(listOf("Hành Động", "Khoa Học"), parsedMovie.genres)
+
+        // 4. Duplicate slugs in list/search are deduplicated
+        val dupMapped = with(NguonCParser) {
+            prov.mapDistinctSearchResponses(
+                items = listOf(
+                    FilmItem(slug = "dup-slug", name = "Bản 1", thumbUrl = "https://phim.nguonc.com/1.webp"),
+                    FilmItem(slug = "DUP-SLUG", name = "Bản 2", thumbUrl = "https://phim.nguonc.com/2.webp"),
+                ),
+                fromSearch = false,
+            )
+        }
+        assertEquals(1, dupMapped.size)
+
+        // 5. PosterBadgeOverlay version-forward marker check strips < v3 but preserves v3 and future v4+
+        assertTrue(PosterBadgeOverlay.isOlderLegacyLotusMarker("lotus_poster_badge_v2_interceptor:nguonc"))
+        assertTrue(PosterBadgeOverlay.isOlderLegacyLotusMarker("lotus_poster_badge_interceptor:nguonc"))
+        assertFalse(PosterBadgeOverlay.isOlderLegacyLotusMarker("lotus_poster_badge_v3_interceptor:nguonc"))
+        assertFalse(PosterBadgeOverlay.isOlderLegacyLotusMarker("lotus_poster_badge_v4_interceptor:khophim"))
+
+        prov.close()
+    }
 }

@@ -862,4 +862,131 @@ class KhoPhimOptimizationTest {
 
         provider.close()
     }
+
+    @Test
+    fun extensionlessVariantRewriteAes128ProbeMultiAudioMovieAndTruncatedJsonSafety() = runBlocking {
+        // 1. KhoPhimStreamProxy rewrites extensionless #EXT-X-STREAM-INF variant URLs and #EXT-X-MEDIA audio URIs to /sub/{id}.m3u8
+        val masterWithExtensionlessVariants = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Vietnamese",DEFAULT=YES,URI="https://kp.streamhub.solutions/audio_track?token=1"
+            #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,AUDIO="aud"
+            https://kp.streamhub.solutions/variant_1080p?token=2
+        """.trimIndent()
+        val masterProxyUrl = KhoPhimStreamProxy.registerPlaylist(
+            rawM3u8 = masterWithExtensionlessVariants,
+            basePlaylistUrl = "https://kp.streamhub.solutions/master?token=0",
+            referer = "https://kp.streamhub.solutions/embed/1/77",
+            proxyDisguisedSegmentsOnly = false,
+        )
+        val okClient = okhttp3.OkHttpClient()
+        val rewrittenMaster = okClient.newCall(okhttp3.Request.Builder().url(masterProxyUrl).build()).execute().use { it.body.string() }
+        assertTrue("Extensionless #EXT-X-MEDIA URI must route to /sub/*.m3u8: $rewrittenMaster", rewrittenMaster.contains("URI=\"http://127.0.0.1:") && rewrittenMaster.contains("/sub/"))
+        val variantLine = rewrittenMaster.lines().last { it.isNotBlank() }
+        assertTrue("Extensionless #EXT-X-STREAM-INF line must route to /sub/*.m3u8 instead of /seg/*.ts: $variantLine", variantLine.contains("/sub/") && variantLine.endsWith(".m3u8"))
+
+        // 2. KhoPhimResolver tier=cdn accepts AES-128 encrypted segments (non-0x47 ciphertext) and ENC1:-encoded nested sub-playlists
+        val embedToken = "jwt_aes_and_nested_enc1"
+        val aesManifest = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.com/aes.key"
+            #EXTINF:5.0,
+            https://cdn.example.com/enc_seg0.bin
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val aesTransport = object : KhoPhimResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): KhoPhimResolver.TransportResponse {
+                return if (url.contains("/stream?")) {
+                    KhoPhimResolver.TransportResponse(200, aesManifest, url)
+                } else {
+                    KhoPhimResolver.TransportResponse(
+                        200,
+                        """<script>window.__EMBED_DATA__ = {"siteId":1,"videoSourceId":55,"embedToken":"$embedToken","availability":{"has_cdn":true}};</script>""",
+                        url,
+                    )
+                }
+            }
+
+            override suspend fun probeFirstBytes(
+                url: String,
+                headers: Map<String, String>,
+                maxBytes: Int,
+                timeoutSec: Long,
+            ): Pair<Int, ByteArray>? {
+                // Pseudo-random AES-128 CBC ciphertext block (first byte 0xA9 != 0x47, not PNG/JPEG/HTML)
+                return 206 to byteArrayOf(0xA9.toByte(), 0x3C, 0x71, 0x1E, 0x90.toByte(), 0x55, 0x02, 0xFE.toByte())
+            }
+        }
+        val aesResolver = KhoPhimResolver(customHttpTransport = aesTransport)
+        val aesLinks = ArrayList<ExtractorLink>()
+        assertTrue(
+            aesResolver.resolveSingleEmbedOrDirectUrl(
+                providerName = "KhoPhim",
+                serverLabel = "Vietsub",
+                embedUrl = "https://kp.streamhub.solutions/embed/1/55?ts=1999999999&sig=aes",
+                playUrl = null,
+                qualityHint = "FHD",
+                isCasting = false,
+                subtitleCallback = {},
+                callback = { aesLinks.add(it) },
+            )
+        )
+        assertEquals(1, aesLinks.size)
+        aesResolver.close()
+
+        // 3. Multi-audio Phim lẻ (isMovie = true) emits 1 link per distinct AudioServerKind while skipping duplicate same-language backup
+        val hitMovieSources = Collections.synchronizedList(ArrayList<String>())
+        val movieApi = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { _, _, _ ->
+                NguonCApi.HttpResult(
+                    200,
+                    """[{"id":1,"episode_label":"Full","slug":"full","order_index":1,"sources":[
+                        {"video_source_id":101,"language_name":"Lồng Tiếng","play_url":"https://cdn.example.com/lt1.mp4"},
+                        {"video_source_id":102,"language_name":"Lồng Tiếng #2","play_url":"https://cdn.example.com/lt2_dup.mp4"},
+                        {"video_source_id":103,"language_name":"Vietsub","play_url":"https://cdn.example.com/vs1.mp4"}
+                    ]}]""",
+                )
+            }
+        )
+        val movieResolver = KhoPhimResolver()
+        val movieLinks = ArrayList<ExtractorLink>()
+        assertTrue(
+            movieResolver.resolvePayloadAndEmit(
+                providerName = "KhoPhim",
+                api = movieApi,
+                payload = KhoPhimLinkPayload(rawMovieId = 909L, movieSlug = "multi-audio-movie", isMovie = true),
+                isCasting = true,
+                subtitleCallback = {},
+                callback = {
+                    hitMovieSources.add(it.url)
+                    movieLinks.add(it)
+                },
+            )
+        )
+        assertEquals("Multi-audio single movie must emit Lồng Tiếng + Vietsub while skipping duplicate Lồng Tiếng #2", 2, movieLinks.size)
+        assertTrue(hitMovieSources.contains("https://cdn.example.com/lt1.mp4"))
+        assertTrue(hitMovieSources.contains("https://cdn.example.com/vs1.mp4"))
+        assertFalse(hitMovieSources.contains("https://cdn.example.com/lt2_dup.mp4"))
+        movieResolver.close()
+        movieApi.close()
+
+        // 4. Truncated JSON EOF safety & whitespace-collapsed search cache key
+        val truncatedPaged = KhoPhimParser.parsePagedMoviesJson("""{"status":"success","page":1,"items":[{"id":1,"slug":"cut","languages":["Vie""")
+        assertNull(truncatedPaged)
+        val searchCount = AtomicInteger(0)
+        val wsApi = KhoPhimApi(
+            explicitApiKey = "pk_live_unit_test_token_12345678901234567890",
+            httpFetcher = { _, _, _ ->
+                searchCount.incrementAndGet()
+                NguonCApi.HttpResult(200, """{"status":"success","page":1,"page_size":24,"total":1,"items":[{"id":1,"slug":"s1","title":"Squid Game"}]}""")
+            }
+        )
+        val wsProv = KhoPhimProvider(api = wsApi)
+        assertEquals(1, wsProv.search("  squid    game ", 1).items.size)
+        assertEquals(1, wsProv.search("squid game", 1).items.size)
+        assertEquals("Collapsed whitespace search queries must share 1 cached search result", 1, searchCount.get())
+        wsProv.close()
+    }
 }

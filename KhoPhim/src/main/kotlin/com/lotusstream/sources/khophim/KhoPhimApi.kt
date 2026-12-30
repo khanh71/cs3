@@ -112,6 +112,7 @@ class KhoPhimApi(
     private val inFlightRequests = HashMap<String, FastHttpClient.CoalescedFlight<ApiOutcome<CacheEntry>>>()
     private val inFlightPagedRequests = HashMap<String, FastHttpClient.CoalescedFlight<KhoPhimPagedMoviesResponse?>>()
     private val inFlightEpisodes = HashMap<Long, FastHttpClient.CoalescedFlight<List<KhoPhimEpisodeDto>?>>()
+    private val lastForceEpisodeRefreshNano = java.util.concurrent.atomic.AtomicLong(0L)
 
     // Matches all 9 parallel homepage catalogs so all 9 rows multiplex in 1 single HTTP/2 wave
     private val requestGate = Semaphore(MAX_CONCURRENT_API_REQUESTS)
@@ -193,12 +194,31 @@ class KhoPhimApi(
         }
     }
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
-        when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> clearCache()
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+        when (FastHttpClient.classifyTrimMemory(level)) {
+            FastHttpClient.TrimAction.CLEAR_ALL -> clearCache()
+            FastHttpClient.TrimAction.TRIM_PARTIAL -> {
+                val now = System.currentTimeMillis()
+                synchronized(cacheLock) {
+                    val expIt = metadataCache.entries.iterator()
+                    while (expIt.hasNext()) {
+                        if (now >= expIt.next().value.expiresAtMs) expIt.remove()
+                    }
+                    val keep = MAX_CACHE_ENTRIES / 3
+                    val lruIt = metadataCache.entries.iterator()
+                    while (metadataCache.size > keep && lruIt.hasNext()) {
+                        lruIt.next()
+                        lruIt.remove()
+                    }
+                }
+                synchronized(episodeCacheLock) {
+                    val it = shortEpisodeBurstCache.entries.iterator()
+                    while (it.hasNext()) {
+                        if (now - it.next().value.fetchedAtMs >= EPISODE_BURST_TTL_MS) it.remove()
+                    }
+                }
+            }
+            FastHttpClient.TrimAction.PURGE_EXPIRED -> {
                 val now = System.currentTimeMillis()
                 synchronized(cacheLock) {
                     val it = metadataCache.entries.iterator()
@@ -213,6 +233,7 @@ class KhoPhimApi(
                     }
                 }
             }
+            FastHttpClient.TrimAction.NONE -> {}
         }
     }
 
@@ -507,6 +528,7 @@ class KhoPhimApi(
         }
 
         if (forceRefresh) {
+            lastForceEpisodeRefreshNano.set(System.nanoTime())
             synchronized(inFlightLock) {
                 inFlightEpisodes.remove(rawMovieId)
             }
@@ -536,6 +558,7 @@ class KhoPhimApi(
                 null
             },
         ) {
+            val flightStartNano = System.nanoTime()
             val url = "$apiBaseUrl/movies/$rawMovieId/episodes"
             val parsed: List<KhoPhimEpisodeDto>? = if (httpFetcher != null) {
                 when (val outcome = executeAuthenticatedJsonGet(url)) {
@@ -554,15 +577,18 @@ class KhoPhimApi(
                     else -> null
                 }
             }
-            if (parsed != null) {
+            if (parsed != null && flightStartNano >= lastForceEpisodeRefreshNano.get()) {
                 val sampleTs = extractFirstSignedTimestampEpochSec(parsed)
                 val fetchedAt = System.currentTimeMillis()
                 synchronized(episodeCacheLock) {
-                    shortEpisodeBurstCache[rawMovieId] = EpisodeBurstEntry(
-                        episodes = parsed,
-                        fetchedAtMs = fetchedAt,
-                        sampleIssuedTsEpochSec = sampleTs,
-                    )
+                    val existing = shortEpisodeBurstCache[rawMovieId]
+                    if (existing == null || fetchedAt >= existing.fetchedAtMs) {
+                        shortEpisodeBurstCache[rawMovieId] = EpisodeBurstEntry(
+                            episodes = parsed,
+                            fetchedAtMs = fetchedAt,
+                            sampleIssuedTsEpochSec = sampleTs,
+                        )
+                    }
                 }
             }
             parsed
@@ -603,20 +629,6 @@ class KhoPhimApi(
     suspend fun probeEndpointOutcome(relativePathWithQuery: String): ApiOutcome<String> {
         val cleanPath = if (relativePathWithQuery.startsWith("/")) relativePathWithQuery else "/$relativePathWithQuery"
         return executeAuthenticatedJsonGet("$apiBaseUrl$cleanPath")
-    }
-
-    fun prefetchCatalogPage(catalogPath: String, page: Int, expectedTitle: String? = null) {
-        if (page < 2) return
-        ensureIoScope().launch {
-            runCatching { getCatalogByPath(catalogPath, page = page, expectedCategoryTitle = expectedTitle) }
-        }
-    }
-
-    fun prefetchSearchPage(query: String, page: Int) {
-        if (page < 2 || query.isBlank()) return
-        ensureIoScope().launch {
-            runCatching { searchMovies(query, page = page) }
-        }
     }
 
     private suspend fun resolveDynamicCategorySlug(
