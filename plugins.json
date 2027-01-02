@@ -1,0 +1,94 @@
+[
+    {
+        "iconUrl": "https://khophim.top/apple-icon.png",
+        "fileHash": "sha256-d1e7041d7a5da6d3001c0df8b3c3a75a99b2578db5cc4ed809455d7ffc96eeba",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/khanh71/cs3",
+        "fileSize": 581332,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "KhoPhim Extension"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime",
+            "AnimeMovie",
+            "AsianDrama"
+        ],
+        "version": 3,
+        "internalName": "KhoPhim",
+        "url": "https://raw.githubusercontent.com/khanh71/cs3/builds/KhoPhim.cs3",
+        "name": "KhoPhim"
+    },
+    {
+        "iconUrl": "https://kkphim1.com/uploads/favicon-Kgmpf3nB.png",
+        "fileHash": "sha256-94c5b1dae8ff6153bd1a0b8415e177022db4af5763548963ffb35a971c4ca8ae",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/khanh71/cs3",
+        "fileSize": 394961,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "KKPhim Extension"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime",
+            "AnimeMovie",
+            "AsianDrama"
+        ],
+        "version": 3,
+        "internalName": "KKPhim",
+        "url": "https://raw.githubusercontent.com/khanh71/cs3/builds/KKPhim.cs3",
+        "name": "KKPhim"
+    },
+    {
+        "iconUrl": "https://img.nguonc.com/images/img-6f4dad12be11077f1fd5ff0bc0c4f8d72b9708c882e65dc1bdbad6bac79e1455.png",
+        "fileHash": "sha256-82c7b90899b3c27957cd6545154ebd94983c8b8fdee9f899a77bc075e063a0b5",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/khanh71/cs3",
+        "fileSize": 346924,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "NguonC Extension"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime",
+            "AnimeMovie",
+            "AsianDrama"
+        ],
+        "version": 4,
+        "internalName": "NguonC",
+        "url": "https://raw.githubusercontent.com/khanh71/cs3/builds/NguonC.cs3",
+        "name": "NguonC"
+    },
+    {
+        "iconUrl": "https://vsmov.me/favicon-vsm.png",
+        "fileHash": "sha256-735d3bbc385d90a88eb64319983aadf3ada28f66d55585a6f8b342ceb7e76f3a",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/khanh71/cs3",
+        "fileSize": 483493,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "VSMOV Extension"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime",
+            "AnimeMovie",
+            "AsianDrama"
+        ],
+        "version": 4,
+        "internalName": "VSMOV",
+        "url": "https://raw.githubusercontent.com/khanh71/cs3/builds/VSMOV.cs3",
+        "name": "VSMOV"
+    }
+]
