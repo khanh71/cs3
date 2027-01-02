@@ -38,9 +38,9 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Source Adapter for VSMOV (`https://vsmov.com` / REST API `https://vsmov.com/api`).
+ * Source Adapter for VSMOV (`https://vsmov.me` / REST API `https://vsmov.me/api`).
  *
- * Verified against official documentation (`https://vsmov.com/api-document`) and live API responses:
+ * Verified against official documentation (`https://vsmov.me/api-document`) and live API responses:
  * - Official Endpoints Integrated:
  *   1. Latest Updates: `GET /api/danh-sach/phim-moi-cap-nhat?page={page}`
  *   2. All Films & Filtered Catalogs: `GET /api/danh-sach?page={page}&limit={limit}&type=...`
@@ -52,7 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *   7. Release Years: `GET /api/nam` and `GET /api/nam/{year}?page={page}&limit={limit}&...`
  *   8. Codes (Showtimes): `GET /api/code` and `GET /api/code/{code}?page={page}&limit={limit}&...`
  *   9. Actors Directory: `GET /api/dien-vien`
- * - Verified Image Orientation on VSMOV (`vsmov.com/storage/images` & `team.vsmov.com/storage/images`):
+ * - Verified Image Orientation on VSMOV (`vsmov.me/storage/images` & `team.vsmov.me/storage/images`):
  *   - `thumb_url` is vertical 2:3 (`720x1080` / `2000x3000`) -> maps directly to shared `thumbUrl`.
  *   - `poster_url` is horizontal 16:9 (`1920x1080` / `3840x2160`) -> maps directly to shared `posterUrl`.
  * - Bounded LRU + TTL metadata cache, concurrent in-flight request deduplication, 15s timeout,
@@ -673,9 +673,11 @@ class VSMOVAdapter(
 
     companion object {
         const val SOURCE_ID = "vsmov"
-        const val DEFAULT_SITE_URL = "https://vsmov.com"
-        const val DEFAULT_API_BASE_URL = "https://vsmov.com/api"
-        const val DEFAULT_IMAGE_CDN_URL = "https://vsmov.com/storage/images"
+        const val DEFAULT_SITE_URL = "https://vsmov.me"
+        const val DEFAULT_API_BASE_URL = "https://vsmov.me/api"
+        const val DEFAULT_IMAGE_CDN_URL = "https://vsmov.me/storage/images"
+        private const val LEGACY_SITE_URL = "https://vsmov.com"
+        private const val LEGACY_API_BASE_URL = "https://vsmov.com/api"
 
         private const val DEFAULT_PAGE_LIMIT = 24
         private const val REQUEST_TIMEOUT_SECONDS = 15L
@@ -713,7 +715,11 @@ class VSMOVAdapter(
                     ?: runCatching { URI(normalized).path }.getOrNull()
                     ?: normalized.substringAfter("://").substringAfter('/', "")
             } else {
-                normalized.removePrefix(apiBaseUrl).removePrefix(siteUrl)
+                normalized
+                    .removePrefix(apiBaseUrl)
+                    .removePrefix(siteUrl)
+                    .removePrefix(LEGACY_API_BASE_URL)
+                    .removePrefix(LEGACY_SITE_URL)
             }
             val clean = path
                 .substringBefore('?')

@@ -17,6 +17,7 @@ class VSMOVPlugin : Plugin() {
     override fun load(context: Context) {
         FastHttpClient.bindApplicationContext(context)
         PosterBadgeOverlay.install(context, VSMOVAdapter.SOURCE_ID)
+        VSMOVPlayerSubtitleController.install(context)
 
         val enrichmentApi = NguonCApi()
         val vsmovAdapter = VSMOVAdapter()
@@ -37,6 +38,7 @@ class VSMOVPlugin : Plugin() {
     }
 
     override fun beforeUnload() {
+        VSMOVPlayerSubtitleController.uninstall()
         PosterBadgeOverlay.uninstall(VSMOVAdapter.SOURCE_ID)
         VSMOVStreamProxy.stop()
         activeProvider?.close()

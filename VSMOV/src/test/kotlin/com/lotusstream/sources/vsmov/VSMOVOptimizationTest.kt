@@ -36,7 +36,7 @@ class VSMOVOptimizationTest {
         val searchJson = """
             {
               "status": "success",
-              "pathImage": "https://vsmov.com/storage/images",
+              "pathImage": "https://vsmov.me/storage/images",
               "items": [
                 {
                   "_id": "101",
@@ -86,9 +86,9 @@ class VSMOVOptimizationTest {
         val seriesCard = results[0]
         assertEquals(TvType.TvSeries, seriesCard.type)
         assertEquals("Trò Chơi Vương Quyền (Game of Thrones)", seriesCard.name)
-        assertEquals("https://vsmov.com/phim/tro-choi-vuong-quyen", seriesCard.url)
-        assertEquals("https://vsmov.com/storage/images/got-vertical.jpg", seriesCard.posterUrl)
-        assertEquals(mapOf("Referer" to "https://vsmov.com/"), seriesCard.posterHeaders)
+        assertEquals("https://vsmov.me/phim/tro-choi-vuong-quyen", seriesCard.url)
+        assertEquals("https://vsmov.me/storage/images/got-vertical.jpg", seriesCard.posterUrl)
+        assertEquals(mapOf("Referer" to "https://vsmov.me/"), seriesCard.posterHeaders)
         val seriesYear = (seriesCard as? AnimeSearchResponse)?.year
             ?: (seriesCard as? MovieSearchResponse)?.year
             ?: (seriesCard as? TvSeriesSearchResponse)?.year
@@ -97,7 +97,7 @@ class VSMOVOptimizationTest {
         val movieCard = results[1]
         assertEquals(TvType.Movie, movieCard.type)
         assertEquals("Kẻ Đánh Cắp Giấc Mơ (Inception)", movieCard.name)
-        assertEquals("https://vsmov.com/storage/images/inception-fallback.jpg", movieCard.posterUrl)
+        assertEquals("https://vsmov.me/storage/images/inception-fallback.jpg", movieCard.posterUrl)
 
         // Prewarm with seriesOnly=true: Movie prewarms ONLY lightweight /movie/27205/credits, Series prewarms /tv/1399 (without aggregate_credits)
         enrichmentApi.prewarmExternalMetaBySlug(
@@ -158,8 +158,8 @@ class VSMOVOptimizationTest {
                             "slug": "inception",
                             "content": "Dom Cobb đánh cắp bí mật từ tiềm thức.",
                             "type": "single",
-                            "thumb_url": "https://vsmov.com/storage/images/inc-v.jpg",
-                            "poster_url": "https://vsmov.com/storage/images/inc-h.jpg",
+                            "thumb_url": "https://vsmov.me/storage/images/inc-v.jpg",
+                            "poster_url": "https://vsmov.me/storage/images/inc-h.jpg",
                             "episode_current": "Full",
                             "actor": [$actorsArray],
                             "tmdb": {"type": "movie", "id": 27205, "vote_average": 8.8, "vote_count": 35000}
@@ -178,7 +178,7 @@ class VSMOVOptimizationTest {
                             "slug": "no-tmdb-series",
                             "content": "Phim bộ không có tmdbId.",
                             "type": "series",
-                            "thumb_url": "https://vsmov.com/storage/images/s-v.jpg",
+                            "thumb_url": "https://vsmov.me/storage/images/s-v.jpg",
                             "episode_current": "Tập 2",
                             "episode_total": "10",
                             "actor": [$actorsArray]
@@ -196,7 +196,7 @@ class VSMOVOptimizationTest {
         )
         val provider = VSMOVProvider(vsmovAdapter = adapter, enrichmentApi = enrichmentApi)
 
-        val movieResp = provider.load("https://vsmov.com/phim/inception")!!
+        val movieResp = provider.load("https://vsmov.me/phim/inception")!!
         assertEquals(1, tmdbCalls.size)
         assertTrue(tmdbCalls.single().contains("/movie/27205/credits?"))
         val movieActors = movieResp.actors.orEmpty()
@@ -205,7 +205,7 @@ class VSMOVOptimizationTest {
         assertEquals("Cast 1", movieActors.first().actor.name)
 
         tmdbCalls.clear()
-        val seriesNoTmdb = provider.load("https://vsmov.com/phim/no-tmdb-series")!!
+        val seriesNoTmdb = provider.load("https://vsmov.me/phim/no-tmdb-series")!!
         assertTrue("Series without tmdbId/imdbId must fire 0 /search calls: $tmdbCalls", tmdbCalls.isEmpty())
         assertEquals(10, seriesNoTmdb.actors.orEmpty().size)
 
@@ -317,7 +317,7 @@ class VSMOVOptimizationTest {
         val providerForSearch = VSMOVProvider(vsmovAdapter = adapter, enrichmentApi = enrichmentApi)
         providerForSearch.search("an", 1)
         enrichmentApi.prewarmExternalMetaBySlug(
-            "https://vsmov.com/phim/an-type",
+            "https://vsmov.me/phim/an-type",
             sourceSiteUrl = adapter.siteUrl,
             sourceApiBaseUrl = adapter.apiBaseUrl,
             seriesOnly = true,
@@ -419,7 +419,7 @@ class VSMOVOptimizationTest {
 
         try {
             val m3u8 = "#EXTM3U\n#EXTINF:5.0,\nhttp://127.0.0.1:${upstream.localPort}/seg0.png\n#EXT-X-ENDLIST"
-            val plUrl = VSMOVStreamProxy.registerPlaylist(m3u8, "http://127.0.0.1:${upstream.localPort}/master.m3u8", "https://vsmov.com/")
+            val plUrl = VSMOVStreamProxy.registerPlaylist(m3u8, "http://127.0.0.1:${upstream.localPort}/master.m3u8", "https://vsmov.me/")
             val client = okhttp3.OkHttpClient()
             val segProxyUrl = client.newCall(okhttp3.Request.Builder().url(plUrl).build()).execute().use { it.body.string() }
                 .lines().first { it.contains("/seg/") }
@@ -526,7 +526,7 @@ class VSMOVOptimizationTest {
         val subResolver = VSMOVStreamResolver(customHttpTransport = transport)
         val subProvider = VSMOVProvider(vsmovAdapter = subAdapter, vsmovResolver = subResolver, enrichmentApi = enrichment)
 
-        val seriesLoad = subProvider.load("https://vsmov.com/phim/phim-da-phu-de") as com.lagradost.cloudstream3.TvSeriesLoadResponse
+        val seriesLoad = subProvider.load("https://vsmov.me/phim/phim-da-phu-de") as com.lagradost.cloudstream3.TvSeriesLoadResponse
         val epData = seriesLoad.episodes.first().data
         val parsedPayload = VSMOVProvider.parseVsmovLinkPayload(epData)!!
         assertEquals(3, parsedPayload.sources.first().apiSubtitles.size)
@@ -563,7 +563,7 @@ class VSMOVOptimizationTest {
                   "name": "Jumanji: Thế Giới Đảo Chiều",
                   "origin_name": "Jumanji: Open World",
                   "slug": "jumanji-the-gioi-dao-chieu",
-                  "thumb_url": "https://vsmov.com/storage/images/jumanji.jpg",
+                  "thumb_url": "https://vsmov.me/storage/images/jumanji.jpg",
                   "quality": "HDCAM",
                   "tmdb": {"type": "movie", "id": "1260649", "vote_average": "6.9", "vote_count": 91},
                   "imdb": {"id": "tt26735127"}
@@ -573,7 +573,7 @@ class VSMOVOptimizationTest {
                   "name": "Phim Chưa Đánh Giá",
                   "origin_name": "Unrated Film",
                   "slug": "phim-chua-danh-gia",
-                  "thumb_url": "https://vsmov.com/storage/images/unrated.jpg",
+                  "thumb_url": "https://vsmov.me/storage/images/unrated.jpg",
                   "tmdb": {"type": "movie", "id": "326973", "vote_average": "0.0", "vote_count": 0}
                 }
               ],
@@ -605,12 +605,12 @@ class VSMOVOptimizationTest {
         assertEquals(6.9, homeCards[0].score!!.toDouble(10), 0.05)
         assertNull(homeCards[0].quality)
         // BADGE_BIT_NO_AUDIO (32) | BADGE_BIT_CAM (16) = 48 -> draws ONLY bottom-center CAM, zero false top-left Trailer pill!
-        assertEquals("https://vsmov.com/storage/images/jumanji.jpg#lotus_badge=48", homeCards[0].posterUrl)
+        assertEquals("https://vsmov.me/storage/images/jumanji.jpg#lotus_badge=48", homeCards[0].posterUrl)
         assertTrue(com.lotusstream.NguonCParser.badgesFromMask(48).isEmpty())
         assertTrue(com.lotusstream.NguonCParser.hasCamBadge(48))
 
         assertNull(homeCards[1].score)
-        assertEquals("https://vsmov.com/storage/images/unrated.jpg", homeCards[1].posterUrl)
+        assertEquals("https://vsmov.me/storage/images/unrated.jpg", homeCards[1].posterUrl)
 
         val searchCards = provider.search("jumanji", 1).items
         assertEquals(6.9, searchCards[0].score!!.toDouble(10), 0.05)
@@ -656,7 +656,7 @@ class VSMOVOptimizationTest {
 
         try {
             val master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhttp://127.0.0.1:${upstream.localPort}/variant_stream\n"
-            val plUrl = VSMOVStreamProxy.registerPlaylist(master, "http://127.0.0.1:${upstream.localPort}/master.m3u8", "https://vsmov.com/")
+            val plUrl = VSMOVStreamProxy.registerPlaylist(master, "http://127.0.0.1:${upstream.localPort}/master.m3u8", "https://vsmov.me/")
             val client = okhttp3.OkHttpClient()
             val subProxyUrl = client.newCall(okhttp3.Request.Builder().url(plUrl).build()).execute().use { it.body.string() }
                 .lines().first { it.contains("/sub.m3u8") }
@@ -688,5 +688,228 @@ class VSMOVOptimizationTest {
         assertTrue("Hot VSMOV detail entry must survive TRIM_MEMORY_UI_HIDDEN", adapter.getCachedFilmDetailBundle("hot-vsmov") != null)
         assertEquals(1, detailHits.get())
         adapter.close()
+    }
+
+    @Test
+    fun vsmovDomainMigrationAndLegacyBookmarkCompatibility() {
+        assertEquals("https://vsmov.me", VSMOVAdapter.DEFAULT_SITE_URL)
+        assertEquals("https://vsmov.me/api", VSMOVAdapter.DEFAULT_API_BASE_URL)
+        assertEquals("https://vsmov.me/storage/images", VSMOVAdapter.DEFAULT_IMAGE_CDN_URL)
+
+        assertEquals("van-tuong-truyen", VSMOVAdapter.extractSlug("https://vsmov.me/phim/van-tuong-truyen"))
+        assertEquals("van-tuong-truyen", VSMOVAdapter.extractSlug("https://vsmov.me/api/phim/van-tuong-truyen"))
+        // Legacy vsmov.com bookmarks must still resolve seamlessly
+        assertEquals("van-tuong-truyen", VSMOVAdapter.extractSlug("https://vsmov.com/phim/van-tuong-truyen"))
+        assertEquals("van-tuong-truyen", VSMOVAdapter.extractSlug("https://vsmov.com/api/phim/van-tuong-truyen"))
+
+        assertTrue(VSMOVStreamResolver.isVsmovBroadcastEmbedUrl("https://v15.streamvsmov.com/video/9eedc84c-9a6d-40f5-9ee4-1fa4cc54ce31"))
+        assertTrue(VSMOVStreamResolver.isVsmovBroadcastEmbedUrl("https://v1.streamvsmov.me/video/9eedc84c-9a6d-40f5-9ee4-1fa4cc54ce31"))
+    }
+
+    @Test
+    fun vsmovGatesExternalSubtitlesStrictlyToSubtitleAudioSourcesAndTagsLinks() = runBlocking {
+        val multiAudioDetail = """
+            {
+              "status": true,
+              "movie": {
+                "name": "Vân Tương Truyện",
+                "slug": "van-tuong-truyen",
+                "type": "series",
+                "poster_url": "bg.jpg",
+                "subtitle": {"vie": "https://subs.vsmov.me/movie-level-vi.vtt"},
+                "episodes": [
+                  {
+                    "server_name": "Vietsub #1",
+                    "server_data": [
+                      {"name": "1", "slug": "tap-1", "link_embed": "https://v15.streamvsmov.com/video/1111111111111111", "subtitles": ["https://subs.vsmov.me/ep-vi.vtt"]}
+                    ]
+                  },
+                  {
+                    "server_name": "Thuyết minh",
+                    "server_data": [
+                      {"name": "1", "slug": "tap-1", "link_embed": "https://v15.streamvsmov.com/video/2222222222222222", "subtitles": ["https://subs.vsmov.me/tm-leak.vtt"]}
+                    ]
+                  },
+                  {
+                    "server_name": "Lồng tiếng #1",
+                    "server_data": [
+                      {"name": "1", "slug": "tap-1", "link_embed": "https://v8.streamvsmov.com/video/3333333333333333", "subtitles": ["https://subs.vsmov.me/lt-leak.vtt"]}
+                    ]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val adapter = VSMOVAdapter(httpFetcher = { _, _, _ -> NguonCApi.HttpResult(200, multiAudioDetail) })
+        val enrichment = NguonCApi(httpFetcher = { _, _, _ -> NguonCApi.HttpResult(404, "") })
+        val transport = object : VSMOVStreamResolver.HttpTransport {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutSec: Long): VSMOVStreamResolver.TransportResponse {
+                if (url.endsWith(".m3u8")) {
+                    return VSMOVStreamResolver.TransportResponse(200, "#EXTM3U\n#EXTINF:6.0,\nhttps://p25.streamvsmov.com/seg0.png\n#EXT-X-ENDLIST", url)
+                }
+                val hash = url.substringAfterLast('/')
+                return VSMOVStreamResolver.TransportResponse(
+                    200,
+                    """<script>const baseUrl="https://v15.streamvsmov.com";const videoHash="$hash";const playerOptions={enableSignedUrl:false,subtitles:[{"code":"vie","url":"https://v15.streamvsmov.com/embed-$hash.vtt"}]};</script>""",
+                    url,
+                )
+            }
+        }
+        val resolver = VSMOVStreamResolver(customHttpTransport = transport)
+        val provider = VSMOVProvider(vsmovAdapter = adapter, vsmovResolver = resolver, enrichmentApi = enrichment)
+
+        val loadResp = provider.load("https://vsmov.me/phim/van-tuong-truyen") as com.lagradost.cloudstream3.TvSeriesLoadResponse
+        val episodesBySeasonName = loadResp.seasonNames.orEmpty().associate { sd ->
+            sd.name to loadResp.episodes.first { it.season == sd.season }
+        }
+
+        // 1. Lồng Tiếng & Thuyết Minh episode payloads omit apiSubtitles JSON and emit 0 SubtitleFiles even if embed HTML contains subtitles!
+        for (nonSubAudio in listOf("Lồng Tiếng", "Thuyết Minh")) {
+            val ep = episodesBySeasonName.getValue(nonSubAudio)
+            val parsed = VSMOVProvider.parseVsmovLinkPayload(ep.data)!!
+            assertTrue("$nonSubAudio payload must not carry apiSubtitles", parsed.sources.single().apiSubtitles.isEmpty())
+
+            val subs = ArrayList<SubtitleFile>()
+            val links = ArrayList<ExtractorLink>()
+            assertTrue(provider.loadLinks(ep.data, isCasting = false, { subs.add(it) }, { links.add(it) }))
+            assertTrue("$nonSubAudio must emit ZERO subtitles: $subs", subs.isEmpty())
+            assertEquals(1, links.size)
+            assertEquals(VSMOVStreamResolver.EXTRACTOR_DATA_SUB_OFF, links.single().extractorData)
+            assertEquals(
+                VSMOVPlayerSubtitleController.VsmovLinkSubMode.SUB_OFF,
+                VSMOVPlayerSubtitleController.classifyExtractorLinkMode(links.single()),
+            )
+        }
+
+        // 2. Phụ Đề episode emits subtitles and tags link with EXTRACTOR_DATA_SUB_ON
+        val phuDeEp = episodesBySeasonName.getValue("Phụ Đề")
+        val phuDeSubs = ArrayList<SubtitleFile>()
+        val phuDeLinks = ArrayList<ExtractorLink>()
+        assertTrue(provider.loadLinks(phuDeEp.data, isCasting = false, { phuDeSubs.add(it) }, { phuDeLinks.add(it) }))
+        assertTrue("Phụ đề must emit external subtitles", phuDeSubs.isNotEmpty())
+        assertEquals(1, phuDeLinks.size)
+        assertEquals(VSMOVStreamResolver.EXTRACTOR_DATA_SUB_ON, phuDeLinks.single().extractorData)
+        assertEquals(
+            VSMOVPlayerSubtitleController.VsmovLinkSubMode.SUB_ON,
+            VSMOVPlayerSubtitleController.classifyExtractorLinkMode(phuDeLinks.single()),
+        )
+
+        provider.close()
+        resolver.close()
+        adapter.close()
+        enrichment.close()
+    }
+
+    @Test
+    fun vsmovPlayerSubtitleSyncSelectsOnlyOnSubtitleAudioAndAutoDeselectsOthersWithoutReload() {
+        data class FakeSub(val name: String, val lang: String)
+
+        val viSub = FakeSub("Tiếng Việt", "vi")
+        val enSub = FakeSub("Tiếng Anh", "en")
+        var prefAutoSelect: String? = "vi"
+        var playerActiveSub: FakeSub? = null
+        var generatorSelectedSub: FakeSub? = null
+        var availableSubs: MutableList<FakeSub> = mutableListOf()
+        var reloadCount = 0
+
+        val host = object : VSMOVPlayerSubtitleController.SubtitleSyncEngine.HostBridge<FakeSub> {
+            override fun getPreferredAutoSelectLang(): String? = prefAutoSelect
+            override fun setPreferredAutoSelectLang(lang: String?) {
+                prefAutoSelect = lang
+            }
+            override fun getCurrentPreferredSubtitle(): FakeSub? = playerActiveSub
+            override fun setGeneratorSelectedSubtitle(sub: FakeSub?) {
+                generatorSelectedSub = sub
+            }
+            override fun applyPlayerPreferredSubtitle(sub: FakeSub?): Boolean {
+                playerActiveSub = sub
+                return false // IS_ACTIVE in-place DefaultTrackSelector update (zero reload)
+            }
+            override fun reloadPlayerForLateSubtitle() {
+                reloadCount++
+            }
+            override fun getAvailableSubtitles(): Collection<FakeSub> = availableSubs
+        }
+
+        val engine = VSMOVPlayerSubtitleController.SubtitleSyncEngine<FakeSub>(
+            initialUserAutoSelectLang = prefAutoSelect,
+            subNameOf = { it.name },
+            subLangOf = { it.lang },
+        )
+
+        // 1. Movie starts playing "VSMOV - Lồng tiếng" first while "VSMOV - Phụ đề" resolves in background:
+        //    must pause auto-select, keep subtitles OFF, and cause 0 reloads when background .vtt arrives!
+        engine.sync(
+            linkIdentity = "VSMOV - Lồng tiếng|http://127.0.0.1:43841/pl.m3u8?id=lt",
+            mode = VSMOVPlayerSubtitleController.VsmovLinkSubMode.SUB_OFF,
+            trigger = VSMOVPlayerSubtitleController.SyncTrigger.PLAYER_ATTACHED,
+            host = host,
+        )
+        assertEquals("", prefAutoSelect)
+        assertNull(playerActiveSub)
+        assertNull(generatorSelectedSub)
+
+        availableSubs.add(enSub)
+        availableSubs.add(viSub)
+        engine.sync(
+            linkIdentity = "VSMOV - Lồng tiếng|http://127.0.0.1:43841/pl.m3u8?id=lt",
+            mode = VSMOVPlayerSubtitleController.VsmovLinkSubMode.SUB_OFF,
+            trigger = VSMOVPlayerSubtitleController.SyncTrigger.SUBS_UPDATED,
+            host = host,
+        )
+        assertNull("Background subtitle arrival during Lồng tiếng must NOT enable subtitles", playerActiveSub)
+        assertEquals(0, reloadCount)
+
+        // 2. User switches in-player to "VSMOV - Phụ đề": automatically selects Tiếng Việt and restores preference!
+        engine.sync(
+            linkIdentity = "VSMOV - Phụ đề|http://127.0.0.1:43841/pl.m3u8?id=pd",
+            mode = VSMOVPlayerSubtitleController.VsmovLinkSubMode.SUB_ON,
+            trigger = VSMOVPlayerSubtitleController.SyncTrigger.PLAYER_ATTACHED,
+            host = host,
+        )
+        assertEquals("vi", prefAutoSelect)
+        assertEquals(viSub, playerActiveSub)
+        assertEquals(viSub, generatorSelectedSub)
+        assertEquals(0, reloadCount)
+
+        // 3. User switches in-player to "VSMOV - Thuyết minh": automatically deselects subtitles in-place (0 reloads)!
+        engine.sync(
+            linkIdentity = "VSMOV - Thuyết minh|http://127.0.0.1:43841/pl.m3u8?id=tm",
+            mode = VSMOVPlayerSubtitleController.VsmovLinkSubMode.SUB_OFF,
+            trigger = VSMOVPlayerSubtitleController.SyncTrigger.PLAYER_ATTACHED,
+            host = host,
+        )
+        assertNull("Switching to Thuyết minh must auto-deselect subtitles", playerActiveSub)
+        assertNull(generatorSelectedSub)
+        assertEquals("", prefAutoSelect)
+        assertEquals(0, reloadCount)
+
+        // 4. Even if user previously had empty subs_auto_select, switching back to "VSMOV - Phụ đề" selects Tiếng Việt!
+        val engineFromEmptyPref = VSMOVPlayerSubtitleController.SubtitleSyncEngine<FakeSub>(
+            initialUserAutoSelectLang = "",
+            subNameOf = { it.name },
+            subLangOf = { it.lang },
+        )
+        prefAutoSelect = ""
+        playerActiveSub = null
+        generatorSelectedSub = null
+        engineFromEmptyPref.sync(
+            linkIdentity = "VSMOV - Phụ đề|http://127.0.0.1:43841/pl.m3u8?id=pd2",
+            mode = VSMOVPlayerSubtitleController.VsmovLinkSubMode.SUB_ON,
+            trigger = VSMOVPlayerSubtitleController.SyncTrigger.PLAYER_ATTACHED,
+            host = host,
+        )
+        assertEquals(viSub, playerActiveSub)
+        assertEquals(viSub, generatorSelectedSub)
+
+        // 5. Switching to a non-VSMOV link restores saved auto-select language without mutating player tracks
+        engine.sync(
+            linkIdentity = "OtherSource|https://example.com/master.m3u8",
+            mode = VSMOVPlayerSubtitleController.VsmovLinkSubMode.NOT_VSMOV,
+            trigger = VSMOVPlayerSubtitleController.SyncTrigger.PLAYER_ATTACHED,
+            host = host,
+        )
+        assertEquals("vi", prefAutoSelect)
     }
 }

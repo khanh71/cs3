@@ -87,8 +87,10 @@ subprojects {
 
         cloudstream("com.lagradost:cloudstream3:pre-release")
 
-        // Compile against Coil 3 core/singleton API already bundled in Cloudstream host APK classloader
+        // Compile against Coil 3 and AndroidX Fragment/Lifecycle APIs already bundled in Cloudstream host APK classloader
         compileOnly("io.coil-kt.coil3:coil:3.0.4")
+        compileOnly("androidx.fragment:fragment-ktx:1.8.5")
+        compileOnly("androidx.lifecycle:lifecycle-livedata:2.8.7")
 
         implementation(kotlin("stdlib"))
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.0")
@@ -101,6 +103,8 @@ subprojects {
         testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.0")
         testImplementation("org.mozilla:rhino:1.7.15")
         testImplementation("io.coil-kt.coil3:coil:3.0.4")
+        testImplementation("androidx.fragment:fragment-ktx:1.8.5")
+        testImplementation("androidx.lifecycle:lifecycle-livedata:2.8.7")
     }
 
     afterEvaluate {
@@ -113,3 +117,4 @@ subprojects {
 tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
+

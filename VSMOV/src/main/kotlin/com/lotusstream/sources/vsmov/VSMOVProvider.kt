@@ -42,7 +42,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Independent Cloudstream Provider for VSMOV (`https://vsmov.com` / `https://vsmov.com/api`).
+ * Independent Cloudstream Provider for VSMOV (`https://vsmov.me` / `https://vsmov.me/api`).
  *
  * Key VSMOV-specific guarantees on top of [AdapterBackedProvider]:
  * 1. Compact List Poster Honesty:
@@ -544,17 +544,22 @@ class VSMOVProvider(
 
         fun toVsmovSource(section: NguonCParser.ServerSeasonSection, epEntry: NguonCParser.ServerEpisodeEntry): VSMOVServerSource {
             val src = epEntry.source
-            val lookupKey = VSMOVAdapter.buildSourceSubLookupKey(epEntry.rawSlug, src.embed, src.m3u8)
-            val epApiSubs = bundle.apiSubtitlesBySourceKey[lookupKey].orEmpty()
-            val mergedApiSubs = if (bundle.movieLevelSubtitles.isEmpty()) {
-                epApiSubs
-            } else {
-                epApiSubs + bundle.movieLevelSubtitles
-            }
             val displayServer = if (section.rawServerName.trim().equals("4K", ignoreCase = true)) {
                 "4K"
             } else {
                 section.displayName
+            }
+            val allowSubs = VSMOVStreamResolver.isSubtitleAudioSource(section.rawServerName, displayServer)
+            val mergedApiSubs = if (!allowSubs) {
+                emptyList()
+            } else {
+                val lookupKey = VSMOVAdapter.buildSourceSubLookupKey(epEntry.rawSlug, src.embed, src.m3u8)
+                val epApiSubs = bundle.apiSubtitlesBySourceKey[lookupKey].orEmpty()
+                if (bundle.movieLevelSubtitles.isEmpty()) {
+                    epApiSubs
+                } else {
+                    epApiSubs + bundle.movieLevelSubtitles
+                }
             }
             return VSMOVServerSource(
                 serverName = displayServer,
@@ -636,13 +641,19 @@ class VSMOVProvider(
         for (section in state.serverSeasons) {
             val seasonNum = section.seasonNumber
             val is4kSection = section.rawServerName.trim().equals("4K", ignoreCase = true)
-            val isVietsubSection = !is4kSection && section.kind == NguonCParser.AudioServerKind.PHU_DE
             val displayServer = if (is4kSection) "4K" else section.displayName
+            val allowSectionSubs = VSMOVStreamResolver.isSubtitleAudioSource(section.rawServerName, displayServer)
+            val isVietsubSection = !is4kSection && allowSectionSubs && section.kind == NguonCParser.AudioServerKind.PHU_DE
+            val sectionMovieSubsElements = if (allowSectionSubs) preSerializedMovieLevelSubsElements else null
             for (epEntry in section.episodes) {
                 val src = epEntry.source
-                val lookupKey = VSMOVAdapter.buildSourceSubLookupKey(epEntry.rawSlug, src.embed, src.m3u8)
-                val epApiSubs = bundle.apiSubtitlesBySourceKey[lookupKey].orEmpty()
-                val hasAnyApiSubs = epApiSubs.isNotEmpty() || preSerializedMovieLevelSubsElements != null
+                val epApiSubs = if (allowSectionSubs) {
+                    val lookupKey = VSMOVAdapter.buildSourceSubLookupKey(epEntry.rawSlug, src.embed, src.m3u8)
+                    bundle.apiSubtitlesBySourceKey[lookupKey].orEmpty()
+                } else {
+                    emptyList()
+                }
+                val hasAnyApiSubs = epApiSubs.isNotEmpty() || sectionMovieSubsElements != null
 
                 srcBuilder.setLength(0)
                 appendVsmovServerSourceJsonFast(
@@ -654,7 +665,7 @@ class VSMOVProvider(
                     embed = src.embed,
                     m3u8 = src.m3u8,
                     episodeSubtitles = epApiSubs,
-                    preSerializedMovieSubsElements = preSerializedMovieLevelSubsElements,
+                    preSerializedMovieSubsElements = sectionMovieSubsElements,
                 )
                 val sourceJson = srcBuilder.toString()
 

@@ -72,16 +72,17 @@ open class StreamVsmovExtractor(
                 this.referer = resolved.referer
                 this.quality = resolved.detectedQuality ?: Qualities.P1080.value
                 this.headers = resolved.headers
+                this.extractorData = VSMOVStreamResolver.EXTRACTOR_DATA_SUB_ON
             }
         )
     }
 }
 
 /**
- * Dedicated stream & external subtitle resolver for VSMOV (`https://vsmov.com` / `*.streamvsmov.com`).
+ * Dedicated stream & external subtitle resolver for VSMOV (`https://vsmov.me` / `*.streamvsmov.com`).
  *
  * Verified live architecture across `v1..v15.streamvsmov.com` and `s*.streamvsmov.com`:
- * 1. Fetches the `/video/{uuid}` broadcast-player HTML with `Referer: https://vsmov.com/`.
+ * 1. Fetches the `/video/{uuid}` broadcast-player HTML with `Referer: https://vsmov.me/`.
  * 2. Extracts `playerOptions` (`enableSignedUrl`, `signedMasterUrl`, `subtitles`), `baseUrl`, and `videoHash`:
  *    - Signed mode (`enableSignedUrl: true`): uses `signedMasterUrl` (`.../master.m3u8?expires=...&signature=...`).
  *    - Basic mode (`enableSignedUrl: false`): constructs `${baseUrl}/stream/${videoHash}/master.m3u8`.
@@ -217,13 +218,24 @@ class VSMOVStreamResolver(
         val serverQuality = inferQualityFromServerOrHint(source.rawServerName, source.serverName, qualityHint)
         val displayServer = formatVsmovServerLabel(source.serverName)
         val linkLabel = "$providerName - $displayServer"
+        val allowSubtitles = isSubtitleAudioSource(source.rawServerName, displayServer)
+        val extractorSubTag = if (allowSubtitles) EXTRACTOR_DATA_SUB_ON else EXTRACTOR_DATA_SUB_OFF
+        val effectiveSubtitleCallback: (SubtitleFile) -> Unit = if (allowSubtitles) subtitleCallback else NOOP_SUBTITLE_CALLBACK
+        val taggedLinkCallback: (ExtractorLink) -> Unit = { emitted ->
+            if (emitted.extractorData.isNullOrEmpty()) {
+                emitted.extractorData = extractorSubTag
+            }
+            callback(emitted)
+        }
 
-        // Emit any API-level subtitles attached directly to the episode/movie DTO
-        val apiSubs = normalizeSubtitleTracks(
-            tracks = source.apiSubtitles,
-            baseOrigin = siteUrl,
-        )
-        emitResolvedSubtitles(apiSubs, "$siteUrl/", isCasting, subtitleCallback)
+        // Emit API-level external subtitles ONLY for subtitle audio sources (never for Lồng tiếng / Thuyết minh / Raw)
+        if (allowSubtitles && source.apiSubtitles.isNotEmpty()) {
+            val apiSubs = normalizeSubtitleTracks(
+                tracks = source.apiSubtitles,
+                baseOrigin = siteUrl,
+            )
+            emitResolvedSubtitles(apiSubs, "$siteUrl/", isCasting, effectiveSubtitleCallback)
+        }
 
         // 1. Direct M3U8 / MP4 URL if provided directly by API
         val directCandidate = normalizeHttpCandidate(source.m3u8)
@@ -243,6 +255,7 @@ class VSMOVStreamResolver(
                             "User-Agent" to NguonCApi.USER_AGENT,
                             "Origin" to origin,
                         )
+                        this.extractorData = extractorSubTag
                     }
                 )
                 return true
@@ -250,7 +263,16 @@ class VSMOVStreamResolver(
 
             val verifiedDirect = verifyHlsPlaylist(directCandidate, "$siteUrl/")
             if (verifiedDirect != null) {
-                emitVerifiedStream(linkLabel, serverQuality, verifiedDirect, isCasting, subtitleCallback, callback)
+                emitVerifiedStream(
+                    linkLabel = linkLabel,
+                    fallbackQuality = serverQuality,
+                    resolved = verifiedDirect,
+                    isCasting = isCasting,
+                    allowSubtitles = allowSubtitles,
+                    extractorSubTag = extractorSubTag,
+                    subtitleCallback = effectiveSubtitleCallback,
+                    callback = callback,
+                )
                 return true
             }
         }
@@ -275,21 +297,40 @@ class VSMOVStreamResolver(
                             "User-Agent" to NguonCApi.USER_AGENT,
                             "Origin" to origin,
                         )
+                        this.extractorData = extractorSubTag
                     }
                 )
                 return true
             }
             val verifiedDirect = verifyHlsPlaylist(embedUrl, "$siteUrl/")
             if (verifiedDirect != null) {
-                emitVerifiedStream(linkLabel, serverQuality, verifiedDirect, isCasting, subtitleCallback, callback)
+                emitVerifiedStream(
+                    linkLabel = linkLabel,
+                    fallbackQuality = serverQuality,
+                    resolved = verifiedDirect,
+                    isCasting = isCasting,
+                    allowSubtitles = allowSubtitles,
+                    extractorSubTag = extractorSubTag,
+                    subtitleCallback = effectiveSubtitleCallback,
+                    callback = callback,
+                )
                 return true
             }
         }
 
-        // 2b. VSMOV primary embed cluster (`*.streamvsmov.com` or `/video/{uuid}`)
+        // 2b. VSMOV primary embed cluster (`*.streamvsmov.com` / `*.streamvsmov.me` or `/video/{uuid}`)
         if (isVsmovBroadcastEmbedUrl(embedUrl)) {
             val resolved = resolveVsmovEmbed(embedUrl, movieSlug) ?: return false
-            emitVerifiedStream(linkLabel, serverQuality, resolved, isCasting, subtitleCallback, callback)
+            emitVerifiedStream(
+                linkLabel = linkLabel,
+                fallbackQuality = serverQuality,
+                resolved = resolved,
+                isCasting = isCasting,
+                allowSubtitles = allowSubtitles,
+                extractorSubTag = extractorSubTag,
+                subtitleCallback = effectiveSubtitleCallback,
+                callback = callback,
+            )
             return true
         }
 
@@ -307,8 +348,8 @@ class VSMOVStreamResolver(
                     embed = embedUrl,
                     m3u8 = source.m3u8,
                 ),
-                subtitleCallback = subtitleCallback,
-                callback = callback,
+                subtitleCallback = effectiveSubtitleCallback,
+                callback = taggedLinkCallback,
                 isCasting = isCasting,
             )
         }
@@ -316,7 +357,7 @@ class VSMOVStreamResolver(
         // 2d. Built-in Cloudstream extractors for third-party hosts (Okru, Dood, Filemoon, etc.)
         val extractedByBuiltIn = try {
             if (customHttpTransport == null) {
-                loadExtractor(embedUrl, "$siteUrl/", subtitleCallback, callback)
+                loadExtractor(embedUrl, "$siteUrl/", effectiveSubtitleCallback, taggedLinkCallback)
             } else {
                 false
             }
@@ -338,7 +379,16 @@ class VSMOVStreamResolver(
                 maxAttempts = 1,
             )
             if (genericResolved != null) {
-                emitVerifiedStream(linkLabel, serverQuality, genericResolved, isCasting, subtitleCallback, callback)
+                emitVerifiedStream(
+                    linkLabel = linkLabel,
+                    fallbackQuality = serverQuality,
+                    resolved = genericResolved,
+                    isCasting = isCasting,
+                    allowSubtitles = allowSubtitles,
+                    extractorSubTag = extractorSubTag,
+                    subtitleCallback = effectiveSubtitleCallback,
+                    callback = callback,
+                )
                 return true
             }
         }
@@ -351,10 +401,14 @@ class VSMOVStreamResolver(
         fallbackQuality: Int,
         resolved: ResolvedVsmovStream,
         isCasting: Boolean,
+        allowSubtitles: Boolean,
+        extractorSubTag: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ) {
-        emitResolvedSubtitles(resolved.subtitles, resolved.referer, isCasting, subtitleCallback)
+        if (allowSubtitles && resolved.subtitles.isNotEmpty()) {
+            emitResolvedSubtitles(resolved.subtitles, resolved.referer, isCasting, subtitleCallback)
+        }
 
         val playbackUrl = if (!isCasting && resolved.type == ExtractorLinkType.M3U8 && resolved.rawPlaylist != null) {
             VSMOVStreamProxy.registerPlaylist(
@@ -376,6 +430,7 @@ class VSMOVStreamResolver(
                 this.referer = resolved.referer
                 this.quality = maxOf(resolved.detectedQuality ?: 0, fallbackQuality).takeIf { it > 0 } ?: Qualities.P1080.value
                 this.headers = resolved.headers
+                this.extractorData = extractorSubTag
             }
         )
     }
@@ -590,6 +645,10 @@ class VSMOVStreamResolver(
     )
 
     companion object {
+        const val EXTRACTOR_DATA_SUB_ON = "vsmov:sub_on"
+        const val EXTRACTOR_DATA_SUB_OFF = "vsmov:sub_off"
+        private val NOOP_SUBTITLE_CALLBACK: (SubtitleFile) -> Unit = {}
+
         private const val RESOLVE_TIMEOUT_SECONDS = 15L
         private const val FALLBACK_MIRROR_TIMEOUT_SECONDS = 5L
         private const val MAX_ATTEMPTS = 2
@@ -710,6 +769,62 @@ class VSMOVStreamResolver(
             "heb" to LanguageSpec("Tiếng Do Thái", 41),
         )
 
+        /**
+         * Returns `true` ONLY for VSMOV audio sources that require external soft subtitles
+         * (`Phụ đề` / `Vietsub` / `Sub` and non-dubbed `4K`), and `false` for all other audio
+         * sources (`Lồng tiếng`, `Thuyết minh`, `Raw` / `Nosub`, `Trailer`) so non-subtitle audio
+         * streams never emit or auto-select overlapping subtitles.
+         */
+        internal fun isSubtitleAudioSource(
+            rawServerName: String?,
+            displayServerName: String? = null,
+        ): Boolean {
+            if (isNonSubtitleAudioFolded(NguonCParser.foldVietnameseAscii(rawServerName))) return false
+            if (displayServerName != null && displayServerName != rawServerName) {
+                if (isNonSubtitleAudioFolded(NguonCParser.foldVietnameseAscii(displayServerName))) return false
+            }
+            return true
+        }
+
+        private fun isNonSubtitleAudioFolded(folded: String): Boolean {
+            if (folded.isEmpty()) return false
+            return folded.contains("long tieng") ||
+                folded.contains("longtieng") ||
+                folded.contains("thuyet minh") ||
+                folded.contains("thuyetminh") ||
+                folded.contains("voiceover") ||
+                folded.contains("nosub") ||
+                folded.contains("no sub") ||
+                folded.contains("khong phu de") ||
+                folded.contains("ban goc") ||
+                folded.contains("trailer") ||
+                folded.contains("teaser") ||
+                containsAsciiWordFast(folded, "dub") ||
+                containsAsciiWordFast(folded, "dubbed") ||
+                containsAsciiWordFast(folded, "lt") ||
+                containsAsciiWordFast(folded, "tm") ||
+                containsAsciiWordFast(folded, "raw")
+        }
+
+        private fun containsAsciiWordFast(text: String, word: String): Boolean {
+            val wLen = word.length
+            val tLen = text.length
+            if (tLen < wLen) return false
+            var idx = text.indexOf(word)
+            while (idx >= 0) {
+                val beforeOk = idx == 0 || !isAsciiAlphaNum(text[idx - 1])
+                val end = idx + wLen
+                val afterOk = end == tLen || !isAsciiAlphaNum(text[end])
+                if (beforeOk && afterOk) return true
+                idx = text.indexOf(word, idx + 1)
+            }
+            return false
+        }
+
+        private fun isAsciiAlphaNum(c: Char): Boolean {
+            return c in 'a'..'z' || c in '0'..'9' || c in 'A'..'Z' || c == '_'
+        }
+
         internal fun isVsmovBroadcastEmbedUrl(url: String?): Boolean {
             if (url.isNullOrBlank()) return false
             val httpUrl = url.toHttpUrlOrNull()
@@ -719,6 +834,8 @@ class VSMOVStreamResolver(
                 ?: runCatching { URI(url).path?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
             return host == "streamvsmov.com" ||
                 host.endsWith(".streamvsmov.com") ||
+                host == "streamvsmov.me" ||
+                host.endsWith(".streamvsmov.me") ||
                 URL_VIDEO_HASH_REGEX.containsMatchIn(path)
         }
 

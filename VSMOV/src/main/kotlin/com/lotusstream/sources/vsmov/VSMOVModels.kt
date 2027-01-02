@@ -11,7 +11,7 @@ import com.lotusstream.FastHttpClient
 import com.lotusstream.RelaxedCleanStringDeserializer
 
 /**
- * Compact Jackson DTOs for official VSMOV REST API (`https://vsmov.com/api`, documented at `https://vsmov.com/api-document`).
+ * Compact Jackson DTOs for official VSMOV REST API (`https://vsmov.me/api`, documented at `https://vsmov.me/api-document`).
  *
  * Uses zero `JsonNode` AST trees: polymorphic image fields (`"poster_url": {}`) and flexible API subtitle
  * fields (`"subtitle"` as String, Array, Object, or language-code Map) are deserialized directly from

@@ -1,4 +1,4 @@
-version = 3
+version = 4
 
 cloudstream {
     authors = listOf("VSMOV Extension")
@@ -22,5 +22,5 @@ cloudstream {
 
     requiresResources = false
     language = "vi"
-    iconUrl = "https://vsmov.com/favicon-vsm.png"
+    iconUrl = "https://vsmov.me/favicon-vsm.png"
 }
