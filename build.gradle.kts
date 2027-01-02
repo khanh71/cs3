@@ -12,6 +12,8 @@ buildscript {
     }
 
     dependencies {
+        // R8/D8 8.13.25 understands Kotlin 2.3 metadata (eliminating 260k+ lines of D8 metadata stack traces on CI)
+        classpath("com.android.tools:r8:8.13.25")
         classpath("com.android.tools.build:gradle:8.7.3")
         // Pin to verified JitPack commit 81b1d424d2 because upstream -SNAPSHOT (32895aedb6) fails to build on JitPack
         classpath("com.github.recloudstream:gradle:81b1d424d2")
@@ -87,10 +89,11 @@ subprojects {
 
         cloudstream("com.lagradost:cloudstream3:pre-release")
 
-        // Compile against Coil 3 and AndroidX Fragment/Lifecycle APIs already bundled in Cloudstream host APK classloader
+        // Compile against Coil 3 and AndroidX Fragment/Lifecycle/ViewBinding APIs already bundled in Cloudstream host APK classloader
         compileOnly("io.coil-kt.coil3:coil:3.0.4")
         compileOnly("androidx.fragment:fragment-ktx:1.8.5")
         compileOnly("androidx.lifecycle:lifecycle-livedata:2.8.7")
+        compileOnly("androidx.databinding:viewbinding:8.7.3")
 
         implementation(kotlin("stdlib"))
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.0")
@@ -105,6 +108,10 @@ subprojects {
         testImplementation("io.coil-kt.coil3:coil:3.0.4")
         testImplementation("androidx.fragment:fragment-ktx:1.8.5")
         testImplementation("androidx.lifecycle:lifecycle-livedata:2.8.7")
+        testImplementation("androidx.databinding:viewbinding:8.7.3")
+        testImplementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+        testImplementation("dev.whyoleg.cryptography:cryptography-core:0.6.0")
+        testImplementation("dev.whyoleg.cryptography:cryptography-provider-jdk:0.6.0")
     }
 
     afterEvaluate {

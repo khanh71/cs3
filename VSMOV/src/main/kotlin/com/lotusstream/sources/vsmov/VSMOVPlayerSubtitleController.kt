@@ -11,6 +11,7 @@ import android.view.View
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
+import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
@@ -25,6 +26,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lotusstream.NguonCParser
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
+import java.lang.reflect.Method
 import java.util.Collections
 import java.util.Locale
 import java.util.WeakHashMap
@@ -317,19 +319,88 @@ object VSMOVPlayerSubtitleController {
         var cs3EventHandlerField: Field? = null
             private set
 
+        @Volatile
+        var cs3SubtitleHelperField: Field? = null
+            private set
+
+        @Volatile
+        var subtitleHelperAllSubsField: Field? = null
+            private set
+
+        @Volatile
+        private var vmClassResolved = false
+
+        @Volatile
+        var vmGetCurrentSubsLiveMethod: Method? = null
+            private set
+
+        @Volatile
+        var vmGetCurrentLinksLiveMethod: Method? = null
+            private set
+
+        @Volatile
+        var vmGetStateMethod: Method? = null
+            private set
+
+        @Volatile
+        var videoStateGetSubtitlesMethod: Method? = null
+            private set
+
+        @Volatile
+        var videoLiveGetValueMethod: Method? = null
+            private set
+
         fun ensureCs3Fields(playerInstance: Any) {
             if (cs3ClassResolved) return
             val cls = playerInstance.javaClass
             if (cls.name == CS3_PLAYER_CLASS_NAME) {
                 cs3CurrentLinkField = findDeclaredField(cls, "currentLink")
                 cs3EventHandlerField = findDeclaredField(cls, "eventHandler")
+                val helperField = findDeclaredField(cls, "subtitleHelper")
+                cs3SubtitleHelperField = helperField
+                if (helperField != null) {
+                    subtitleHelperAllSubsField = findDeclaredField(helperField.type, "allSubtitles")
+                }
                 cs3ClassResolved = true
             }
+        }
+
+        fun ensureViewModelMethods(vmInstance: Any) {
+            if (vmClassResolved) return
+            val cls = vmInstance.javaClass
+            // Cloudstream 2027+ renamed `getCurrentSubs()` -> `getCurrentSubtitles(): LiveData<VideoLive<Set<SubtitleData>>>`
+            vmGetCurrentSubsLiveMethod = findZeroArgMethod(cls, "getCurrentSubtitles")
+                ?: findZeroArgMethod(cls, "getCurrentSubs")
+            vmGetCurrentLinksLiveMethod = findZeroArgMethod(cls, "getCurrentLinks")
+            val stateGetter = findZeroArgMethod(cls, "getState")
+            vmGetStateMethod = stateGetter
+            if (stateGetter != null) {
+                videoStateGetSubtitlesMethod = findZeroArgMethod(stateGetter.returnType, "getSubtitles")
+            }
+            vmClassResolved = true
+        }
+
+        fun unwrapLiveValue(raw: Any?): Any? {
+            if (raw == null || raw is Collection<*>) return raw
+            var getter = videoLiveGetValueMethod
+            if (getter == null || !getter.declaringClass.isInstance(raw)) {
+                getter = findZeroArgMethod(raw.javaClass, "getValue")
+                if (getter != null) {
+                    videoLiveGetValueMethod = getter
+                }
+            }
+            return if (getter != null) runCatching { getter.invoke(raw) }.getOrNull() else raw
         }
 
         private fun findDeclaredField(cls: Class<*>, name: String): Field? {
             return runCatching {
                 cls.getDeclaredField(name).apply { isAccessible = true }
+            }.getOrNull()
+        }
+
+        private fun findZeroArgMethod(cls: Class<*>, name: String): Method? {
+            return runCatching {
+                cls.getMethod(name).apply { isAccessible = true }
             }.getOrNull()
         }
     }
@@ -534,15 +605,38 @@ object VSMOVPlayerSubtitleController {
             @Suppress("UNCHECKED_CAST")
             override fun getAvailableSubtitles(): Collection<SubtitleData> {
                 val fromField = runCatching {
-                    handles.genCurrentSubsField?.get(gp) as? Set<SubtitleData>
+                    handles.genCurrentSubsField?.get(gp) as? Collection<SubtitleData>
                 }.getOrNull()
                 if (!fromField.isNullOrEmpty()) return fromField
 
-                val vm = runCatching { handles.genViewModelField?.get(gp) }.getOrNull() ?: return emptyList()
-                val liveSubs = runCatching {
-                    (vm as? com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel)?.currentSubs?.value
-                }.getOrNull()
-                return liveSubs.orEmpty()
+                val vm = runCatching { handles.genViewModelField?.get(gp) }.getOrNull()
+                if (vm != null) {
+                    handles.ensureViewModelMethods(vm)
+                    val stateObj = runCatching { handles.vmGetStateMethod?.invoke(vm) }.getOrNull()
+                    if (stateObj != null) {
+                        val stateSubs = runCatching {
+                            handles.videoStateGetSubtitlesMethod?.invoke(stateObj) as? Collection<SubtitleData>
+                        }.getOrNull()
+                        if (!stateSubs.isNullOrEmpty()) return stateSubs
+                    }
+                    val liveObj = runCatching { handles.vmGetCurrentSubsLiveMethod?.invoke(vm) as? LiveData<*> }.getOrNull()
+                    val unwrapped = handles.unwrapLiveValue(liveObj?.value) as? Collection<SubtitleData>
+                    if (!unwrapped.isNullOrEmpty()) return unwrapped
+                }
+
+                val player = runCatching { gp.player }.getOrNull()
+                if (player != null) {
+                    handles.ensureCs3Fields(player)
+                    val helper = runCatching { handles.cs3SubtitleHelperField?.get(player) }.getOrNull()
+                    if (helper != null) {
+                        val helperSubs = runCatching {
+                            handles.subtitleHelperAllSubsField?.get(helper) as? Collection<SubtitleData>
+                        }.getOrNull()
+                        if (!helperSubs.isNullOrEmpty()) return helperSubs
+                    }
+                }
+
+                return emptyList()
             }
         }
 
@@ -565,16 +659,15 @@ object VSMOVPlayerSubtitleController {
 
         ensurePlayerEventWrapperInstalled(gp, binding)
 
-        // Observe viewModel.currentSubs & viewModel.currentLinks using viewLifecycleOwner
-        // (runs immediately after GeneratorPlayer's own observers registered inside GeneratorPlayer.onViewCreated)
+        // Observe viewModel subtitles & links LiveData across both legacy (`getCurrentSubs`) and 2027+ (`getCurrentSubtitles`) builds
         val viewOwner = runCatching { gp.viewLifecycleOwner }.getOrNull()
-        val vm = runCatching {
-            handles.genViewModelField?.get(gp) as? com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
-        }.getOrNull()
+        val vm = runCatching { handles.genViewModelField?.get(gp) }.getOrNull()
 
         if (viewOwner != null && vm != null) {
-            val subsLiveData = runCatching { vm.currentSubs }.getOrNull()
-            subsLiveData?.observe(
+            handles.ensureViewModelMethods(vm)
+            val subsLiveData = runCatching { handles.vmGetCurrentSubsLiveMethod?.invoke(vm) as? LiveData<*> }.getOrNull()
+            @Suppress("UNCHECKED_CAST")
+            (subsLiveData as? LiveData<Any?>)?.observe(
                 viewOwner,
                 Observer {
                     ensurePlayerEventWrapperInstalled(gp, binding)
@@ -582,8 +675,9 @@ object VSMOVPlayerSubtitleController {
                 },
             )
 
-            val linksLiveData = runCatching { vm.currentLinks }.getOrNull()
-            linksLiveData?.observe(
+            val linksLiveData = runCatching { handles.vmGetCurrentLinksLiveMethod?.invoke(vm) as? LiveData<*> }.getOrNull()
+            @Suppress("UNCHECKED_CAST")
+            (linksLiveData as? LiveData<Any?>)?.observe(
                 viewOwner,
                 Observer {
                     ensurePlayerEventWrapperInstalled(gp, binding)
